@@ -312,7 +312,7 @@ impl Store {
             .query_row(
                 "SELECT kind, key_hash, workspace_hash, chosen_worker, warm
                  FROM placements
-                 WHERE id = ?1 AND tenant = ?2",
+                 WHERE id = ?1 AND tenant = ?2 AND status = 'active'",
                 params![id, tenant],
                 |row| {
                     Ok((
@@ -433,7 +433,7 @@ impl Store {
             }
         }
 
-        if actual_peak_mb > 0 {
+        if actual_peak_mb > 0 && !(exit_code != 0 && actual_seconds < 2.0) {
             let prev: Option<(f64, i64)> = tx
                 .query_row(
                     "SELECT ewma_peak_mb, samples FROM peak_stats
@@ -443,20 +443,32 @@ impl Store {
                 )
                 .optional()?;
             let peak_f = actual_peak_mb as f64;
-            let (new_ewma, new_samples) = match prev {
-                Some((old, n)) => (alpha * peak_f + (1.0 - alpha) * old, n + 1),
-                None => (peak_f, 1),
+            // Protect learned peak memory against anomalous tiny samples (such as a launcher-only
+            // measurement or an instant UP-TO-DATE run): grow quickly on higher peaks, decay slowly
+            // on lower peaks, and ignore samples below 10% of the established peak.
+            let update = match prev {
+                Some((old, _)) if peak_f < old * 0.1 => None,
+                Some((old, n)) if peak_f >= old => {
+                    Some((alpha * peak_f + (1.0 - alpha) * old, n + 1))
+                }
+                Some((old, n)) => {
+                    let slow = (alpha * 0.25).clamp(0.02, 0.25);
+                    Some((slow * peak_f + (1.0 - slow) * old, n + 1))
+                }
+                None => Some((peak_f, 1)),
             };
-            tx.execute(
-                "INSERT INTO peak_stats
-                    (tenant, kind, key_hash, ewma_peak_mb, samples, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(tenant, kind, key_hash)
-                 DO UPDATE SET ewma_peak_mb = excluded.ewma_peak_mb,
-                               samples = excluded.samples,
-                               updated_at = excluded.updated_at",
-                params![tenant, kind, key_hash, new_ewma, new_samples, finished_at],
-            )?;
+            if let Some((new_ewma, new_samples)) = update {
+                tx.execute(
+                    "INSERT INTO peak_stats
+                        (tenant, kind, key_hash, ewma_peak_mb, samples, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(tenant, kind, key_hash)
+                     DO UPDATE SET ewma_peak_mb = excluded.ewma_peak_mb,
+                                   samples = excluded.samples,
+                                   updated_at = excluded.updated_at",
+                    params![tenant, kind, key_hash, new_ewma, new_samples, finished_at],
+                )?;
+            }
         }
 
         if let Some(upload_secs) = actual_upload_seconds

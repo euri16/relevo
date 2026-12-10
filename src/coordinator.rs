@@ -84,6 +84,7 @@ pub struct CoordinatorState {
     live_workers: RwLock<HashMap<(String, String), LiveWorkerRecord>>,
     active_tickets: RwLock<HashMap<String, ActiveTicketRecord>>,
     job_tokens: RwLock<HashMap<String, String>>,
+    placement_lock: tokio::sync::Mutex<()>,
     metrics: CoordinatorMetrics,
 }
 
@@ -98,9 +99,12 @@ impl CoordinatorState {
             )?)),
             None => None,
         };
+        // Coordinator HTTP timeout must exceed the worker's admission hook timeout so the
+        // coordinator does not give up just as the hook grants a lease.
+        let http_timeout = config.admission_timeout_secs.saturating_add(5).max(10);
         let http = tls::build_http_client(
-            config.admission_timeout_secs.max(5),
-            Some(config.admission_timeout_secs.max(5)),
+            http_timeout,
+            Some(http_timeout),
             config.tls_ca_cert.as_deref(),
         )?;
         Ok(Arc::new(Self {
@@ -111,6 +115,7 @@ impl CoordinatorState {
             live_workers: RwLock::new(HashMap::new()),
             active_tickets: RwLock::new(HashMap::new()),
             job_tokens: RwLock::new(HashMap::new()),
+            placement_lock: tokio::sync::Mutex::new(()),
             metrics: CoordinatorMetrics::default(),
         }))
     }
@@ -230,11 +235,22 @@ impl CoordinatorState {
             .load_history(&tenant_cfg.name, &req.kind, &key_hash, &ws_hash)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-        // Build worker snapshots exclusively for this tenant.
+        // Build worker snapshots exclusively for this tenant, while accounting for active
+        // memory reservations of other tenants sharing the same physical machine.
         let snapshots = {
             let live = self.live_workers.read().await;
             let tickets = self.active_tickets.read().await;
             let timeout = self.config.worker_timeout_secs as i64;
+
+            let mut worker_machine: HashMap<(&str, &str), String> = HashMap::new();
+            for wcfg in &self.config.workers {
+                let url = live
+                    .get(&(wcfg.tenant.clone(), wcfg.name.clone()))
+                    .map(|lr| lr.url.as_str());
+                if let Some(mkey) = derive_machine_key(wcfg, url) {
+                    worker_machine.insert((wcfg.tenant.as_str(), wcfg.name.as_str()), mkey);
+                }
+            }
 
             let mut list = Vec::new();
             for wcfg in self
@@ -244,6 +260,8 @@ impl CoordinatorState {
                 .filter(|w| w.tenant == tenant_cfg.name)
             {
                 let live_rec = live.get(&(tenant_cfg.name.clone(), wcfg.name.clone()));
+                let this_machine = worker_machine.get(&(wcfg.tenant.as_str(), wcfg.name.as_str()));
+
                 let active_for_worker: Vec<ActiveTicketInfo> = tickets
                     .values()
                     .filter(|t| t.tenant == tenant_cfg.name && t.worker == wcfg.name)
@@ -254,6 +272,23 @@ impl CoordinatorState {
                         created_at: t.created_at,
                     })
                     .collect();
+
+                // Memory reserved by OTHER tenants on the same physical machine (opaque total,
+                // never exposing another tenant's identity, jobs, or tickets).
+                let other_tenant_reserved_mb: u64 = match this_machine {
+                    Some(mkey) => tickets
+                        .values()
+                        .filter(|t| {
+                            t.tenant != tenant_cfg.name
+                                && worker_machine
+                                    .get(&(t.tenant.as_str(), t.worker.as_str()))
+                                    .map(|m| m == mkey)
+                                    .unwrap_or(false)
+                        })
+                        .map(|t| t.expected_peak_mb)
+                        .sum(),
+                    None => 0,
+                };
 
                 match live_rec {
                     Some(lr) => {
@@ -268,7 +303,7 @@ impl CoordinatorState {
                             last_resort: wcfg.last_resort,
                             kinds: wcfg.kinds.clone(),
                             max_job_mb: wcfg.max_job_mb,
-                            free_mb: lr.free_mb,
+                            free_mb: lr.free_mb.saturating_sub(other_tenant_reserved_mb),
                             total_mb: lr.total_mb,
                             cores: lr.cores,
                             load_1m: lr.load_1m,
@@ -362,6 +397,15 @@ impl CoordinatorState {
 
                     if !ok {
                         warn!(worker = %wname, ticket = %ticket_id, "admission hook rejected worker");
+                        // Best-effort release in case the worker granted the lease right as HTTP timed out.
+                        let release_url =
+                            format!("{}/v1/admit/{}", url.trim_end_matches('/'), ticket_id);
+                        let _ = self
+                            .http
+                            .delete(release_url)
+                            .bearer_auth(admit_tok)
+                            .send()
+                            .await;
                         if let Some(c) = decision.candidates.iter_mut().find(|c| c.worker == *wname)
                         {
                             c.eligible = false;
@@ -760,6 +804,7 @@ async fn verify_job_token(
             tenant: String::new(),
             workspace_hash: String::new(),
             expected_peak_mb: 0,
+            expires_at: 0,
         }));
     };
     let Some(ticket) = tickets.get(ticket_id) else {
@@ -769,6 +814,7 @@ async fn verify_job_token(
             tenant: String::new(),
             workspace_hash: String::new(),
             expected_peak_mb: 0,
+            expires_at: 0,
         }));
     };
 
@@ -793,6 +839,7 @@ async fn verify_job_token(
             String::new()
         },
         expected_peak_mb: if valid { ticket.expected_peak_mb } else { 0 },
+        expires_at: if valid { ticket.expires_at } else { 0 },
     }))
 }
 
@@ -812,11 +859,37 @@ async fn create_placement(
         verify_dir_ownership(dir_path, uid).map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
     }
 
+    let _guard = state.placement_lock.lock().await;
     let now = now_epoch();
     state.reap_expired_tickets(now).await;
 
     let resp = state.place_one(tenant_cfg, &req, now).await?;
     Ok(Json(resp))
+}
+
+fn derive_machine_key(wcfg: &CoordinatorWorkerConfig, url: Option<&str>) -> Option<String> {
+    if let Some(m) = &wcfg.machine {
+        let trimmed = m.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let raw = url?;
+    let after_scheme = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .unwrap_or(raw);
+    let authority = after_scheme.split('/').next()?;
+    let host = if authority.starts_with('[') {
+        authority.split(']').next().map(|h| format!("{h}]"))?
+    } else {
+        authority.split(':').next()?.to_string()
+    };
+    if host.is_empty() || host == "127.0.0.1" || host == "localhost" || host == "[::1]" {
+        None
+    } else {
+        Some(host)
+    }
 }
 
 async fn create_batch_placement(
@@ -841,6 +914,7 @@ async fn create_batch_placement(
         verify_dir_ownership(dir_path, uid).map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
     }
 
+    let _guard = state.placement_lock.lock().await;
     let now = now_epoch();
     state.reap_expired_tickets(now).await;
 
@@ -1168,6 +1242,7 @@ mod tests {
                     last_resort: false,
                     kinds: Vec::new(),
                     max_job_mb: None,
+                    machine: None,
                 },
                 CoordinatorWorkerConfig {
                     name: "bob-box".to_string(),
@@ -1179,6 +1254,7 @@ mod tests {
                     last_resort: false,
                     kinds: Vec::new(),
                     max_job_mb: None,
+                    machine: None,
                 },
             ],
             ..Default::default()
@@ -1320,6 +1396,7 @@ mod tests {
                     last_resort: false,
                     kinds: Vec::new(),
                     max_job_mb: None,
+                    machine: None,
                 },
                 CoordinatorWorkerConfig {
                     name: "w2".to_string(),
@@ -1331,6 +1408,7 @@ mod tests {
                     last_resort: false,
                     kinds: Vec::new(),
                     max_job_mb: None,
+                    machine: None,
                 },
             ],
             ..Default::default()

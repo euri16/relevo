@@ -169,10 +169,53 @@ fn read_machine_memory_mb() -> (u64, u64) {
     (free / 1024, total_kb / 1024)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn read_machine_memory_mb() -> (u64, u64) {
-    // Portable fallback for non-Linux targets (such as macOS).
-    (4096, 8192)
+    let total_bytes = std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let total_mb = total_bytes / (1024 * 1024);
+
+    let vm_out = std::process::Command::new("vm_stat")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .unwrap_or_default();
+    let mut page_size: u64 = 4096;
+    let mut free_pages: u64 = 0;
+    let mut inactive_pages: u64 = 0;
+    let mut speculative_pages: u64 = 0;
+    let mut purgeable_pages: u64 = 0;
+    for line in vm_out.lines() {
+        if let Some(pos) = line.find("page size of ") {
+            let rest = &line[pos + "page size of ".len()..];
+            if let Some(ps) = rest.split_whitespace().next().and_then(|s| s.parse().ok()) {
+                page_size = ps;
+            }
+        } else if let Some((k, v)) = line.split_once(':') {
+            let count = v.trim().trim_end_matches('.').parse::<u64>().unwrap_or(0);
+            match k.trim() {
+                "Pages free" => free_pages = count,
+                "Pages inactive" => inactive_pages = count,
+                "Pages speculative" => speculative_pages = count,
+                "Pages purgeable" => purgeable_pages = count,
+                _ => {}
+            }
+        }
+    }
+    let avail_bytes = (free_pages + inactive_pages + speculative_pages + purgeable_pages)
+        .saturating_mul(page_size);
+    let free_mb = (avail_bytes / (1024 * 1024)).min(total_mb);
+    (free_mb, total_mb)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn read_machine_memory_mb() -> (u64, u64) {
+    (1024, 2048)
 }
 
 #[cfg(target_os = "linux")]
@@ -331,8 +374,205 @@ pub fn sample_process_tree_anon_mb(root_pid: u32) -> u64 {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn sample_process_tree_anon_mb(root_pid: u32) -> u64 {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid=,pgid=,rss="])
+        .output()
+    else {
+        return 0;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut pgids: HashMap<u32, u32> = HashMap::new();
+    let mut rss_kb: HashMap<u32, u64> = HashMap::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(p), Some(pp), Some(pg), Some(rss)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let (Ok(pid), Ok(ppid), Ok(pgid), Ok(kb)) = (
+            p.parse::<u32>(),
+            pp.parse::<u32>(),
+            pg.parse::<u32>(),
+            rss.parse::<u64>(),
+        ) {
+            children.entry(ppid).or_default().push(pid);
+            pgids.insert(pid, pgid);
+            rss_kb.insert(pid, kb);
+        }
+    }
+    let mut tree = HashSet::new();
+    let mut stack = vec![root_pid];
+    for (&pid, &pgid) in &pgids {
+        if pgid == root_pid {
+            stack.push(pid);
+        }
+    }
+    while let Some(pid) = stack.pop() {
+        if tree.insert(pid)
+            && let Some(kids) = children.get(&pid)
+        {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    let total_kb: u64 = tree.iter().filter_map(|p| rss_kb.get(p)).sum();
+    if total_kb == 0 {
+        0
+    } else {
+        total_kb.div_ceil(1024)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn sample_process_tree_anon_mb(_root_pid: u32) -> u64 {
+    0
+}
+
+/// Sample total anonymous memory (MB) of a job's process tree PLUS any detached live build
+/// daemons owned by `uid` for `kind` (union of PIDs so single-use daemons are never double-counted).
+#[cfg(target_os = "linux")]
+pub fn sample_job_and_daemons_anon_mb(root_pid: u32, uid: u32, kind: &str) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut pgid_by_pid: HashMap<u32, u32> = HashMap::new();
+    let mut daemon_pids: Vec<u32> = Vec::new();
+
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return 0;
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let Ok(pid) = name.to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if let Some((ppid, pgid)) = read_proc_ppid_pgid(pid) {
+            children_by_ppid.entry(ppid).or_default().push(pid);
+            pgid_by_pid.insert(pid, pgid);
+        }
+        if kind == "gradle" {
+            let path = ent.path();
+            if let Ok(meta) = fs::metadata(&path)
+                && meta.uid() == uid
+                && let Ok(cmdline) = fs::read(path.join("cmdline"))
+                && String::from_utf8_lossy(&cmdline).contains("GradleDaemon")
+            {
+                daemon_pids.push(pid);
+            }
+        }
+    }
+
+    let mut tree = HashSet::new();
+    let mut stack = vec![root_pid];
+    for (&pid, &pgid) in &pgid_by_pid {
+        if pgid == root_pid {
+            stack.push(pid);
+        }
+    }
+    stack.extend(daemon_pids);
+
+    while let Some(pid) = stack.pop() {
+        if tree.insert(pid)
+            && let Some(kids) = children_by_ppid.get(&pid)
+        {
+            stack.extend(kids.iter().copied());
+        }
+    }
+
+    let mut total_kb: u64 = 0;
+    for pid in tree {
+        total_kb = total_kb.saturating_add(read_proc_anon_kb(pid));
+    }
+    if total_kb == 0 {
+        0
+    } else {
+        total_kb.div_ceil(1024)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn sample_job_and_daemons_anon_mb(root_pid: u32, uid: u32, kind: &str) -> u64 {
+    sample_process_tree_anon_mb(root_pid).max(sample_daemons_anon_mb(uid, kind))
+}
+
+/// Sample total anonymous memory (MB) of live build daemons owned by `uid` for `kind`
+/// (for example detached `GradleDaemon` JVMs outside the `./gradlew` launcher tree).
+#[cfg(target_os = "linux")]
+pub fn sample_daemons_anon_mb(uid: u32, kind: &str) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+
+    if kind != "gradle" {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return 0;
+    };
+    let mut total_kb: u64 = 0;
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let Ok(pid) = name.to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let path = ent.path();
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.uid() != uid {
+            continue;
+        }
+        if let Ok(cmdline) = fs::read(path.join("cmdline")) {
+            let text = String::from_utf8_lossy(&cmdline);
+            if text.contains("GradleDaemon") {
+                total_kb = total_kb.saturating_add(read_proc_anon_kb(pid));
+            }
+        }
+    }
+    if total_kb == 0 {
+        0
+    } else {
+        total_kb.div_ceil(1024)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn sample_daemons_anon_mb(uid: u32, kind: &str) -> u64 {
+    if kind != "gradle" {
+        return 0;
+    }
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-axo", "uid=,rss=,command="])
+        .output()
+    else {
+        return 0;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut total_kb: u64 = 0;
+    for line in text.lines() {
+        let mut parts = line.splitn(3, char::is_whitespace);
+        let trimmed = line.trim_start();
+        let mut ws = trimmed.split_whitespace();
+        let (Some(u_str), Some(r_str)) = (ws.next(), ws.next()) else {
+            continue;
+        };
+        let _ = parts.next();
+        if u_str.parse::<u32>().ok() == Some(uid) && trimmed.contains("GradleDaemon") {
+            if let Ok(kb) = r_str.parse::<u64>() {
+                total_kb = total_kb.saturating_add(kb);
+            }
+        }
+    }
+    if total_kb == 0 {
+        0
+    } else {
+        total_kb.div_ceil(1024)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn sample_daemons_anon_mb(_uid: u32, _kind: &str) -> u64 {
     0
 }
 
