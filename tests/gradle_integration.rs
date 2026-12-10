@@ -363,3 +363,314 @@ async fn gradle_8_local_remote_config_cache_and_fallback() {
 async fn gradle_9_local_remote_config_cache_and_fallback() {
     run_gradle_suite("9.0.0").await;
 }
+
+async fn run_gradle_v2_cache_and_sharding(gradle_version: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gradle-sample");
+
+    // Create a 2-module Gradle project with a @CacheableTask and two testable modules.
+    let project_dir = tmp.path().join("v2-gradle-sample");
+    copy_dir_recursive(&fixture, &project_dir);
+    let props_path = project_dir.join("gradle/wrapper/gradle-wrapper.properties");
+    let props = fs::read_to_string(&props_path).unwrap();
+    fs::write(
+        &props_path,
+        props.replace(
+            "gradle-8.14.2-bin.zip",
+            &format!("gradle-{gradle_version}-bin.zip"),
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        project_dir.join("settings.gradle"),
+        "rootProject.name = 'v2-sample'\ninclude(':modA', ':modB')\n",
+    )
+    .unwrap();
+    fs::write(
+        project_dir.join("build.gradle"),
+        r#"
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.tasks.CacheableTask
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.OutputFile
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
+
+@CacheableTask
+abstract class CachedBuildTask extends DefaultTask {
+    @InputFile
+    @PathSensitive(PathSensitivity.RELATIVE)
+    abstract RegularFileProperty getSourceFile()
+
+    @OutputFile
+    abstract RegularFileProperty getOutputFile()
+
+    @TaskAction
+    void build() {
+        File out = outputFile.get().asFile
+        out.parentFile.mkdirs()
+        String src = sourceFile.get().asFile.getText('UTF-8').trim()
+        out.setText("compiled:${src}\n", 'UTF-8')
+        println("EXECUTED_CACHED_TASK: ${src}")
+    }
+}
+
+tasks.register('cachedCompile', CachedBuildTask) {
+    sourceFile.set(layout.projectDirectory.file('src/input.txt'))
+    outputFile.set(layout.buildDirectory.file('outputs/compiled.txt'))
+}
+"#,
+    )
+    .unwrap();
+
+    for m in ["modA", "modB"] {
+        fs::create_dir_all(project_dir.join(format!("{m}/src/test/java"))).unwrap();
+        fs::write(
+            project_dir.join(format!("{m}/build.gradle")),
+            format!(
+                r#"
+tasks.register('test') {{
+    def outFile = layout.buildDirectory.file('test-results/test/TEST-{m}.xml')
+    outputs.file(outFile)
+    doLast {{
+        File f = outFile.get().asFile
+        f.parentFile.mkdirs()
+        f.setText('<?xml version="1.0"?><testsuite name="{m}" tests="2" failures="0" errors="0" skipped="0"></testsuite>', 'UTF-8')
+        println("TESTED_MODULE: {m}")
+    }}
+}}
+"#
+            ),
+        )
+        .unwrap();
+    }
+
+    let shared_wrapper = shared_gradle_user_home_for_wrapper().join("wrapper");
+    let init_out = Command::new(relevo_bin())
+        .arg("gradle-init")
+        .output()
+        .await
+        .unwrap();
+    assert!(init_out.status.success());
+
+    let make_gradle_home = |name: &str| {
+        let gh = tmp.path().join(name);
+        fs::create_dir_all(gh.join("init.d")).unwrap();
+        fs::write(gh.join("init.d/relevo.gradle"), &init_out.stdout).unwrap();
+        if shared_wrapper.exists() {
+            #[cfg(unix)]
+            let _ = std::os::unix::fs::symlink(&shared_wrapper, gh.join("wrapper"));
+        }
+        gh
+    };
+
+    let client_gh = make_gradle_home("client-gh");
+    let worker1_gh = make_gradle_home("worker1-gh");
+    let worker2_gh = make_gradle_home("worker2-gh");
+
+    let tenant_tok = "v2-tenant-secret";
+    let w1_tok = "v2-w1-secret";
+    let w2_tok = "v2-w2-secret";
+
+    let coord_cfg = CoordinatorConfig {
+        db_path: tmp.path().join("coord-v2.db"),
+        cache_dir: Some(tmp.path().join("remote-cache")),
+        max_cache_gb: 1,
+        policy: PlacementPolicy::Fastest,
+        tenants: vec![TenantConfig {
+            name: "v2dev".to_string(),
+            token_hash: hash_token(tenant_tok),
+            client_uid: None,
+        }],
+        workers: vec![
+            CoordinatorWorkerConfig {
+                name: "w1".to_string(),
+                tenant: "v2dev".to_string(),
+                token_hash: hash_token(w1_tok),
+                speed: 0.4,
+                max_jobs: 1,
+                priority: 10,
+                last_resort: false,
+                kinds: vec!["gradle".to_string()],
+                max_job_mb: None,
+            },
+            CoordinatorWorkerConfig {
+                name: "w2".to_string(),
+                tenant: "v2dev".to_string(),
+                token_hash: hash_token(w2_tok),
+                speed: 0.4,
+                max_jobs: 1,
+                priority: 10,
+                last_resort: false,
+                kinds: vec!["gradle".to_string()],
+                max_job_mb: None,
+            },
+        ],
+        ..Default::default()
+    };
+
+    let c_state = CoordinatorState::new(
+        coord_cfg,
+        Store::open(&tmp.path().join("coord-v2.db")).unwrap(),
+    )
+    .unwrap();
+    let (c_addr, _c_handle) = start_server_with_state(c_state, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let coord_url = format!("http://{c_addr}");
+
+    for (name, tok, gh) in [("w1", w1_tok, &worker1_gh), ("w2", w2_tok, &worker2_gh)] {
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            "GRADLE_USER_HOME".to_string(),
+            gh.to_string_lossy().into_owned(),
+        );
+        let w_cfg = WorkerConfig {
+            name: name.to_string(),
+            tenant: "v2dev".to_string(),
+            coordinator_url: coord_url.clone(),
+            token: tok.to_string(),
+            bind: "127.0.0.1:0".to_string(),
+            data_dir: tmp.path().join(format!("wdata-{name}")),
+            max_jobs: 1,
+            enable_build_cache: true,
+            job_env: env,
+            ..Default::default()
+        };
+        let (addr, state, _) = worker::start_server(w_cfg).await.unwrap();
+        state
+            .send_heartbeat(&format!("http://{addr}"))
+            .await
+            .unwrap();
+    }
+
+    // 1. Run `:cachedCompile` remotely on w1 with `--build-cache --configuration-cache` and
+    //    `RELEVO_CACHE=1` -> populates coordinator's per-tenant Remote Build Cache!
+    let run1 = Command::new("./gradlew")
+        .args([
+            "cachedCompile",
+            "-Prelevo.where=w1",
+            "--build-cache",
+            "--configuration-cache",
+            "--no-daemon",
+        ])
+        .current_dir(&project_dir)
+        .env("GRADLE_USER_HOME", &client_gh)
+        .env("RELEVO_BIN", relevo_bin())
+        .env("RELEVO_COORDINATOR_URL", &coord_url)
+        .env("RELEVO_TOKEN", tenant_tok)
+        .env("RELEVO_CLIENT_WORKER", "dev-laptop")
+        .env("RELEVO_CACHE", "1")
+        .output()
+        .await
+        .unwrap();
+    let r1_out = String::from_utf8_lossy(&run1.stdout);
+    let r1_err = String::from_utf8_lossy(&run1.stderr);
+    assert!(
+        run1.status.success(),
+        "remote cachedCompile failed:\nstdout:\n{r1_out}\nstderr:\n{r1_err}"
+    );
+    assert!(r1_out.contains("EXECUTED_CACHED_TASK: hello-gradle"));
+
+    // 2. Delete local `build/` and run `:cachedCompile` locally with a completely empty local
+    //    Gradle build cache -> must get `FROM-CACHE` from coordinator's Remote Build Cache!
+    let _ = fs::remove_dir_all(project_dir.join("build"));
+    let run2 = Command::new("./gradlew")
+        .args([
+            "cachedCompile",
+            "-Prelevo.where=local",
+            "--build-cache",
+            "--configuration-cache",
+            "--no-daemon",
+        ])
+        .current_dir(&project_dir)
+        .env("GRADLE_USER_HOME", &client_gh)
+        .env("RELEVO_BIN", relevo_bin())
+        .env("RELEVO_COORDINATOR_URL", &coord_url)
+        .env("RELEVO_TOKEN", tenant_tok)
+        .env("RELEVO_CLIENT_WORKER", "dev-laptop")
+        .env("RELEVO_CACHE", "1")
+        .output()
+        .await
+        .unwrap();
+    let r2_out = String::from_utf8_lossy(&run2.stdout);
+    let r2_err = String::from_utf8_lossy(&run2.stderr);
+    assert!(
+        run2.status.success(),
+        "local FROM-CACHE build failed:\nstdout:\n{r2_out}\nstderr:\n{r2_err}"
+    );
+    assert!(
+        r2_out.contains("> Task :cachedCompile FROM-CACHE"),
+        "expected FROM-CACHE hit from relevo coordinator cache!\nstdout:\n{r2_out}\nstderr:\n{r2_err}"
+    );
+    let compiled = fs::read_to_string(project_dir.join("build/outputs/compiled.txt")).unwrap();
+    assert_eq!(compiled.trim(), "compiled:hello-gradle");
+
+    // Verify Prometheus /metrics recorded both cache PUT and cache HIT!
+    let metrics = reqwest::Client::new()
+        .get(format!("{coord_url}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics.contains("relevo_cache_puts_total 1"),
+        "metrics={metrics}"
+    );
+    assert!(
+        metrics.contains("relevo_cache_hits_total 1"),
+        "metrics={metrics}"
+    );
+
+    // 3. Run `relevo test --kind gradle --shards 2 --by module -- ./gradlew test --no-daemon`
+    //    across w1 and w2 in parallel!
+    let sharded = Command::new(relevo_bin())
+        .args([
+            "test",
+            "--kind",
+            "gradle",
+            "--dir",
+            project_dir.to_str().unwrap(),
+            "--shards",
+            "2",
+            "--by",
+            "module",
+            "--",
+            "./gradlew",
+            "test",
+            "--no-daemon",
+        ])
+        .env("RELEVO_COORDINATOR_URL", &coord_url)
+        .env("RELEVO_TOKEN", tenant_tok)
+        .env("RELEVO_CLIENT_WORKER", "dev-laptop")
+        .output()
+        .await
+        .unwrap();
+    let s_out = String::from_utf8_lossy(&sharded.stdout);
+    let s_err = String::from_utf8_lossy(&sharded.stderr);
+    assert!(
+        sharded.status.success(),
+        "sharded gradle test failed:\nstdout:\n{s_out}\nstderr:\n{s_err}"
+    );
+    assert!(s_out.contains("TESTED_MODULE: modA"), "stdout={s_out}");
+    assert!(s_out.contains("TESTED_MODULE: modB"), "stdout={s_out}");
+    assert!(
+        s_err.contains("test summary: 4 tests, 0 failures, 0 errors, 0 skipped across 2 shards"),
+        "stderr={s_err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gradle_8_remote_build_cache_and_sharded_tests() {
+    run_gradle_v2_cache_and_sharding("8.14.2").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gradle_9_remote_build_cache_and_sharded_tests() {
+    run_gradle_v2_cache_and_sharding("9.0.0").await;
+}

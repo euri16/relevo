@@ -375,3 +375,137 @@ async fn admission_hook_rejection_routes_to_next_worker() {
         "expected w-prio2 after w-prio1 admission hook rejected; got stderr={stderr}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn distributed_relevo_test_runs_shards_across_two_workers_and_aggregates_junit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tenant_tok = "shard-tenant-secret";
+    let w1_tok = "shard-w1-secret";
+    let w2_tok = "shard-w2-secret";
+
+    let coord_cfg = CoordinatorConfig {
+        db_path: tmp.path().join("coord-shard.db"),
+        policy: PlacementPolicy::Fastest,
+        tenants: vec![TenantConfig {
+            name: "qa".to_string(),
+            token_hash: hash_token(tenant_tok),
+            client_uid: None,
+        }],
+        workers: vec![
+            CoordinatorWorkerConfig {
+                name: "w1".to_string(),
+                tenant: "qa".to_string(),
+                token_hash: hash_token(w1_tok),
+                speed: 0.5,
+                max_jobs: 1,
+                priority: 10,
+                last_resort: false,
+                kinds: Vec::new(),
+                max_job_mb: None,
+            },
+            CoordinatorWorkerConfig {
+                name: "w2".to_string(),
+                tenant: "qa".to_string(),
+                token_hash: hash_token(w2_tok),
+                speed: 0.5,
+                max_jobs: 1,
+                priority: 10,
+                last_resort: false,
+                kinds: Vec::new(),
+                max_job_mb: None,
+            },
+        ],
+        ..Default::default()
+    };
+
+    let c_state = CoordinatorState::new(coord_cfg, Store::open_in_memory().unwrap()).unwrap();
+    let (c_addr, _) = start_server_with_state(c_state, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let coord_url = format!("http://{c_addr}");
+
+    for (name, tok, marker) in [("w1", w1_tok, "worker-one"), ("w2", w2_tok, "worker-two")] {
+        let mut env = std::collections::HashMap::new();
+        env.insert("WORKER_MARKER".to_string(), marker.to_string());
+        let w_cfg = WorkerConfig {
+            name: name.to_string(),
+            tenant: "qa".to_string(),
+            coordinator_url: coord_url.clone(),
+            token: tok.to_string(),
+            bind: "127.0.0.1:0".to_string(),
+            data_dir: tmp.path().join(format!("data-{name}")),
+            max_jobs: 1,
+            job_env: env,
+            ..Default::default()
+        };
+        let (addr, state, _) = worker::start_server(w_cfg).await.unwrap();
+        state
+            .send_heartbeat(&format!("http://{addr}"))
+            .await
+            .unwrap();
+    }
+
+    let proj = tmp.path().join("sharded-proj");
+    fs::create_dir_all(&proj).unwrap();
+    let script = proj.join("run-tests.sh");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+mkdir -p build/test-results
+echo "SHARD=${RELEVO_SHARD_INDEX}/${RELEVO_SHARD_TOTAL} WORKER=${WORKER_MARKER:-local}"
+cat > "build/test-results/TEST-shard-${RELEVO_SHARD_INDEX}.xml" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="Shard${RELEVO_SHARD_INDEX}" tests="3" failures="0" errors="0" skipped="0"></testsuite>
+EOF
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = Command::new(relevo_bin())
+        .args([
+            "test",
+            "--kind",
+            "default",
+            "--dir",
+            proj.to_str().unwrap(),
+            "--shards",
+            "2",
+            "--fetch",
+            "build/test-results/**",
+            "--",
+            "./run-tests.sh",
+        ])
+        .env("RELEVO_COORDINATOR_URL", &coord_url)
+        .env("RELEVO_TOKEN", tenant_tok)
+        .env("RELEVO_CLIENT_WORKER", "client")
+        .output()
+        .await
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "relevo test failed:\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(stdout.contains("WORKER=worker-one"), "stdout={stdout}");
+    assert!(stdout.contains("WORKER=worker-two"), "stdout={stdout}");
+    assert!(
+        stderr.contains("test summary: 6 tests, 0 failures, 0 errors, 0 skipped across 2 shards"),
+        "stderr={stderr}"
+    );
+    assert!(proj.join("build/test-results/TEST-shard-0.xml").exists());
+    assert!(proj.join("build/test-results/TEST-shard-1.xml").exists());
+
+    // Also verify `relevo gradlew-wrapper` prints a working wrapper script.
+    let wrap_out = Command::new(relevo_bin())
+        .arg("gradlew-wrapper")
+        .output()
+        .await
+        .unwrap();
+    assert!(wrap_out.status.success());
+    let wrap_script = String::from_utf8_lossy(&wrap_out.stdout);
+    assert!(wrap_script.contains("run --kind gradle --"));
+}
