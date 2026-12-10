@@ -2,22 +2,30 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
+use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
+use crate::cache::CacheStore;
 use crate::config::{CoordinatorConfig, CoordinatorWorkerConfig, TenantConfig};
 use crate::placement::{ActiveTicketInfo, PlacementParams, WorkerSnapshot, evaluate_placement};
 use crate::protocol::{
-    AdmitRequest, AdmitResponse, LiveDaemonInfo, PlacementRequest, PlacementResponse,
+    AdmitRequest, AdmitResponse, BatchPlacementRequest, BatchPlacementResponse,
+    BatchShardPlacement, LiveDaemonInfo, PlacementRequest, PlacementResponse,
     PlacementsHistoryResponse, RunningJobInfo, StatusResponse, StatusWorkerInfo,
     TicketFinishRequest, TicketRenewResponse, VerifyJobTokenRequest, VerifyJobTokenResponse,
     WorkerHeartbeat, workspace_hash,
@@ -26,6 +34,7 @@ use crate::security::{
     generate_random_token, validate_clean_abs_dir, verify_dir_ownership, verify_token,
 };
 use crate::store::{NewPlacement, Store};
+use crate::tls;
 
 #[derive(Debug, Clone)]
 struct LiveWorkerRecord {
@@ -61,28 +70,48 @@ struct ActiveTicketRecord {
     expires_at: i64,
 }
 
+#[derive(Debug, Default)]
+struct CoordinatorMetrics {
+    placements_local: AtomicU64,
+    placements_remote: AtomicU64,
+}
+
 pub struct CoordinatorState {
     pub config: CoordinatorConfig,
-    pub store: Store,
+    pub store: Arc<Store>,
+    pub cache: Option<Arc<CacheStore>>,
     http: reqwest::Client,
     live_workers: RwLock<HashMap<(String, String), LiveWorkerRecord>>,
     active_tickets: RwLock<HashMap<String, ActiveTicketRecord>>,
     job_tokens: RwLock<HashMap<String, String>>,
+    metrics: CoordinatorMetrics,
 }
 
 impl CoordinatorState {
     pub fn new(config: CoordinatorConfig, store: Store) -> Result<Arc<Self>> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(config.admission_timeout_secs.max(5)))
-            .build()
-            .context("failed to build coordinator HTTP client")?;
+        let store = Arc::new(store);
+        let cache = match &config.cache_dir {
+            Some(dir) => Some(Arc::new(CacheStore::new(
+                dir.clone(),
+                config.effective_max_cache_bytes(),
+                Arc::clone(&store),
+            )?)),
+            None => None,
+        };
+        let http = tls::build_http_client(
+            config.admission_timeout_secs.max(5),
+            Some(config.admission_timeout_secs.max(5)),
+            config.tls_ca_cert.as_deref(),
+        )?;
         Ok(Arc::new(Self {
             config,
             store,
+            cache,
             http,
             live_workers: RwLock::new(HashMap::new()),
             active_tickets: RwLock::new(HashMap::new()),
             job_tokens: RwLock::new(HashMap::new()),
+            metrics: CoordinatorMetrics::default(),
         }))
     }
 
@@ -154,25 +183,334 @@ impl CoordinatorState {
             .iter()
             .find(|w| verify_token(token, &w.token_hash))
     }
+
+    /// Authenticate a Remote Build Cache request. Accepts:
+    /// - `Authorization: Bearer <tenant_token>`
+    /// - `Authorization: Basic base64("relevo:<tenant_token>")`
+    /// - `Authorization: Basic base64("job:<job_token>")` (for active remote jobs)
+    async fn authenticate_cache_tenant(&self, headers: &HeaderMap) -> Option<String> {
+        if let Some(t) = self.authenticate_tenant(headers) {
+            return Some(t.name.clone());
+        }
+        let val = headers.get("authorization")?.to_str().ok()?;
+        let encoded = val.strip_prefix("Basic ")?.trim();
+        let decoded = B64.decode(encoded).ok()?;
+        let creds = String::from_utf8(decoded).ok()?;
+        let (user, pass) = creds.split_once(':')?;
+        if user == "job" {
+            let now = now_epoch();
+            let tokens = self.job_tokens.read().await;
+            let tickets = self.active_tickets.read().await;
+            let ticket_id = tokens.get(pass)?;
+            let ticket = tickets.get(ticket_id)?;
+            if now < ticket.expires_at {
+                return Some(ticket.tenant.clone());
+            }
+            return None;
+        }
+        self.config
+            .tenants
+            .iter()
+            .find(|t| verify_token(pass, &t.token_hash))
+            .map(|t| t.name.clone())
+    }
+
+    async fn place_one(
+        &self,
+        tenant_cfg: &TenantConfig,
+        req: &PlacementRequest,
+        now: i64,
+    ) -> Result<PlacementResponse, (StatusCode, String)> {
+        let ws_hash = workspace_hash(&req.client_worker, &req.dir);
+        let key_hash = req.key.hash_hex(&req.kind);
+        let kind_cfg = self.config.kind_config(&req.kind);
+
+        let history = self
+            .store
+            .load_history(&tenant_cfg.name, &req.kind, &key_hash, &ws_hash)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+        // Build worker snapshots exclusively for this tenant.
+        let snapshots = {
+            let live = self.live_workers.read().await;
+            let tickets = self.active_tickets.read().await;
+            let timeout = self.config.worker_timeout_secs as i64;
+
+            let mut list = Vec::new();
+            for wcfg in self
+                .config
+                .workers
+                .iter()
+                .filter(|w| w.tenant == tenant_cfg.name)
+            {
+                let live_rec = live.get(&(tenant_cfg.name.clone(), wcfg.name.clone()));
+                let active_for_worker: Vec<ActiveTicketInfo> = tickets
+                    .values()
+                    .filter(|t| t.tenant == tenant_cfg.name && t.worker == wcfg.name)
+                    .map(|t| ActiveTicketInfo {
+                        ticket_id: t.ticket_id.clone(),
+                        expected_peak_mb: t.expected_peak_mb,
+                        expected_duration_secs: t.expected_duration_secs,
+                        created_at: t.created_at,
+                    })
+                    .collect();
+
+                match live_rec {
+                    Some(lr) => {
+                        let healthy = (now - lr.last_seen) <= timeout;
+                        list.push(WorkerSnapshot {
+                            name: wcfg.name.clone(),
+                            url: Some(lr.url.clone()),
+                            healthy,
+                            speed: wcfg.speed,
+                            max_jobs: lr.max_jobs,
+                            priority: wcfg.priority,
+                            last_resort: wcfg.last_resort,
+                            kinds: wcfg.kinds.clone(),
+                            max_job_mb: wcfg.max_job_mb,
+                            free_mb: lr.free_mb,
+                            total_mb: lr.total_mb,
+                            cores: lr.cores,
+                            load_1m: lr.load_1m,
+                            has_admission_hook: lr.has_admission_hook,
+                            admit_token: lr.admit_token.clone(),
+                            running_jobs: lr.running_jobs.clone(),
+                            warm_workspaces: lr.warm_workspaces.clone(),
+                            live_daemons: lr.live_daemons.clone(),
+                            active_tickets: active_for_worker,
+                        });
+                    }
+                    None => {
+                        list.push(WorkerSnapshot {
+                            name: wcfg.name.clone(),
+                            url: None,
+                            healthy: false,
+                            speed: wcfg.speed,
+                            max_jobs: wcfg.max_jobs,
+                            priority: wcfg.priority,
+                            last_resort: wcfg.last_resort,
+                            kinds: wcfg.kinds.clone(),
+                            max_job_mb: wcfg.max_job_mb,
+                            free_mb: 0,
+                            total_mb: 0,
+                            cores: 1,
+                            load_1m: 0.0,
+                            has_admission_hook: false,
+                            admit_token: None,
+                            running_jobs: Vec::new(),
+                            warm_workspaces: HashSet::new(),
+                            live_daemons: Vec::new(),
+                            active_tickets: active_for_worker,
+                        });
+                    }
+                }
+            }
+            list
+        };
+
+        let params = PlacementParams {
+            policy: self.config.policy,
+            alpha: self.config.alpha,
+            memory_margin_mb: self.config.memory_margin_mb,
+            peak_margin_ratio: self.config.peak_margin_ratio,
+            default_upload_bytes_per_sec: self.config.default_upload_bytes_per_sec,
+            default_upload_overhead_secs: self.config.default_upload_overhead_secs,
+            kind_cfg: &kind_cfg,
+            workspace_hash: &ws_hash,
+            now,
+        };
+
+        let mut decision = evaluate_placement(&params, req, &snapshots, &history);
+        let ticket_id = uuid::Uuid::new_v4().to_string();
+        let job_token = generate_random_token();
+
+        let mut chosen_worker = req.client_worker.clone();
+        let mut reason = decision.reason.clone();
+        let mut admitted = false;
+
+        if !decision.forced_local {
+            let mut selected = None;
+            for wname in &decision.ranked_workers {
+                let Some(snap) = snapshots.iter().find(|s| s.name == *wname) else {
+                    continue;
+                };
+                if snap.has_admission_hook
+                    && let (Some(url), Some(admit_tok)) = (&snap.url, &snap.admit_token)
+                {
+                    let admit_url = format!("{}/v1/admit", url.trim_end_matches('/'));
+                    let label = format!("{}:{}", req.kind, req.key.repo);
+                    let resp = self
+                        .http
+                        .post(&admit_url)
+                        .bearer_auth(admit_tok)
+                        .json(&AdmitRequest {
+                            ticket_id: ticket_id.clone(),
+                            memory_mb: decision.expected_peak_mb,
+                            label,
+                        })
+                        .send()
+                        .await;
+
+                    let ok = match resp {
+                        Ok(r) if r.status().is_success() => r
+                            .json::<AdmitResponse>()
+                            .await
+                            .map(|a| a.admitted)
+                            .unwrap_or(false),
+                        _ => false,
+                    };
+
+                    if !ok {
+                        warn!(worker = %wname, ticket = %ticket_id, "admission hook rejected worker");
+                        if let Some(c) = decision.candidates.iter_mut().find(|c| c.worker == *wname)
+                        {
+                            c.eligible = false;
+                            c.can_run_now = false;
+                            c.reject_reason =
+                                Some("admission hook rejected or timed out".to_string());
+                        }
+                        continue;
+                    }
+                    admitted = true;
+                }
+                selected = Some(wname.clone());
+                break;
+            }
+
+            if let Some(w) = selected {
+                chosen_worker = w;
+            } else {
+                chosen_worker = req.client_worker.clone();
+                reason = "all eligible workers rejected by admission hook; falling back to local"
+                    .to_string();
+            }
+        }
+
+        let local = chosen_worker == req.client_worker;
+        if local {
+            self.metrics
+                .placements_local
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.metrics
+                .placements_remote
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
+        let chosen_cand = decision
+            .candidates
+            .iter()
+            .find(|c| c.worker == chosen_worker);
+        let warm = chosen_cand.map(|c| c.warm).unwrap_or(false);
+        let expected_duration_secs = chosen_cand
+            .map(|c| c.duration_secs)
+            .unwrap_or(kind_cfg.default_duration_secs);
+        let worker_url = snapshots
+            .iter()
+            .find(|s| s.name == chosen_worker)
+            .and_then(|s| s.url.clone());
+
+        let expires_at = now + self.config.ticket_ttl_secs as i64;
+
+        self.store
+            .insert_placement(&NewPlacement {
+                id: &ticket_id,
+                tenant: &tenant_cfg.name,
+                kind: &req.kind,
+                key_hash: &key_hash,
+                repo: &req.key.repo,
+                tasks: &req.key.tasks,
+                dir: &req.dir,
+                workspace_hash: &ws_hash,
+                client_worker: &req.client_worker,
+                chosen_worker: &chosen_worker,
+                local,
+                policy: self.config.policy,
+                reason: &reason,
+                warm,
+                expected_peak_mb: decision.expected_peak_mb,
+                expected_duration_secs,
+                candidates: &decision.candidates,
+                created_at: now,
+            })
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+        {
+            let mut tickets = self.active_tickets.write().await;
+            let mut tokens = self.job_tokens.write().await;
+            tokens.insert(job_token.clone(), ticket_id.clone());
+            tickets.insert(
+                ticket_id.clone(),
+                ActiveTicketRecord {
+                    ticket_id: ticket_id.clone(),
+                    tenant: tenant_cfg.name.clone(),
+                    worker: chosen_worker.clone(),
+                    local,
+                    reason: reason.clone(),
+                    worker_url: worker_url.clone(),
+                    job_token: job_token.clone(),
+                    workspace_hash: ws_hash.clone(),
+                    expected_peak_mb: decision.expected_peak_mb,
+                    expected_duration_secs,
+                    warm,
+                    admitted,
+                    created_at: now,
+                    expires_at,
+                },
+            );
+        }
+
+        info!(
+            ticket = %ticket_id,
+            tenant = %tenant_cfg.name,
+            kind = %req.kind,
+            worker = %chosen_worker,
+            local,
+            policy = self.config.policy.as_str(),
+            reason = %reason,
+            "placement created"
+        );
+
+        Ok(PlacementResponse {
+            worker: chosen_worker,
+            ticket: ticket_id,
+            local,
+            reason,
+            worker_url,
+            job_token: Some(job_token),
+            workspace_hash: ws_hash,
+            expected_peak_mb: decision.expected_peak_mb,
+            warm,
+        })
+    }
 }
 
 pub fn build_router(state: Arc<CoordinatorState>) -> Router {
+    let cache_routes = Router::new()
+        .route(
+            "/v1/cache/{key}",
+            get(cache_get).head(cache_head).put(cache_put),
+        )
+        .layer(DefaultBodyLimit::disable());
+
     Router::new()
         .route("/health", get(health))
+        .route("/metrics", get(prometheus_metrics))
         .route(
             "/v1/placements",
             post(create_placement).get(list_placements),
         )
+        .route("/v1/placements/batch", post(create_batch_placement))
         .route("/v1/tickets/{id}", get(get_ticket).delete(finish_ticket))
         .route("/v1/tickets/{id}/renew", post(renew_ticket))
         .route("/v1/workers/heartbeat", post(worker_heartbeat))
         .route("/v1/workers/verify-job-token", post(verify_job_token))
         .route("/v1/status", get(get_status))
+        .merge(cache_routes)
         .with_state(state)
 }
 
-/// Start the coordinator HTTP server and background ticket reaper.
-/// Returns the bound socket address and a join handle for the server task.
+/// Start the coordinator HTTP(S) server and background ticket reaper.
 pub async fn start_server(
     config: CoordinatorConfig,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<Result<()>>)> {
@@ -199,13 +537,13 @@ pub async fn start_server_with_state(
         }
     });
 
+    let tls_cert = state.config.tls_cert.clone();
+    let tls_key = state.config.tls_key.clone();
     let app = build_router(state);
-    info!(bind = %addr, "coordinator listening");
+    info!(bind = %addr, tls = tls_cert.is_some(), "coordinator listening");
 
     let handle = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .await
-            .context("coordinator server exited with error")
+        tls::serve_with_optional_tls(listener, app, tls_cert.as_deref(), tls_key.as_deref()).await
     });
 
     Ok((addr, handle))
@@ -225,6 +563,141 @@ fn now_epoch() -> i64 {
 
 async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "status": "ok" }))
+}
+
+async fn prometheus_metrics(State(state): State<Arc<CoordinatorState>>) -> Response {
+    let now = now_epoch();
+    let timeout = state.config.worker_timeout_secs as i64;
+    let total_workers = state.config.workers.len();
+    let healthy_workers = {
+        let live = state.live_workers.read().await;
+        live.values()
+            .filter(|w| (now - w.last_seen) <= timeout)
+            .count()
+    };
+    let active_tickets = state.active_tickets.read().await.len();
+    let policy = state.config.policy.as_str();
+    let local_count = state.metrics.placements_local.load(Ordering::Relaxed);
+    let remote_count = state.metrics.placements_remote.load(Ordering::Relaxed);
+
+    let (hits, misses, puts, served, stored) = match &state.cache {
+        Some(c) => (
+            c.metrics.hits.load(Ordering::Relaxed),
+            c.metrics.misses.load(Ordering::Relaxed),
+            c.metrics.puts.load(Ordering::Relaxed),
+            c.metrics.bytes_served.load(Ordering::Relaxed),
+            c.metrics.bytes_stored.load(Ordering::Relaxed),
+        ),
+        None => (0, 0, 0, 0, 0),
+    };
+
+    let body = format!(
+        "# TYPE relevo_placements_total counter\n\
+         relevo_placements_total{{policy=\"{policy}\",outcome=\"local\"}} {local_count}\n\
+         relevo_placements_total{{policy=\"{policy}\",outcome=\"remote\"}} {remote_count}\n\
+         # TYPE relevo_active_tickets gauge\n\
+         relevo_active_tickets {active_tickets}\n\
+         # TYPE relevo_workers_healthy gauge\n\
+         relevo_workers_healthy {healthy_workers}\n\
+         # TYPE relevo_workers_total gauge\n\
+         relevo_workers_total {total_workers}\n\
+         # TYPE relevo_cache_hits_total counter\n\
+         relevo_cache_hits_total {hits}\n\
+         # TYPE relevo_cache_misses_total counter\n\
+         relevo_cache_misses_total {misses}\n\
+         # TYPE relevo_cache_puts_total counter\n\
+         relevo_cache_puts_total {puts}\n\
+         # TYPE relevo_cache_bytes_served_total counter\n\
+         relevo_cache_bytes_served_total {served}\n\
+         # TYPE relevo_cache_bytes_stored_total counter\n\
+         relevo_cache_bytes_stored_total {stored}\n"
+    );
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )
+        .body(Body::from(body))
+        .unwrap()
+}
+
+async fn cache_head(
+    State(state): State<Arc<CoordinatorState>>,
+    headers: HeaderMap,
+    AxumPath(key): AxumPath<String>,
+) -> Result<Response, StatusCode> {
+    let Some(cache) = &state.cache else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let Some(tenant) = state.authenticate_cache_tenant(&headers).await else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    if !CacheStore::validate_key(&key) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    match cache.head(&tenant, &key).await {
+        Ok(Some(len)) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_LENGTH, len.to_string())
+            .body(Body::empty())
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
+        Ok(None) => Err(StatusCode::NOT_FOUND),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn cache_get(
+    State(state): State<Arc<CoordinatorState>>,
+    headers: HeaderMap,
+    AxumPath(key): AxumPath<String>,
+) -> Result<Response, StatusCode> {
+    let Some(cache) = &state.cache else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let Some(tenant) = state.authenticate_cache_tenant(&headers).await else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    if !CacheStore::validate_key(&key) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    match cache.get(&tenant, &key).await {
+        Ok(Some((len, file))) => {
+            let stream = ReaderStream::new(file);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::CONTENT_LENGTH, len.to_string())
+                .body(Body::from_stream(stream))
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        }
+        Ok(None) => Err(StatusCode::NOT_FOUND),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn cache_put(
+    State(state): State<Arc<CoordinatorState>>,
+    headers: HeaderMap,
+    AxumPath(key): AxumPath<String>,
+    body: Body,
+) -> Result<StatusCode, StatusCode> {
+    let Some(cache) = &state.cache else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let Some(tenant) = state.authenticate_cache_tenant(&headers).await else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    if !CacheStore::validate_key(&key) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let stream = body.into_data_stream();
+    cache
+        .put_stream(&tenant, &key, stream)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::CREATED)
 }
 
 async fn worker_heartbeat(
@@ -332,7 +805,6 @@ async fn create_placement(
         return Err((StatusCode::UNAUTHORIZED, "invalid tenant token".to_string()));
     };
 
-    // Validate `dir` format and ownership when coordinator can verify client_uid.
     let dir_path = Path::new(&req.dir);
     validate_clean_abs_dir(dir_path).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     #[cfg(unix)]
@@ -343,256 +815,78 @@ async fn create_placement(
     let now = now_epoch();
     state.reap_expired_tickets(now).await;
 
-    let ws_hash = workspace_hash(&req.client_worker, &req.dir);
-    let key_hash = req.key.hash_hex(&req.kind);
-    let kind_cfg = state.config.kind_config(&req.kind);
+    let resp = state.place_one(tenant_cfg, &req, now).await?;
+    Ok(Json(resp))
+}
 
-    let history = state
-        .store
-        .load_history(&tenant_cfg.name, &req.kind, &key_hash, &ws_hash)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Build worker snapshots exclusively for this tenant.
-    let snapshots = {
-        let live = state.live_workers.read().await;
-        let tickets = state.active_tickets.read().await;
-        let timeout = state.config.worker_timeout_secs as i64;
-
-        let mut list = Vec::new();
-        for wcfg in state
-            .config
-            .workers
-            .iter()
-            .filter(|w| w.tenant == tenant_cfg.name)
-        {
-            let live_rec = live.get(&(tenant_cfg.name.clone(), wcfg.name.clone()));
-            let active_for_worker: Vec<ActiveTicketInfo> = tickets
-                .values()
-                .filter(|t| t.tenant == tenant_cfg.name && t.worker == wcfg.name)
-                .map(|t| ActiveTicketInfo {
-                    ticket_id: t.ticket_id.clone(),
-                    expected_peak_mb: t.expected_peak_mb,
-                    expected_duration_secs: t.expected_duration_secs,
-                    created_at: t.created_at,
-                })
-                .collect();
-
-            match live_rec {
-                Some(lr) => {
-                    let healthy = (now - lr.last_seen) <= timeout;
-                    list.push(WorkerSnapshot {
-                        name: wcfg.name.clone(),
-                        url: Some(lr.url.clone()),
-                        healthy,
-                        speed: wcfg.speed,
-                        max_jobs: lr.max_jobs,
-                        priority: wcfg.priority,
-                        last_resort: wcfg.last_resort,
-                        kinds: wcfg.kinds.clone(),
-                        max_job_mb: wcfg.max_job_mb,
-                        free_mb: lr.free_mb,
-                        total_mb: lr.total_mb,
-                        cores: lr.cores,
-                        load_1m: lr.load_1m,
-                        has_admission_hook: lr.has_admission_hook,
-                        admit_token: lr.admit_token.clone(),
-                        running_jobs: lr.running_jobs.clone(),
-                        warm_workspaces: lr.warm_workspaces.clone(),
-                        live_daemons: lr.live_daemons.clone(),
-                        active_tickets: active_for_worker,
-                    });
-                }
-                None => {
-                    list.push(WorkerSnapshot {
-                        name: wcfg.name.clone(),
-                        url: None,
-                        healthy: false,
-                        speed: wcfg.speed,
-                        max_jobs: wcfg.max_jobs,
-                        priority: wcfg.priority,
-                        last_resort: wcfg.last_resort,
-                        kinds: wcfg.kinds.clone(),
-                        max_job_mb: wcfg.max_job_mb,
-                        free_mb: 0,
-                        total_mb: 0,
-                        cores: 1,
-                        load_1m: 0.0,
-                        has_admission_hook: false,
-                        admit_token: None,
-                        running_jobs: Vec::new(),
-                        warm_workspaces: HashSet::new(),
-                        live_daemons: Vec::new(),
-                        active_tickets: active_for_worker,
-                    });
-                }
-            }
-        }
-        list
+async fn create_batch_placement(
+    State(state): State<Arc<CoordinatorState>>,
+    headers: HeaderMap,
+    Json(req): Json<BatchPlacementRequest>,
+) -> Result<Json<BatchPlacementResponse>, (StatusCode, String)> {
+    let Some(tenant_cfg) = state.authenticate_tenant(&headers) else {
+        return Err((StatusCode::UNAUTHORIZED, "invalid tenant token".to_string()));
     };
-
-    let params = PlacementParams {
-        policy: state.config.policy,
-        alpha: state.config.alpha,
-        memory_margin_mb: state.config.memory_margin_mb,
-        peak_margin_ratio: state.config.peak_margin_ratio,
-        default_upload_bytes_per_sec: state.config.default_upload_bytes_per_sec,
-        default_upload_overhead_secs: state.config.default_upload_overhead_secs,
-        kind_cfg: &kind_cfg,
-        workspace_hash: &ws_hash,
-        now,
-    };
-
-    let mut decision = evaluate_placement(&params, &req, &snapshots, &history);
-    let ticket_id = uuid::Uuid::new_v4().to_string();
-    let job_token = generate_random_token();
-
-    let mut chosen_worker = req.client_worker.clone();
-    let mut reason = decision.reason.clone();
-    let mut admitted = false;
-
-    if !decision.forced_local {
-        let mut selected = None;
-        for wname in &decision.ranked_workers {
-            let Some(snap) = snapshots.iter().find(|s| s.name == *wname) else {
-                continue;
-            };
-            if snap.has_admission_hook
-                && let (Some(url), Some(admit_tok)) = (&snap.url, &snap.admit_token)
-            {
-                let admit_url = format!("{}/v1/admit", url.trim_end_matches('/'));
-                let label = format!("{}:{}", req.kind, req.key.repo);
-                let resp = state
-                    .http
-                    .post(&admit_url)
-                    .bearer_auth(admit_tok)
-                    .json(&AdmitRequest {
-                        ticket_id: ticket_id.clone(),
-                        memory_mb: decision.expected_peak_mb,
-                        label,
-                    })
-                    .send()
-                    .await;
-
-                let ok = match resp {
-                    Ok(r) if r.status().is_success() => r
-                        .json::<AdmitResponse>()
-                        .await
-                        .map(|a| a.admitted)
-                        .unwrap_or(false),
-                    _ => false,
-                };
-
-                if !ok {
-                    warn!(worker = %wname, ticket = %ticket_id, "admission hook rejected worker");
-                    if let Some(c) = decision.candidates.iter_mut().find(|c| c.worker == *wname) {
-                        c.eligible = false;
-                        c.can_run_now = false;
-                        c.reject_reason = Some("admission hook rejected or timed out".to_string());
-                    }
-                    continue;
-                }
-                admitted = true;
-            }
-            selected = Some(wname.clone());
-            break;
-        }
-
-        if let Some(w) = selected {
-            chosen_worker = w;
-        } else {
-            chosen_worker = req.client_worker.clone();
-            reason = "all eligible workers rejected by admission hook; falling back to local"
-                .to_string();
-        }
+    if req.shards.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "shards must not be empty".to_string(),
+        ));
     }
 
-    let local = chosen_worker == req.client_worker;
-    let chosen_cand = decision
-        .candidates
-        .iter()
-        .find(|c| c.worker == chosen_worker);
-    let warm = chosen_cand.map(|c| c.warm).unwrap_or(false);
-    let expected_duration_secs = chosen_cand
-        .map(|c| c.duration_secs)
-        .unwrap_or(kind_cfg.default_duration_secs);
-    let worker_url = snapshots
-        .iter()
-        .find(|s| s.name == chosen_worker)
-        .and_then(|s| s.url.clone());
+    let dir_path = Path::new(&req.dir);
+    validate_clean_abs_dir(dir_path).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    #[cfg(unix)]
+    if let Some(uid) = tenant_cfg.client_uid {
+        verify_dir_ownership(dir_path, uid).map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    }
 
-    let expires_at = now + state.config.ticket_ttl_secs as i64;
+    let now = now_epoch();
+    state.reap_expired_tickets(now).await;
 
-    state
-        .store
-        .insert_placement(&NewPlacement {
-            id: &ticket_id,
-            tenant: &tenant_cfg.name,
-            kind: &req.kind,
-            key_hash: &key_hash,
-            repo: &req.key.repo,
-            tasks: &req.key.tasks,
-            dir: &req.dir,
-            workspace_hash: &ws_hash,
-            client_worker: &req.client_worker,
-            chosen_worker: &chosen_worker,
-            local,
-            policy: state.config.policy,
-            reason: &reason,
-            warm,
-            expected_peak_mb: decision.expected_peak_mb,
-            expected_duration_secs,
-            candidates: &decision.candidates,
-            created_at: now,
+    // Order shards by historical EWMA duration descending (Longest Processing Time first).
+    let mut order: Vec<(usize, f64)> = req
+        .shards
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| {
+            let key_hash = s.key.hash_hex(&req.kind);
+            let dur = state
+                .store
+                .estimate_key_duration(&tenant_cfg.name, &req.kind, &key_hash)
+                .ok()
+                .flatten()
+                .unwrap_or(0.0);
+            (idx, dur)
         })
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .collect();
+    order.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
 
-    {
-        let mut tickets = state.active_tickets.write().await;
-        let mut tokens = state.job_tokens.write().await;
-        tokens.insert(job_token.clone(), ticket_id.clone());
-        tickets.insert(
-            ticket_id.clone(),
-            ActiveTicketRecord {
-                ticket_id: ticket_id.clone(),
-                tenant: tenant_cfg.name.clone(),
-                worker: chosen_worker.clone(),
-                local,
-                reason: reason.clone(),
-                worker_url: worker_url.clone(),
-                job_token: job_token.clone(),
-                workspace_hash: ws_hash.clone(),
-                expected_peak_mb: decision.expected_peak_mb,
-                expected_duration_secs,
-                warm,
-                admitted,
-                created_at: now,
-                expires_at,
-            },
-        );
+    let mut placements_by_idx: Vec<Option<BatchShardPlacement>> = vec![None; req.shards.len()];
+    for (idx, _est) in order {
+        let shard = &req.shards[idx];
+        let single_req = PlacementRequest {
+            kind: req.kind.clone(),
+            key: shard.key.clone(),
+            dir: req.dir.clone(),
+            client_worker: req.client_worker.clone(),
+            args: shard.args.clone(),
+            dir_size_bytes: req.dir_size_bytes,
+            where_override: req.where_override.clone(),
+        };
+        let placement = state.place_one(tenant_cfg, &single_req, now).await?;
+        placements_by_idx[idx] = Some(BatchShardPlacement {
+            shard_id: shard.shard_id.clone(),
+            placement,
+        });
     }
 
-    info!(
-        ticket = %ticket_id,
-        tenant = %tenant_cfg.name,
-        kind = %req.kind,
-        worker = %chosen_worker,
-        local,
-        policy = state.config.policy.as_str(),
-        reason = %reason,
-        "placement created"
-    );
-
-    Ok(Json(PlacementResponse {
-        worker: chosen_worker,
-        ticket: ticket_id,
-        local,
-        reason,
-        worker_url,
-        job_token: Some(job_token),
-        workspace_hash: ws_hash,
-        expected_peak_mb: decision.expected_peak_mb,
-        warm,
-    }))
+    let shards = placements_by_idx.into_iter().flatten().collect();
+    Ok(Json(BatchPlacementResponse { shards }))
 }
 
 async fn get_ticket(
@@ -639,7 +933,7 @@ async fn renew_ticket(
     let now = now_epoch();
     state.reap_expired_tickets(now).await;
 
-    let mut tickets = state.active_tickets.write().await;
+    let mut tickets = self_or_state(&state).active_tickets.write().await;
     let Some(t) = tickets.get_mut(&id) else {
         return Err(StatusCode::NOT_FOUND);
     };
@@ -651,6 +945,10 @@ async fn renew_ticket(
         ticket: id,
         expires_at: t.expires_at,
     }))
+}
+
+fn self_or_state(state: &Arc<CoordinatorState>) -> &CoordinatorState {
+    state.as_ref()
 }
 
 async fn finish_ticket(
@@ -841,7 +1139,7 @@ async fn list_placements(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::JobKey;
+    use crate::protocol::{BatchShardSpec, JobKey};
     use crate::security::hash_token;
 
     fn test_config() -> CoordinatorConfig {
@@ -991,5 +1289,170 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn cache_endpoints_metrics_and_batch_placement_spread_across_workers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = CoordinatorConfig {
+            cache_dir: Some(tmp.path().join("cache")),
+            max_cache_gb: 1,
+            tenants: vec![
+                TenantConfig {
+                    name: "alice".to_string(),
+                    token_hash: hash_token("alice-secret"),
+                    client_uid: None,
+                },
+                TenantConfig {
+                    name: "bob".to_string(),
+                    token_hash: hash_token("bob-secret"),
+                    client_uid: None,
+                },
+            ],
+            workers: vec![
+                CoordinatorWorkerConfig {
+                    name: "w1".to_string(),
+                    tenant: "alice".to_string(),
+                    token_hash: hash_token("tok-w1"),
+                    speed: 0.5,
+                    max_jobs: 1,
+                    priority: 10,
+                    last_resort: false,
+                    kinds: Vec::new(),
+                    max_job_mb: None,
+                },
+                CoordinatorWorkerConfig {
+                    name: "w2".to_string(),
+                    tenant: "alice".to_string(),
+                    token_hash: hash_token("tok-w2"),
+                    speed: 0.5,
+                    max_jobs: 1,
+                    priority: 10,
+                    last_resort: false,
+                    kinds: Vec::new(),
+                    max_job_mb: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let state = CoordinatorState::new(cfg, Store::open_in_memory().unwrap()).unwrap();
+        let (addr, _) = start_server_with_state(Arc::clone(&state), "127.0.0.1:0")
+            .await
+            .unwrap();
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        // Register both workers for Alice.
+        for (name, tok) in [("w1", "tok-w1"), ("w2", "tok-w2")] {
+            http.post(format!("{base}/v1/workers/heartbeat"))
+                .bearer_auth(tok)
+                .json(&WorkerHeartbeat {
+                    name: name.to_string(),
+                    tenant: "alice".to_string(),
+                    url: "http://127.0.0.1:9999".to_string(),
+                    free_mb: 8192,
+                    total_mb: 16384,
+                    cores: 8,
+                    load_1m: 0.1,
+                    max_jobs: 1,
+                    has_admission_hook: false,
+                    admit_token: None,
+                    running_jobs: Vec::new(),
+                    warm_workspaces: Vec::new(),
+                    live_daemons: Vec::new(),
+                    user_uid: None,
+                })
+                .send()
+                .await
+                .unwrap();
+        }
+
+        // Batch placement of 2 shards spreads them across w1 and w2!
+        let batch: BatchPlacementResponse = http
+            .post(format!("{base}/v1/placements/batch"))
+            .bearer_auth("alice-secret")
+            .json(&BatchPlacementRequest {
+                kind: "gradle".to_string(),
+                dir: "/tmp/app".to_string(),
+                client_worker: "laptop".to_string(),
+                dir_size_bytes: Some(1000),
+                where_override: None,
+                shards: vec![
+                    BatchShardSpec {
+                        shard_id: "shard-1".to_string(),
+                        key: JobKey {
+                            repo: "app".to_string(),
+                            tasks: vec![":a:test".to_string()],
+                        },
+                        args: vec![":a:test".to_string()],
+                    },
+                    BatchShardSpec {
+                        shard_id: "shard-2".to_string(),
+                        key: JobKey {
+                            repo: "app".to_string(),
+                            tasks: vec![":b:test".to_string()],
+                        },
+                        args: vec![":b:test".to_string()],
+                    },
+                ],
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        assert_eq!(batch.shards.len(), 2);
+        let chosen: HashSet<&str> = batch
+            .shards
+            .iter()
+            .map(|s| s.placement.worker.as_str())
+            .collect();
+        assert_eq!(chosen, HashSet::from(["w1", "w2"]));
+
+        // Cache PUT with Basic job:<job_token> from shard-1, GET with Basic relevo:<alice-secret>.
+        let job_tok = batch.shards[0].placement.job_token.as_ref().unwrap();
+        let put = http
+            .put(format!("{base}/v1/cache/entry_abc123"))
+            .basic_auth("job", Some(job_tok))
+            .body("cached-artifact-bytes")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::CREATED);
+
+        let get_ok = http
+            .get(format!("{base}/v1/cache/entry_abc123"))
+            .basic_auth("relevo", Some("alice-secret"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_ok.status(), StatusCode::OK);
+        assert_eq!(get_ok.text().await.unwrap(), "cached-artifact-bytes");
+
+        // Bob cannot read Alice's cache entry.
+        let bob_get = http
+            .get(format!("{base}/v1/cache/entry_abc123"))
+            .basic_auth("relevo", Some("bob-secret"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bob_get.status(), StatusCode::NOT_FOUND);
+
+        // Prometheus /metrics exposes aggregate counters without tenant names.
+        let metrics = http
+            .get(format!("{base}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(metrics.contains("relevo_cache_hits_total 1"));
+        assert!(metrics.contains("relevo_cache_puts_total 1"));
+        assert!(metrics.contains("relevo_workers_healthy 2"));
+        assert!(!metrics.contains("alice"));
     }
 }
