@@ -101,6 +101,7 @@ async fn run_gradle_suite(gradle_version: &str) {
             last_resort: false,
             kinds: vec!["gradle".to_string()],
             max_job_mb: None,
+            machine: None,
         }],
         ..Default::default()
     };
@@ -496,6 +497,7 @@ tasks.register('test') {{
                 last_resort: false,
                 kinds: vec!["gradle".to_string()],
                 max_job_mb: None,
+                machine: None,
             },
             CoordinatorWorkerConfig {
                 name: "w2".to_string(),
@@ -507,6 +509,7 @@ tasks.register('test') {{
                 last_resort: false,
                 kinds: vec!["gradle".to_string()],
                 max_job_mb: None,
+                machine: None,
             },
         ],
         ..Default::default()
