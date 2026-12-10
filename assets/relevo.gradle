@@ -21,11 +21,58 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
-// Apply only to the root build and avoid recursion when already inside relevo.
+// Apply only to the root build and honor explicit disable.
 if (gradle.parent != null) {
     return
 }
-if (System.getenv('RELEVO_ACTIVE') == '1' || System.getenv('RELEVO_DISABLE') == '1') {
+if (System.getenv('RELEVO_DISABLE') == '1') {
+    return
+}
+
+// Configure Gradle's HTTP Remote Build Cache in settingsEvaluated (safe under
+// --configuration-cache and isolated projects, and runs on both local and remote builds).
+gradle.settingsEvaluated { settings ->
+    def cacheFlag = settings.providers.environmentVariable('RELEVO_CACHE').getOrNull()
+    def explicitUrl = settings.providers.environmentVariable('RELEVO_CACHE_URL').getOrNull()
+    if (cacheFlag != '1' && cacheFlag != 'true' && (explicitUrl == null || explicitUrl.trim().isEmpty())) {
+        return
+    }
+    def coordUrl = settings.providers.environmentVariable('RELEVO_COORDINATOR_URL').getOrNull()
+    String cacheUrl = (explicitUrl != null && !explicitUrl.trim().isEmpty())
+        ? explicitUrl.trim()
+        : (coordUrl != null && !coordUrl.trim().isEmpty()
+            ? "${coordUrl.trim().replaceAll('/+$', '')}/v1/cache/"
+            : null)
+    if (cacheUrl == null) {
+        return
+    }
+    if (!cacheUrl.endsWith('/')) {
+        cacheUrl = "${cacheUrl}/"
+    }
+    def cacheUser = settings.providers.environmentVariable('RELEVO_CACHE_USER').getOrNull() ?: 'relevo'
+    def cachePass = settings.providers.environmentVariable('RELEVO_CACHE_PASS').getOrNull()
+        ?: settings.providers.environmentVariable('RELEVO_TOKEN').getOrNull()
+    if (cachePass == null || cachePass.isEmpty()) {
+        return
+    }
+    def pushFlag = settings.providers.environmentVariable('RELEVO_CACHE_PUSH').getOrNull()
+    boolean allowPush = (pushFlag == null || (pushFlag != '0' && pushFlag != 'false'))
+
+    settings.buildCache {
+        remote(org.gradle.caching.http.HttpBuildCache) {
+            url = settings.uri(cacheUrl)
+            allowInsecureProtocol = cacheUrl.startsWith('http://')
+            push = allowPush
+            credentials {
+                username = cacheUser
+                password = cachePass
+            }
+        }
+    }
+}
+
+// Avoid placement recursion when already running inside relevo (local child or remote worker).
+if (System.getenv('RELEVO_ACTIVE') == '1') {
     return
 }
 

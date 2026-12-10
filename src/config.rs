@@ -235,6 +235,18 @@ pub struct CoordinatorConfig {
     pub default_upload_overhead_secs: f64,
     #[serde(default = "default_admission_timeout_secs")]
     pub admission_timeout_secs: u64,
+    #[serde(default)]
+    pub cache_dir: Option<PathBuf>,
+    #[serde(default = "default_max_cache_gb")]
+    pub max_cache_gb: u64,
+    #[serde(default)]
+    pub max_cache_bytes: Option<u64>,
+    #[serde(default)]
+    pub tls_cert: Option<PathBuf>,
+    #[serde(default)]
+    pub tls_key: Option<PathBuf>,
+    #[serde(default)]
+    pub tls_ca_cert: Option<PathBuf>,
     #[serde(default = "default_kinds")]
     pub kinds: HashMap<String, KindConfig>,
     #[serde(default)]
@@ -287,6 +299,10 @@ fn default_admission_timeout_secs() -> u64 {
     10
 }
 
+fn default_max_cache_gb() -> u64 {
+    10
+}
+
 impl Default for CoordinatorConfig {
     fn default() -> Self {
         Self {
@@ -302,6 +318,12 @@ impl Default for CoordinatorConfig {
             default_upload_bytes_per_sec: default_upload_bytes_per_sec(),
             default_upload_overhead_secs: default_upload_overhead_secs(),
             admission_timeout_secs: default_admission_timeout_secs(),
+            cache_dir: None,
+            max_cache_gb: default_max_cache_gb(),
+            max_cache_bytes: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_ca_cert: None,
             kinds: default_kinds(),
             tenants: Vec::new(),
             workers: Vec::new(),
@@ -369,6 +391,38 @@ impl CoordinatorConfig {
         {
             self.worker_timeout_secs = parsed;
         }
+        if let Ok(v) = std::env::var("RELEVO_CACHE_DIR") {
+            self.cache_dir = if v.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(v))
+            };
+        }
+        if let Ok(v) = std::env::var("RELEVO_MAX_CACHE_GB")
+            && let Ok(parsed) = v.parse()
+        {
+            self.max_cache_gb = parsed;
+        }
+        if let Ok(v) = std::env::var("RELEVO_TLS_CERT")
+            && !v.is_empty()
+        {
+            self.tls_cert = Some(PathBuf::from(v));
+        }
+        if let Ok(v) = std::env::var("RELEVO_TLS_KEY")
+            && !v.is_empty()
+        {
+            self.tls_key = Some(PathBuf::from(v));
+        }
+        if let Ok(v) = std::env::var("RELEVO_TLS_CA_CERT")
+            && !v.is_empty()
+        {
+            self.tls_ca_cert = Some(PathBuf::from(v));
+        }
+    }
+
+    pub fn effective_max_cache_bytes(&self) -> u64 {
+        self.max_cache_bytes
+            .unwrap_or_else(|| self.max_cache_gb.saturating_mul(1024 * 1024 * 1024))
     }
 
     pub fn kind_config(&self, kind: &str) -> KindConfig {
@@ -416,6 +470,14 @@ pub struct WorkerConfig {
     pub admission_hook: Option<String>,
     #[serde(default = "default_admission_timeout_secs")]
     pub admission_timeout_secs: u64,
+    #[serde(default)]
+    pub enable_build_cache: bool,
+    #[serde(default)]
+    pub tls_cert: Option<PathBuf>,
+    #[serde(default)]
+    pub tls_key: Option<PathBuf>,
+    #[serde(default)]
+    pub tls_ca_cert: Option<PathBuf>,
     #[serde(default)]
     pub job_env: HashMap<String, String>,
 }
@@ -469,6 +531,10 @@ impl Default for WorkerConfig {
             min_free_gb: default_min_free_gb(),
             admission_hook: None,
             admission_timeout_secs: default_admission_timeout_secs(),
+            enable_build_cache: false,
+            tls_cert: None,
+            tls_key: None,
+            tls_ca_cert: None,
             job_env: HashMap::new(),
         }
     }
@@ -580,6 +646,24 @@ impl WorkerConfig {
         if let Ok(v) = std::env::var("RELEVO_ADMISSION_HOOK") {
             self.admission_hook = if v.is_empty() { None } else { Some(v) };
         }
+        if let Ok(v) = std::env::var("RELEVO_CACHE") {
+            self.enable_build_cache = matches!(v.as_str(), "1" | "true" | "TRUE");
+        }
+        if let Ok(v) = std::env::var("RELEVO_TLS_CERT")
+            && !v.is_empty()
+        {
+            self.tls_cert = Some(PathBuf::from(v));
+        }
+        if let Ok(v) = std::env::var("RELEVO_TLS_KEY")
+            && !v.is_empty()
+        {
+            self.tls_key = Some(PathBuf::from(v));
+        }
+        if let Ok(v) = std::env::var("RELEVO_TLS_CA_CERT")
+            && !v.is_empty()
+        {
+            self.tls_ca_cert = Some(PathBuf::from(v));
+        }
     }
 
     pub fn effective_advertise_url(&self, actual_bind: &str) -> String {
@@ -615,6 +699,12 @@ pub struct ClientConfig {
     pub renew_interval_secs: u64,
     #[serde(default = "default_connect_timeout_secs")]
     pub connect_timeout_secs: u64,
+    #[serde(default)]
+    pub enable_build_cache: bool,
+    #[serde(default = "default_true")]
+    pub build_cache_push: bool,
+    #[serde(default)]
+    pub tls_ca_cert: Option<PathBuf>,
     #[serde(default = "default_kinds")]
     pub kinds: HashMap<String, KindConfig>,
     #[serde(default)]
@@ -633,6 +723,10 @@ fn default_connect_timeout_secs() -> u64 {
     5
 }
 
+fn default_true() -> bool {
+    true
+}
+
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
@@ -641,6 +735,9 @@ impl Default for ClientConfig {
             client_worker: hostname_or_default(),
             renew_interval_secs: default_renew_secs(),
             connect_timeout_secs: default_connect_timeout_secs(),
+            enable_build_cache: false,
+            build_cache_push: true,
+            tls_ca_cert: None,
             kinds: default_kinds(),
             forward_env: vec![
                 "CI".to_string(),
@@ -698,6 +795,17 @@ impl ClientConfig {
             && let Ok(parsed) = v.parse()
         {
             self.connect_timeout_secs = parsed;
+        }
+        if let Ok(v) = std::env::var("RELEVO_CACHE") {
+            self.enable_build_cache = matches!(v.as_str(), "1" | "true" | "TRUE");
+        }
+        if let Ok(v) = std::env::var("RELEVO_CACHE_PUSH") {
+            self.build_cache_push = !matches!(v.as_str(), "0" | "false" | "FALSE");
+        }
+        if let Ok(v) = std::env::var("RELEVO_TLS_CA_CERT")
+            && !v.is_empty()
+        {
+            self.tls_ca_cert = Some(PathBuf::from(v));
         }
     }
 
