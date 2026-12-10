@@ -14,6 +14,8 @@ import org.gradle.tooling.events.FailureResult
 import org.gradle.tooling.events.FinishEvent
 import org.gradle.tooling.events.OperationCompletionListener
 
+import java.lang.management.ManagementFactory
+import java.lang.management.MemoryPoolMXBean
 import java.nio.file.Files
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -79,9 +81,44 @@ if (System.getenv('RELEVO_ACTIVE') == '1') {
 // Holds ephemeral in-memory state for the active build only (never serialized into
 // BuildServiceParameters or the Gradle configuration cache).
 class RelevoEphemeralState {
-    static final AtomicReference<Map<String, Object>> LAST_PLACEMENT = new AtomicReference<>(null)
+    static final AtomicReference<Map<String, Object>> PENDING_DECISION = new AtomicReference<>(null)
     static final AtomicReference<Map<String, Object>> ACTIVE_LOCAL_LEASE = new AtomicReference<>(null)
     static final AtomicReference<ScheduledExecutorService> RENEWER = new AtomicReference<>(null)
+
+    static long measurePeakMemoryMb() {
+        // Prefer OS high-water mark (VmHWM in /proc/self/status on Linux) when available.
+        long osPeakMb = 0L
+        try {
+            File procStatus = new File('/proc/self/status')
+            if (procStatus.isFile()) {
+                for (String line : procStatus.readLines('UTF-8')) {
+                    if (line.startsWith('VmHWM:') || line.startsWith('RssAnon:')) {
+                        String[] parts = line.split('\\s+')
+                        if (parts.length >= 2) {
+                            long kb = Long.parseLong(parts[1])
+                            long mb = (long) ((kb + 1023L).intdiv(1024L))
+                            osPeakMb = Math.max(osPeakMb, mb)
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // Also sum JVM peak memory pool usage (heap + metaspace + code cache).
+        long jvmPeakBytes = 0L
+        try {
+            for (MemoryPoolMXBean pool : ManagementFactory.getMemoryPoolMXBeans()) {
+                def peak = pool.getPeakUsage()
+                if (peak != null && peak.used > 0) {
+                    jvmPeakBytes += peak.used
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        long jvmPeakMb = Math.max(1L, (long) ((jvmPeakBytes + (1024L * 1024L - 1L)).intdiv(1024L * 1024L)))
+        return Math.max(osPeakMb, jvmPeakMb)
+    }
 
     static void startLocalLease(String relevoBin, String ticketId, long startNanos) {
         stopLocalLease(0)
@@ -105,6 +142,7 @@ class RelevoEphemeralState {
     }
 
     static void stopLocalLease(int exitCode) {
+        PENDING_DECISION.set(null)
         ScheduledExecutorService sched = RENEWER.getAndSet(null)
         if (sched != null) {
             sched.shutdownNow()
@@ -117,14 +155,13 @@ class RelevoEphemeralState {
         String ticket = state.ticket as String
         long startNanos = state.startNanos as long
         double seconds = Math.max(0.01d, (System.nanoTime() - startNanos) / 1_000_000_000.0d)
-        Runtime rt = Runtime.getRuntime()
-        long usedMb = Math.max(1L, (long) ((rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)))
+        long peakMb = measurePeakMemoryMb()
         try {
             new ProcessBuilder(
                 bin, 'ticket', 'finish', ticket,
                 '--exit', String.valueOf(exitCode),
                 '--seconds', String.format(Locale.US, '%.3f', seconds),
-                '--peak-mb', String.valueOf(usedMb)
+                '--peak-mb', String.valueOf(peakMb)
             )
                 .redirectErrorStream(true)
                 .start()
@@ -137,21 +174,39 @@ class RelevoEphemeralState {
 
 interface RelevoPlaceParameters extends ValueSourceParameters {
     Property<String> getRelevoBin()
-    Property<String> getProjectRoot()
+    Property<String> getBuildRoot()
     ListProperty<String> getGradleArgs()
 }
 
 // ValueSource allows calling `relevo place --prepare` during configuration time in
-// Gradle 8 and 9 with --configuration-cache enabled. Returning a stable "local" key for
-// local placements preserves configuration cache reuse; returning "remote:<ticket>"
-// forces configuration so the init script can redirect StartParameter to the stub dir.
+// Gradle 8 and 9 with --configuration-cache enabled. Deduplicates within a single build
+// invocation when Gradle evaluates the fingerprint and then re-runs init.d on a CC miss.
 abstract class RelevoPlaceValueSource implements ValueSource<String, RelevoPlaceParameters> {
     @Override
     String obtain() {
         String bin = parameters.relevoBin.get()
-        String root = parameters.projectRoot.get()
+        String root = parameters.buildRoot.get()
         List<String> args = parameters.gradleArgs.get()
-        long startNanos = System.nanoTime()
+        String invKey = "${root}\u0000${args.join('\u0000')}"
+        long nowNanos = System.nanoTime()
+
+        // Reuse an in-flight decision made milliseconds ago during the CC fingerprint check
+        // of the same build invocation so we never double-place or leak a ticket.
+        Map<String, Object> cached = RelevoEphemeralState.PENDING_DECISION.get()
+        if (cached != null
+            && cached.invKey == invKey
+            && (nowNanos - (cached.createdNanos as long)) < TimeUnit.SECONDS.toNanos(15L)) {
+            return cached.decision as String
+        }
+
+        long timeoutSecs = 120L
+        try {
+            String envTimeout = System.getenv('RELEVO_PLACE_TIMEOUT_SECS')
+            if (envTimeout != null && !envTimeout.trim().isEmpty()) {
+                timeoutSecs = Math.max(5L, Long.parseLong(envTimeout.trim()))
+            }
+        } catch (Throwable ignored) {
+        }
 
         List<String> placeCmd = [
             bin, 'place',
@@ -168,25 +223,47 @@ abstract class RelevoPlaceValueSource implements ValueSource<String, RelevoPlace
             ProcessBuilder pb = new ProcessBuilder(placeCmd)
             pb.directory(new File(root))
             Process proc = pb.start()
-            String stdoutText = proc.inputStream.getText('UTF-8')
-            String stderrText = proc.errorStream.getText('UTF-8')
-            int code = proc.waitFor()
-            if (code == 0 && stdoutText != null && !stdoutText.trim().isEmpty()) {
-                placement = new JsonSlurper().parseText(stdoutText.trim()) as Map<String, Object>
-            } else if (stderrText != null && !stderrText.trim().isEmpty()) {
-                System.err.println("[relevo] placement failed; running locally: ${stderrText.trim()}")
+            StringBuilder outBuf = new StringBuilder()
+            StringBuilder errBuf = new StringBuilder()
+            Thread tOut = new Thread({
+                try { outBuf.append(proc.inputStream.getText('UTF-8')) } catch (Throwable ignored) {}
+            }, 'relevo-place-out')
+            Thread tErr = new Thread({
+                try { errBuf.append(proc.errorStream.getText('UTF-8')) } catch (Throwable ignored) {}
+            }, 'relevo-place-err')
+            tOut.setDaemon(true)
+            tErr.setDaemon(true)
+            tOut.start()
+            tErr.start()
+
+            boolean finished = proc.waitFor(timeoutSecs, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                System.err.println("[relevo] placement timed out after ${timeoutSecs}s; running locally")
+            } else {
+                tOut.join(2000)
+                tErr.join(2000)
+                String stdoutText = outBuf.toString().trim()
+                String stderrText = errBuf.toString().trim()
+                if (proc.exitValue() == 0 && !stdoutText.isEmpty()) {
+                    placement = new JsonSlurper().parseText(stdoutText) as Map<String, Object>
+                } else if (!stderrText.isEmpty()) {
+                    System.err.println("[relevo] placement failed; running locally: ${stderrText}")
+                }
             }
         } catch (Throwable t) {
             System.err.println("[relevo] unable to invoke '${bin}'; running locally (${t.message})")
         }
 
         if (placement == null) {
-            RelevoEphemeralState.LAST_PLACEMENT.set(null)
+            RelevoEphemeralState.PENDING_DECISION.set([
+                invKey: invKey,
+                decision: 'local',
+                placement: null,
+                createdNanos: System.nanoTime()
+            ])
             return 'local'
         }
-
-        placement.startNanos = startNanos
-        RelevoEphemeralState.LAST_PLACEMENT.set(placement)
 
         boolean isLocal = Boolean.TRUE.equals(placement.local) || !Boolean.TRUE.equals(placement.prepared)
         String workerName = (placement.worker ?: 'local') as String
@@ -196,12 +273,25 @@ abstract class RelevoPlaceValueSource implements ValueSource<String, RelevoPlace
         if (isLocal) {
             System.err.println("[relevo] running locally on ${workerName} (${reason})")
             if (ticketId != null && !ticketId.isEmpty()) {
-                RelevoEphemeralState.startLocalLease(bin, ticketId, startNanos)
+                RelevoEphemeralState.startLocalLease(bin, ticketId, nowNanos)
             }
+            RelevoEphemeralState.PENDING_DECISION.set([
+                invKey: invKey,
+                decision: 'local',
+                placement: placement,
+                createdNanos: System.nanoTime()
+            ])
             return 'local'
         }
 
-        return "remote:${ticketId ?: ''}"
+        String decision = "remote:${ticketId ?: ''}"
+        RelevoEphemeralState.PENDING_DECISION.set([
+            invKey: invKey,
+            decision: decision,
+            placement: placement,
+            createdNanos: System.nanoTime()
+        ])
+        return decision
     }
 }
 
@@ -223,9 +313,22 @@ abstract class RelevoLocalLeaseService
     }
 }
 
+def findBuildRoot = { File startDir ->
+    File cur = startDir.canonicalFile
+    while (cur != null) {
+        if (new File(cur, 'settings.gradle').isFile() || new File(cur, 'settings.gradle.kts').isFile()) {
+            return cur
+        }
+        cur = cur.parentFile
+    }
+    return startDir.canonicalFile
+}
+
 def relevoBin = System.getenv('RELEVO_BIN') ?: 'relevo'
 def sp = gradle.startParameter
-File origRoot = sp.projectDir ?: sp.currentDir
+File origDir = (sp.projectDir ?: sp.currentDir).canonicalFile
+File buildRoot = findBuildRoot(origDir)
+String relSubDir = buildRoot.toPath().relativize(origDir.toPath()).toString().replace('\\', '/')
 
 // Reconstruct Gradle CLI arguments from StartParameter without calling deprecated getters.
 List<String> gradleArgs = []
@@ -242,12 +345,39 @@ sp.systemPropertiesArgs.each { String k, String v ->
         gradleArgs.add("-D${k}=${v}".toString())
     }
 }
+if (sp.isDryRun()) gradleArgs.add('-m')
 if (sp.isRerunTasks()) gradleArgs.add('--rerun-tasks')
 if (sp.isOffline()) gradleArgs.add('--offline')
 if (sp.isContinueOnFailure()) gradleArgs.add('--continue')
 if (sp.isRefreshDependencies()) gradleArgs.add('--refresh-dependencies')
 if (sp.isBuildCacheEnabled()) gradleArgs.add('--build-cache')
 if (sp.isParallelProjectExecutionEnabled()) gradleArgs.add('--parallel')
+if (sp.maxWorkerCount > 0) {
+    // Only forward when explicitly lower/different if needed; always safe to forward.
+    try {
+        if (sp.maxWorkerCount != Runtime.getRuntime().availableProcessors()) {
+            gradleArgs.add("--max-workers=${sp.maxWorkerCount}".toString())
+        }
+    } catch (Throwable ignored) {
+    }
+}
+try {
+    sp.includedBuilds.each { File inc ->
+        String relInc = buildRoot.toPath().relativize(inc.canonicalFile.toPath()).toString().replace('\\', '/')
+        gradleArgs.add('--include-build')
+        gradleArgs.add(relInc.startsWith('..') ? inc.absolutePath : relInc)
+    }
+} catch (Throwable ignored) {
+}
+try {
+    sp.initScripts.each { File initFile ->
+        if (initFile.name != 'relevo.gradle') {
+            gradleArgs.add('-I')
+            gradleArgs.add(initFile.absolutePath)
+        }
+    }
+} catch (Throwable ignored) {
+}
 switch (sp.logLevel.toString()) {
     case 'DEBUG': gradleArgs.add('--debug'); break
     case 'INFO': gradleArgs.add('--info'); break
@@ -277,7 +407,7 @@ try {
     ProviderFactory providers = gradle.services.get(ProviderFactory)
     decision = providers.of(RelevoPlaceValueSource) { spec ->
         spec.parameters.relevoBin.set(relevoBin)
-        spec.parameters.projectRoot.set(origRoot.absolutePath)
+        spec.parameters.buildRoot.set(buildRoot.absolutePath)
         spec.parameters.gradleArgs.set(gradleArgs)
     }.get()
 } catch (Throwable t) {
@@ -285,7 +415,8 @@ try {
     return
 }
 
-Map<String, Object> placement = RelevoEphemeralState.LAST_PLACEMENT.getAndSet(null)
+Map<String, Object> pending = RelevoEphemeralState.PENDING_DECISION.getAndSet(null)
+Map<String, Object> placement = (pending != null) ? (pending.placement as Map<String, Object>) : null
 
 if (decision == 'local' || placement == null) {
     // Register AutoCloseable BuildService with BuildServiceParameters.None so it closes
@@ -311,16 +442,20 @@ String ticketId = placement.ticket as String
 System.err.println("[relevo] running on ${workerName} (${reason})")
 
 File stubDir = Files.createTempDirectory('relevo-gradle-stub-').toFile()
-File gradlewFile = new File(origRoot, 'gradlew')
+File gradlewFile = new File(buildRoot, 'gradlew')
 String gradleExe = (gradlewFile.exists() && gradlewFile.canExecute()) ? './gradlew' : 'gradle'
 
 List<String> remoteCmd = [gradleExe]
+if (relSubDir != null && !relSubDir.isEmpty()) {
+    remoteCmd.add('-p')
+    remoteCmd.add(relSubDir)
+}
 remoteCmd.addAll(gradleArgs)
 
 File specFile = new File(stubDir, 'relevo-job.json')
 specFile.setText(JsonOutput.toJson([
     bin: relevoBin,
-    dir: origRoot.absolutePath,
+    dir: buildRoot.absolutePath,
     ticket: ticketId,
     cmd: remoteCmd
 ]), 'UTF-8')
@@ -333,6 +468,8 @@ import org.gradle.api.GradleException
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.TaskAction
+
+import java.util.concurrent.TimeUnit
 
 abstract class RelevoRemoteRunTask extends DefaultTask {
     @Input
@@ -354,15 +491,30 @@ abstract class RelevoRemoteRunTask extends DefaultTask {
             '--'
         ]
         fullCmd.addAll(spec.cmd as List<String>)
-        int exitCode
+        int exitCode = 1
+        Process proc = null
+        Thread shutdownHook = null
         try {
-            Process proc = new ProcessBuilder(fullCmd)
+            proc = new ProcessBuilder(fullCmd)
                 .directory(new File(spec.dir as String))
                 .start()
+            final Process activeProc = proc
+            shutdownHook = new Thread({
+                try {
+                    activeProc.destroy()
+                    activeProc.waitFor(5, TimeUnit.SECONDS)
+                    if (activeProc.isAlive()) {
+                        activeProc.destroyForcibly()
+                    }
+                } catch (Throwable ignored) {
+                }
+            }, 'relevo-cancel-hook')
+            Runtime.getRuntime().addShutdownHook(shutdownHook)
+
             Thread outPump = new Thread({
                 byte[] buf = new byte[4096]
                 int n
-                while ((n = proc.inputStream.read(buf)) != -1) {
+                while ((n = activeProc.inputStream.read(buf)) != -1) {
                     System.out.write(buf, 0, n)
                     System.out.flush()
                 }
@@ -370,17 +522,34 @@ abstract class RelevoRemoteRunTask extends DefaultTask {
             Thread errPump = new Thread({
                 byte[] buf = new byte[4096]
                 int n
-                while ((n = proc.errorStream.read(buf)) != -1) {
+                while ((n = activeProc.errorStream.read(buf)) != -1) {
                     System.err.write(buf, 0, n)
                     System.err.flush()
                 }
             }, 'relevo-stderr-pump')
             outPump.start()
             errPump.start()
-            exitCode = proc.waitFor()
-            outPump.join()
-            errPump.join()
+            try {
+                exitCode = activeProc.waitFor()
+            } catch (InterruptedException ie) {
+                activeProc.destroy()
+                activeProc.waitFor(5, TimeUnit.SECONDS)
+                if (activeProc.isAlive()) {
+                    activeProc.destroyForcibly()
+                }
+                Thread.currentThread().interrupt()
+                throw new GradleException('Remote build interrupted', ie)
+            } finally {
+                outPump.join(2000)
+                errPump.join(2000)
+            }
         } finally {
+            if (shutdownHook != null) {
+                try {
+                    Runtime.getRuntime().removeShutdownHook(shutdownHook)
+                } catch (IllegalStateException ignored) {
+                }
+            }
             stubDir.deleteDir()
         }
         if (exitCode != 0) {
