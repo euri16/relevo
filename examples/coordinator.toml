@@ -25,10 +25,18 @@ max_cache_gb = 10
 # tls_key = "/etc/relevo/coordinator.key"
 # tls_ca_cert = "/etc/relevo/ca.pem"
 
+# Admin keys allowed to call /v1/admin/* (`relevo admin ...`). Never share these with coding agents.
+admin_token_hashes = [
+  "blake3:0000000000000000000000000000000000000000000000000000000000000000",
+]
+
 [[tenants]]
 name = "dev"
-# Replace with output of `relevo hash-token`
-token_hash = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+# Client keys scoped to this tenant (for humans and coding agents; rejected with 403 on /v1/admin/*).
+# Replace with output of `relevo hash-token`.
+client_token_hashes = [
+  "blake3:0000000000000000000000000000000000000000000000000000000000000000",
+]
 # Optional: enforce local directory UID match when coordinator shares filesystem with client
 # client_uid = 1000
 

@@ -1,5 +1,7 @@
 # relevo: design
 
+Remote builds for humans and coding agents.
+
 relevo runs each build on the machine that will finish it first. A client asks a coordinator where a job should run. The coordinator weighs every worker's free memory, load, measured speed and what it already has warm, and answers with one worker: the client's own machine or another one. On another worker, relevo syncs the working tree there, runs the same command, streams its output back, brings the results home and exits with the command's exit code. Gradle is the first client and is transparent: `./gradlew` keeps working as before through an init script.
 
 It is the successor of [Mirakle](https://github.com/skrugly/mirakle) and [Mainframer](https://github.com/buildfoundation/mainframer), neither maintained since 2023. They move every build to one fixed remote machine. relevo balances builds across machines and learns how long and how much memory each kind of build takes.
@@ -22,9 +24,15 @@ One Rust binary, `relevo`, with subcommands:
 |---|---|
 | `relevo coordinator` | HTTP service that keeps the workers' state and the job history, and answers placements |
 | `relevo worker` | Runs on every machine that can run jobs, including the client's own machine. One process per tenant, running as that tenant's OS user. Reports capacity, receives syncs, runs jobs, measures them and cleans up |
-| `relevo run [--kind K] [--fetch GLOB]... -- <command>` | Generic client: placement, sync, remote run, streaming, fetch, exit code. The Mainframer replacement |
+| `relevo run [--kind K] [--fetch GLOB]... [--summary] [--detach] [--where W] [--json] -- <command>` | Generic client: placement, sync, remote run, streaming, fetch, compact error summaries, detached execution and exit code. The Mainframer replacement |
+| `relevo wait <id> [--timeout N] [--summary] [--json]` | Wait for a detached run with periodic progress lifelines |
+| `relevo logs <id> [--errors] [--tail N] [--json]` | Read full logs or extracted compiler errors and failed tests for a run |
+| `relevo cancel <id> [--json]` | Cancel a detached run remotely (worker + coordinator) and locally |
+| `relevo explain <ticket> [--json]` | Show why a placement chose its worker and how every candidate scored |
 | `relevo gradle-init` | Prints the Gradle init script (`relevo.gradle`) for `~/.gradle/init.d/` |
-| `relevo status` | Workers, running jobs and recent placements visible to the caller's token |
+| `relevo status [--json]` | Workers, running jobs and recent placements visible to the caller's token |
+| `relevo mcp` | Thin Model Context Protocol (MCP) server over stdio for coding agents |
+| `relevo admin ...` | Manage workers, client keys and coordinator configuration (requires an admin key) |
 
 ## Placement
 
@@ -110,9 +118,23 @@ Tested against Gradle 8.14.2 and Gradle 9.0.0 with `--configuration-cache` enabl
    - On a subsequent **configuration cache hit**, the `init.d` script body does not run. Gradle re-evaluates the `ValueSource` fingerprint input: if the placement is still local, `"local"` matches the cached value, Gradle prints `Reusing configuration cache`, the build stays local and `AutoCloseable.close()` closes the fresh ticket cleanly. If a remote worker becomes the better choice while a local cache entry exists, `"remote:<ticket>"` differs from `"local"`, which invalidates the cached local entry and lets `init.d` dispatch the build remotely.
    - On a **remote placement**, the stub directory is unique and removed when the task ends, so it never pollutes the project's `.gradle/configuration-cache`. The `--configuration-cache` flag (read via `BuildFeatures` rather than deprecated `StartParameter` getters) is forwarded to the remote `./gradlew` invocation so the remote workspace uses its own configuration cache.
 
+## Coding agents and MCP
+
+relevo is built to work equally well for humans at a terminal and for coding agents with strict context and command-timeout limits:
+
+1. **Agent-friendly CLI:**
+   - `relevo run --summary` captures the full build output in a local run log (`$RELEVO_STATE_DIR/runs/<id>/output.log`, defaulting to `$XDG_STATE_HOME/relevo` or `~/.cache/relevo`) and prints only extracted compiler errors, failed tests, exit code, ticket ID and the path to the full log.
+   - `relevo run --detach` spawns the build in its own session and returns a short run ID immediately. Agents track long builds across bounded tool calls with `relevo wait <id> [--timeout SECS] [--summary]`, inspect failures with `relevo logs <id> [--errors] [--tail N]`, and stop stuck builds remotely and locally with `relevo cancel <id>`.
+   - While a job waits for a worker slot or detached completion, non-JSON `relevo run` and `relevo wait` emit a periodic lifeline on stderr (worker name, placement reason and approximate remaining or elapsed time) so an agent knows the build is alive rather than hung.
+   - Every operational subcommand supports `--json`. `relevo explain <ticket>` queries `GET /v1/placements/{id}` and prints every candidate worker's evaluation and rejection reason.
+   - CLI exit codes are stable and documented: `0` success, `1..63` underlying command exit code or generic error, `64` usage or config error, `65` authentication or authorization failure, `66` run ID or ticket not found, `69` coordinator unavailable, `124` `wait --timeout` reached, `130` `SIGINT`, `143` `SIGTERM` or `relevo cancel`.
+2. **User-facing Agent Skill (`skills/relevo/SKILL.md`):** packaged in the open Agent Skills format, separate from the repository contributor skills under `.agents/skills/relevo-*`. It explains when to use `relevo run --summary`, how to pin a machine, how to read errors compactly and how to drive detached builds.
+3. **Stdio MCP server (`relevo mcp`):** a thin layer built on the official Rust MCP SDK (`rmcp`) over the same client and detached-run core. It exposes `relevo_run`, `relevo_status`, `relevo_workers`, `relevo_wait`, `relevo_logs`, `relevo_cancel` and `relevo_explain`. Raw build output is captured to the run log rather than written to stdout so MCP JSON-RPC frames are never corrupted.
+4. **Separated client keys and admin keys:** the coordinator separates administrative credentials (`admin_token_hashes` / `RELEVO_ADMIN_TOKEN`) from tenant client keys (`client_token_hashes` and legacy `token_hash` / `RELEVO_TOKEN`). A client key (such as one given to a coding agent) can place, run, inspect, explain and cancel its own tenant's builds, and receives `403 Forbidden` (CLI exit `65`) on `/v1/admin/*` endpoints (`GET /v1/admin/config`, `POST /v1/admin/workers`, `DELETE /v1/admin/workers/{tenant}/{name}`, `POST /v1/admin/tenants/{name}/keys`, `DELETE /v1/admin/tenants/{name}/keys`).
+
 ## Tenancy and security
 
-- **Tokens:** a token per tenant (client side) and per worker. The coordinator stores only their hashes. The coordinator and workers bind to the addresses in their config (loopback and private networks by default) and expect a private network (a VPN, a tailnet); TLS is optional in v1.
+- **Tokens and privilege separation:** the coordinator stores only `blake3:` hashes of admin keys, tenant client keys and worker tokens, verified in constant time. Client keys cannot inspect or modify workers, keys or coordinator configuration. The coordinator and workers bind to the addresses in their config (loopback and private networks by default) and support optional native `rustls` TLS.
 - **Directories:** the coordinator and workers check that a `dir` belongs to the tenant's OS user on the client machine, without following links. The local worker runs as that user, so it cannot read other tenants' trees anyway.
 - **Isolation on remote workers:** one worker process per tenant OS user, so jobs run with that user's rights and its own build caches. Nothing runs as root.
 - **Synced secrets:** files the build needs that are not in git (for example a properties file with API keys) are synced like any other file unless excluded. The docs say plainly that a worker is as trusted as the client machine for that tenant's files.
