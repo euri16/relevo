@@ -73,7 +73,7 @@ A worker reports every 5 s:
 - running jobs and their live memory;
 - warm workspaces and live build daemons per workspace.
 
-Free memory comes from a configurable source: the machine (`MemAvailable`), a cgroup's `memory.max`/`memory.high` minus `memory.current`, or a container's limits.
+Free memory comes from one or more configured sources, and the lowest wins: the machine (`MemAvailable`), a cgroup's `memory.max`/`memory.high` minus `memory.current`, a container's limits, or a command that prints megabytes (for a VM or container whose host can run short, or memory another service has reserved there).
 
 A worker may also have an **admission hook**, a command that acquires, renews and releases memory from an outside accountant before a job starts there. A host that already has its own memory broker uses it to keep jobs from competing with its other work. The hook is called as `hook acquire <mb> <label>` (prints a handle), `hook renew <handle>` and `hook release <handle>`. If acquire fails or times out, the coordinator treats the worker as full.
 
