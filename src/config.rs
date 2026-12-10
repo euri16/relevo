@@ -639,3 +639,24 @@ pub fn hostname_or_default() -> String {
     }
     "localhost".to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_configs_parse_cleanly() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        let coord = CoordinatorConfig::load(Some(&root.join("coordinator.toml"))).unwrap();
+        assert_eq!(coord.tenants.len(), 1);
+        assert_eq!(coord.workers.len(), 2);
+        assert!(coord.workers.iter().any(|w| w.last_resort));
+
+        let worker = WorkerConfig::load(Some(&root.join("worker.toml"))).unwrap();
+        assert_eq!(worker.name, "builder-1");
+        assert_eq!(worker.tenant, "dev");
+
+        let client = ClientConfig::load(Some(&root.join("client.toml"))).unwrap();
+        assert_eq!(client.client_worker, "workstation");
+    }
+}

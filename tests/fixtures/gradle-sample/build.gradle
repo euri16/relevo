@@ -1,0 +1,40 @@
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.OutputFile
+import org.gradle.api.tasks.TaskAction
+
+abstract class ProduceArtifactTask extends DefaultTask {
+    @InputFile
+    abstract RegularFileProperty getSourceFile()
+
+    @Input
+    abstract Property<String> getMarker()
+
+    @OutputFile
+    abstract RegularFileProperty getOutputFile()
+
+    @TaskAction
+    void generate() {
+        File out = outputFile.get().asFile
+        out.parentFile.mkdirs()
+        String src = sourceFile.get().asFile.getText('UTF-8').trim()
+        String text = "marker=${marker.get()};src=${src}\n"
+        out.setText(text, 'UTF-8')
+        println("PRODUCED: ${text.trim()}")
+    }
+}
+
+tasks.register('produceArtifact', ProduceArtifactTask) {
+    sourceFile.set(layout.projectDirectory.file('src/input.txt'))
+    marker.set(providers.environmentVariable('RELEVO_WORKER_MARKER').orElse('local'))
+    outputFile.set(layout.buildDirectory.file('outputs/artifact.txt'))
+}
+
+tasks.register('installSample') {
+    doLast {
+        println("INSTALLED_LOCALLY")
+    }
+}
