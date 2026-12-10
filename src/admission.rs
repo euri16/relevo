@@ -11,20 +11,27 @@ use tracing::{debug, warn};
 struct ActiveLease {
     handle: String,
     renew_task: JoinHandle<()>,
+    idle_guard: Option<JoinHandle<()>>,
 }
 
 /// Manages external memory admission hooks (`hook acquire|renew|release`).
 pub struct AdmissionManager {
     hook: Option<String>,
     timeout: Duration,
+    idle_ttl: Duration,
     leases: Arc<Mutex<HashMap<String, ActiveLease>>>,
 }
 
 impl AdmissionManager {
     pub fn new(hook: Option<String>, timeout_secs: u64) -> Self {
+        Self::with_idle_ttl(hook, timeout_secs, 90)
+    }
+
+    pub fn with_idle_ttl(hook: Option<String>, timeout_secs: u64, idle_ttl_secs: u64) -> Self {
         Self {
             hook,
             timeout: Duration::from_secs(timeout_secs.max(1)),
+            idle_ttl: Duration::from_secs(idle_ttl_secs.max(5)),
             leases: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -74,12 +81,53 @@ impl AdmissionManager {
             }
         });
 
+        // Auto-release if no job starts within `idle_ttl` (protects against late coordinator timeouts).
+        let leases_for_guard = Arc::clone(&self.leases);
+        let hook_for_guard = hook.clone();
+        let ticket_for_guard = ticket_id.to_string();
+        let idle_ttl = self.idle_ttl;
+        let idle_guard = tokio::spawn(async move {
+            tokio::time::sleep(idle_ttl).await;
+            let lease = {
+                let mut map = leases_for_guard.lock().await;
+                map.remove(&ticket_for_guard)
+            };
+            if let Some(lease) = lease {
+                lease.renew_task.abort();
+                let _ = run_hook_cmd(&hook_for_guard, &["release", &lease.handle], timeout).await;
+                warn!(
+                    ticket = %ticket_for_guard,
+                    handle = %lease.handle,
+                    "auto-released idle admission lease with no job start"
+                );
+            }
+        });
+
         let mut leases = self.leases.lock().await;
-        if let Some(old) = leases.insert(ticket_id.to_string(), ActiveLease { handle, renew_task })
-        {
+        if let Some(old) = leases.insert(
+            ticket_id.to_string(),
+            ActiveLease {
+                handle,
+                renew_task,
+                idle_guard: Some(idle_guard),
+            },
+        ) {
             old.renew_task.abort();
+            if let Some(g) = old.idle_guard {
+                g.abort();
+            }
         }
         true
+    }
+
+    /// Cancel the idle-start guard once the job for `ticket_id` has started running.
+    pub async fn mark_job_started(&self, ticket_id: &str) {
+        let mut leases = self.leases.lock().await;
+        if let Some(lease) = leases.get_mut(ticket_id)
+            && let Some(guard) = lease.idle_guard.take()
+        {
+            guard.abort();
+        }
     }
 
     /// Stop renewing and call `hook release <handle>` for `ticket_id`.
@@ -93,6 +141,9 @@ impl AdmissionManager {
         };
         if let Some(lease) = lease {
             lease.renew_task.abort();
+            if let Some(g) = lease.idle_guard {
+                g.abort();
+            }
             let _ = run_hook_cmd(hook, &["release", &lease.handle], self.timeout).await;
             debug!(ticket_id, handle = %lease.handle, "admission hook released");
         }

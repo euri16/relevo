@@ -301,10 +301,11 @@ pub fn diff_workspace_manifest(
     Ok(ManifestResponse { needed, deleted })
 }
 
-/// Pack a selected list of relative paths under `root` into a zstd-compressed tar archive.
-pub fn pack_zstd_tar(root: &Path, paths: &[String]) -> Result<Vec<u8>> {
+/// Pack a selected list of relative paths under `root` into a zstd-compressed tar stream
+/// written to any `Write` sink (enabling constant-memory streaming downloads).
+pub fn pack_zstd_tar_writer<W: Write>(root: &Path, paths: &[String], writer: W) -> Result<()> {
     let mut encoder =
-        zstd::stream::Encoder::new(Vec::new(), 3).context("failed to initialize zstd encoder")?;
+        zstd::stream::Encoder::new(writer, 3).context("failed to initialize zstd encoder")?;
     {
         let mut tar_builder = tar::Builder::new(&mut encoder);
         tar_builder.follow_symlinks(false);
@@ -333,7 +334,45 @@ pub fn pack_zstd_tar(root: &Path, paths: &[String]) -> Result<Vec<u8>> {
             .finish()
             .context("failed to finish tar stream")?;
     }
-    encoder.finish().context("failed to finish zstd stream")
+    encoder.finish().context("failed to finish zstd stream")?;
+    Ok(())
+}
+
+/// Pack a selected list of relative paths under `root` into a zstd-compressed tar buffer.
+pub fn pack_zstd_tar(root: &Path, paths: &[String]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    pack_zstd_tar_writer(root, paths, &mut out)?;
+    Ok(out)
+}
+
+/// Synchronous `std::io::Write` adapter sending chunks into a bounded `tokio::sync::mpsc::Sender`
+/// so zstd+tar archives stream directly into an HTTP response with constant memory.
+pub struct ChannelWriter {
+    tx: tokio::sync::mpsc::Sender<std::result::Result<bytes::Bytes, std::io::Error>>,
+}
+
+impl ChannelWriter {
+    pub fn new(
+        tx: tokio::sync::mpsc::Sender<std::result::Result<bytes::Bytes, std::io::Error>>,
+    ) -> Self {
+        Self { tx }
+    }
+}
+
+impl Write for ChannelWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.tx
+            .blocking_send(Ok(bytes::Bytes::copy_from_slice(buf)))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "receiver closed"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Safely extract a zstd-compressed tar archive from any `Read` stream into `dest`.

@@ -110,20 +110,34 @@ pub fn verify_dir_ownership(dir: &Path, expected_uid: u32) -> Result<(), Securit
         });
     }
 
-    // Also walk every prefix component to ensure no component along the path is a symlink
-    // (on Linux/macOS, note that `/var` or `/tmp` on macOS can be root-owned symlinks;
-    // we reject any symlink not owned by root (uid 0) and always reject the final dir itself
-    // being a symlink, checked above).
+    // Walk prefix components: reject symlinks pointing to directories not owned by
+    // `expected_uid` or root (uid 0), while allowing a user's own symlinked workspace root
+    // (for example `/home/u/work -> /mnt/data/u/work`) and OS root symlinks (`/var -> /private/var`).
+    // Note: the final directory `dir` itself was already rejected if it is a symlink above.
     let mut prefix = PathBuf::new();
-    for comp in dir.components() {
+    let total_components = dir.components().count();
+    for (idx, comp) in dir.components().enumerate() {
         prefix.push(comp);
-        if prefix == Path::new("/") {
+        if prefix == Path::new("/") || idx + 1 == total_components {
             continue;
         }
         let pmeta = std::fs::symlink_metadata(&prefix)
             .map_err(|e| SecurityError::Unreadable(format!("{}: {}", prefix.display(), e)))?;
-        if pmeta.file_type().is_symlink() && pmeta.uid() != 0 {
-            return Err(SecurityError::SymlinkNotAllowed(prefix));
+        if pmeta.file_type().is_symlink() {
+            let link_uid = pmeta.uid();
+            if link_uid != 0 && link_uid != expected_uid {
+                return Err(SecurityError::SymlinkNotAllowed(prefix));
+            }
+            let target_meta = std::fs::metadata(&prefix)
+                .map_err(|e| SecurityError::Unreadable(format!("{}: {}", prefix.display(), e)))?;
+            let target_uid = target_meta.uid();
+            if target_uid != 0 && target_uid != expected_uid {
+                return Err(SecurityError::OwnershipMismatch {
+                    path: prefix,
+                    actual_uid: target_uid,
+                    expected_uid,
+                });
+            }
         }
     }
 
@@ -192,12 +206,11 @@ mod tests {
         let err = verify_dir_ownership(&link_sub, uid).unwrap_err();
         assert!(matches!(err, SecurityError::SymlinkNotAllowed(_)));
 
-        // File inside a user-owned symlink ancestor fails.
+        // Real dir inside a user-owned symlink ancestor pointing to user-owned target succeeds.
         let nested = real_sub.join("nested");
         std::fs::create_dir(&nested).unwrap();
         let through_link = link_sub.join("nested");
-        let err = verify_dir_ownership(&through_link, uid).unwrap_err();
-        assert!(matches!(err, SecurityError::SymlinkNotAllowed(_)));
+        verify_dir_ownership(&through_link, uid).unwrap();
 
         // Non-directory fails.
         let file = tmp.path().join("file.txt");

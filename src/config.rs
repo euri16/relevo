@@ -167,6 +167,62 @@ pub fn default_kinds() -> HashMap<String, KindConfig> {
     map
 }
 
+/// Partial kind overrides used during TOML parsing so overriding one field (such as
+/// `default_peak_mb`) on a built-in kind like `gradle` preserves default `excludes`,
+/// `local_only`, `fetch`, and `has_daemon`.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct PartialKindConfig {
+    default_duration_secs: Option<f64>,
+    default_cold_penalty_secs: Option<f64>,
+    default_peak_mb: Option<u64>,
+    has_daemon: Option<bool>,
+    local_only: Option<Vec<String>>,
+    excludes: Option<Vec<String>>,
+    fetch: Option<Vec<String>>,
+}
+
+impl PartialKindConfig {
+    fn merge_into(self, mut base: KindConfig) -> KindConfig {
+        if let Some(v) = self.default_duration_secs {
+            base.default_duration_secs = v;
+        }
+        if let Some(v) = self.default_cold_penalty_secs {
+            base.default_cold_penalty_secs = v;
+        }
+        if let Some(v) = self.default_peak_mb {
+            base.default_peak_mb = v;
+        }
+        if let Some(v) = self.has_daemon {
+            base.has_daemon = v;
+        }
+        if let Some(v) = self.local_only {
+            base.local_only = v;
+        }
+        if let Some(v) = self.excludes {
+            base.excludes = v;
+        }
+        if let Some(v) = self.fetch {
+            base.fetch = v;
+        }
+        base
+    }
+}
+
+fn deserialize_kinds<'de, D>(
+    deserializer: D,
+) -> std::result::Result<HashMap<String, KindConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let partials = HashMap::<String, PartialKindConfig>::deserialize(deserializer)?;
+    let mut map = default_kinds();
+    for (name, partial) in partials {
+        let base = map.remove(&name).unwrap_or_default();
+        map.insert(name, partial.merge_into(base));
+    }
+    Ok(map)
+}
+
 /// Tenant entry configured on the coordinator. Only the token hash is stored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TenantConfig {
@@ -194,6 +250,10 @@ pub struct CoordinatorWorkerConfig {
     pub kinds: Vec<String>,
     #[serde(default)]
     pub max_job_mb: Option<u64>,
+    /// Optional physical machine identifier shared across tenants running on the same host.
+    /// Defaults to the host extracted from the worker's heartbeat URL.
+    #[serde(default)]
+    pub machine: Option<String>,
 }
 
 fn default_speed() -> f64 {
@@ -247,7 +307,7 @@ pub struct CoordinatorConfig {
     pub tls_key: Option<PathBuf>,
     #[serde(default)]
     pub tls_ca_cert: Option<PathBuf>,
-    #[serde(default = "default_kinds")]
+    #[serde(default = "default_kinds", deserialize_with = "deserialize_kinds")]
     pub kinds: HashMap<String, KindConfig>,
     #[serde(default)]
     pub tenants: Vec<TenantConfig>,
@@ -462,6 +522,8 @@ pub struct WorkerConfig {
     pub heartbeat_interval_secs: u64,
     #[serde(default = "default_disconnect_grace_secs")]
     pub disconnect_grace_secs: u64,
+    #[serde(default = "default_queue_wait_secs")]
+    pub queue_wait_secs: u64,
     #[serde(default = "default_workspace_ttl_days")]
     pub workspace_ttl_days: u64,
     #[serde(default = "default_min_free_gb")]
@@ -498,6 +560,10 @@ fn default_disconnect_grace_secs() -> u64 {
     30
 }
 
+fn default_queue_wait_secs() -> u64 {
+    300
+}
+
 fn default_workspace_ttl_days() -> u64 {
     7
 }
@@ -527,6 +593,7 @@ impl Default for WorkerConfig {
             max_jobs: default_max_jobs(),
             heartbeat_interval_secs: default_heartbeat_secs(),
             disconnect_grace_secs: default_disconnect_grace_secs(),
+            queue_wait_secs: default_queue_wait_secs(),
             workspace_ttl_days: default_workspace_ttl_days(),
             min_free_gb: default_min_free_gb(),
             admission_hook: None,
@@ -699,13 +766,19 @@ pub struct ClientConfig {
     pub renew_interval_secs: u64,
     #[serde(default = "default_connect_timeout_secs")]
     pub connect_timeout_secs: u64,
+    #[serde(default = "default_request_timeout_secs")]
+    pub request_timeout_secs: u64,
+    #[serde(default = "default_sync_timeout_secs")]
+    pub sync_timeout_secs: u64,
+    #[serde(default = "default_stream_idle_timeout_secs")]
+    pub stream_idle_timeout_secs: u64,
     #[serde(default)]
     pub enable_build_cache: bool,
     #[serde(default = "default_true")]
     pub build_cache_push: bool,
     #[serde(default)]
     pub tls_ca_cert: Option<PathBuf>,
-    #[serde(default = "default_kinds")]
+    #[serde(default = "default_kinds", deserialize_with = "deserialize_kinds")]
     pub kinds: HashMap<String, KindConfig>,
     #[serde(default)]
     pub forward_env: Vec<String>,
@@ -723,6 +796,18 @@ fn default_connect_timeout_secs() -> u64 {
     5
 }
 
+fn default_request_timeout_secs() -> u64 {
+    30
+}
+
+fn default_sync_timeout_secs() -> u64 {
+    300
+}
+
+fn default_stream_idle_timeout_secs() -> u64 {
+    90
+}
+
 fn default_true() -> bool {
     true
 }
@@ -735,6 +820,9 @@ impl Default for ClientConfig {
             client_worker: hostname_or_default(),
             renew_interval_secs: default_renew_secs(),
             connect_timeout_secs: default_connect_timeout_secs(),
+            request_timeout_secs: default_request_timeout_secs(),
+            sync_timeout_secs: default_sync_timeout_secs(),
+            stream_idle_timeout_secs: default_stream_idle_timeout_secs(),
             enable_build_cache: false,
             build_cache_push: true,
             tls_ca_cert: None,
@@ -795,6 +883,21 @@ impl ClientConfig {
             && let Ok(parsed) = v.parse()
         {
             self.connect_timeout_secs = parsed;
+        }
+        if let Ok(v) = std::env::var("RELEVO_REQUEST_TIMEOUT_SECS")
+            && let Ok(parsed) = v.parse()
+        {
+            self.request_timeout_secs = parsed;
+        }
+        if let Ok(v) = std::env::var("RELEVO_SYNC_TIMEOUT_SECS")
+            && let Ok(parsed) = v.parse()
+        {
+            self.sync_timeout_secs = parsed;
+        }
+        if let Ok(v) = std::env::var("RELEVO_STREAM_IDLE_TIMEOUT_SECS")
+            && let Ok(parsed) = v.parse()
+        {
+            self.stream_idle_timeout_secs = parsed;
         }
         if let Ok(v) = std::env::var("RELEVO_CACHE") {
             self.enable_build_cache = matches!(v.as_str(), "1" | "true" | "TRUE");

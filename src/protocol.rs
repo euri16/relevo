@@ -149,6 +149,8 @@ pub struct VerifyJobTokenResponse {
     pub tenant: String,
     pub workspace_hash: String,
     pub expected_peak_mb: u64,
+    #[serde(default)]
+    pub expires_at: i64,
 }
 
 /// Coordinator-to-worker admission hook acquisition request.
@@ -231,6 +233,11 @@ pub enum JobStreamEvent {
     Started {
         job_id: String,
     },
+    Waiting {
+        message: String,
+        position: usize,
+    },
+    Keepalive,
     Stdout {
         seq: u64,
         b64: String,
