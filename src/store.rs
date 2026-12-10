@@ -509,7 +509,7 @@ impl Store {
                     actual_seconds, actual_peak_mb, actual_upload_seconds
              FROM placements
              WHERE tenant = ?1 AND created_at >= ?2
-             ORDER BY created_at DESC
+             ORDER BY created_at DESC, rowid DESC
              LIMIT ?3",
         )?;
 
