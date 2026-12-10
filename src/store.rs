@@ -1,0 +1,644 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::config::PlacementPolicy;
+use crate::protocol::{CandidateEval, PlacementRecord};
+
+/// Pre-loaded EWMA history relevant to a single placement evaluation.
+#[derive(Debug, Clone, Default)]
+pub struct HistorySnapshot {
+    /// `(worker, warm) -> ewma_seconds`
+    pub durations: HashMap<(String, bool), f64>,
+    /// `worker -> ewma_cold_penalty_seconds`
+    pub cold_penalties: HashMap<String, f64>,
+    /// Learned EWMA peak memory in MB for this job key.
+    pub ewma_peak_mb: Option<f64>,
+    /// `worker -> ewma_upload_seconds` for this workspace.
+    pub uploads: HashMap<String, f64>,
+}
+
+impl HistorySnapshot {
+    pub fn duration(&self, worker: &str, warm: bool) -> Option<f64> {
+        self.durations.get(&(worker.to_string(), warm)).copied()
+    }
+
+    pub fn cold_penalty(&self, worker: &str) -> Option<f64> {
+        self.cold_penalties.get(worker).copied()
+    }
+
+    pub fn upload(&self, worker: &str) -> Option<f64> {
+        self.uploads.get(worker).copied()
+    }
+}
+
+/// Parameters required to insert a newly created placement into SQLite.
+#[derive(Debug, Clone)]
+pub struct NewPlacement<'a> {
+    pub id: &'a str,
+    pub tenant: &'a str,
+    pub kind: &'a str,
+    pub key_hash: &'a str,
+    pub repo: &'a str,
+    pub tasks: &'a [String],
+    pub dir: &'a str,
+    pub workspace_hash: &'a str,
+    pub client_worker: &'a str,
+    pub chosen_worker: &'a str,
+    pub local: bool,
+    pub policy: PlacementPolicy,
+    pub reason: &'a str,
+    pub warm: bool,
+    pub expected_peak_mb: u64,
+    pub expected_duration_secs: f64,
+    pub candidates: &'a [CandidateEval],
+    pub created_at: i64,
+}
+
+/// SQLite-backed coordinator history and EWMA statistics store.
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create db parent dir {}", parent.display()))?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("failed to open sqlite db {}", path.display()))?;
+        let store = Self {
+            conn: Mutex::new(conn),
+        };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().context("failed to open in-memory sqlite db")?;
+        let store = Self {
+            conn: Mutex::new(conn),
+        };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+
+            CREATE TABLE IF NOT EXISTS placements (
+                id TEXT PRIMARY KEY,
+                tenant TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                key_hash TEXT NOT NULL,
+                repo TEXT NOT NULL,
+                tasks_json TEXT NOT NULL,
+                dir TEXT NOT NULL,
+                workspace_hash TEXT NOT NULL,
+                client_worker TEXT NOT NULL,
+                chosen_worker TEXT NOT NULL,
+                local INTEGER NOT NULL,
+                policy TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                warm INTEGER NOT NULL,
+                expected_peak_mb INTEGER NOT NULL,
+                expected_duration_secs REAL NOT NULL,
+                candidates_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                finished_at INTEGER,
+                exit_code INTEGER,
+                actual_seconds REAL,
+                actual_peak_mb INTEGER,
+                actual_upload_seconds REAL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_placements_tenant_created
+                ON placements (tenant, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS duration_stats (
+                tenant TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                key_hash TEXT NOT NULL,
+                worker TEXT NOT NULL,
+                warm INTEGER NOT NULL,
+                ewma_seconds REAL NOT NULL,
+                samples INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (tenant, kind, key_hash, worker, warm)
+            );
+
+            CREATE TABLE IF NOT EXISTS cold_penalty_stats (
+                tenant TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                worker TEXT NOT NULL,
+                ewma_seconds REAL NOT NULL,
+                samples INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (tenant, kind, worker)
+            );
+
+            CREATE TABLE IF NOT EXISTS peak_stats (
+                tenant TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                key_hash TEXT NOT NULL,
+                ewma_peak_mb REAL NOT NULL,
+                samples INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (tenant, kind, key_hash)
+            );
+
+            CREATE TABLE IF NOT EXISTS upload_stats (
+                tenant TEXT NOT NULL,
+                workspace_hash TEXT NOT NULL,
+                worker TEXT NOT NULL,
+                ewma_seconds REAL NOT NULL,
+                samples INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (tenant, workspace_hash, worker)
+            );
+            ",
+        )
+        .context("failed to initialize sqlite schema")?;
+        Ok(())
+    }
+
+    pub fn load_history(
+        &self,
+        tenant: &str,
+        kind: &str,
+        key_hash: &str,
+        workspace_hash: &str,
+    ) -> Result<HistorySnapshot> {
+        let conn = self.conn.lock().unwrap();
+        let mut snap = HistorySnapshot::default();
+
+        {
+            let mut stmt = conn.prepare(
+                "SELECT worker, warm, ewma_seconds FROM duration_stats
+                 WHERE tenant = ?1 AND kind = ?2 AND key_hash = ?3",
+            )?;
+            let rows = stmt.query_map(params![tenant, kind, key_hash], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)? != 0,
+                    row.get::<_, f64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (worker, warm, ewma) = row?;
+                snap.durations.insert((worker, warm), ewma);
+            }
+        }
+
+        {
+            let mut stmt = conn.prepare(
+                "SELECT worker, ewma_seconds FROM cold_penalty_stats
+                 WHERE tenant = ?1 AND kind = ?2",
+            )?;
+            let rows = stmt.query_map(params![tenant, kind], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+            })?;
+            for row in rows {
+                let (worker, ewma) = row?;
+                snap.cold_penalties.insert(worker, ewma);
+            }
+        }
+
+        snap.ewma_peak_mb = conn
+            .query_row(
+                "SELECT ewma_peak_mb FROM peak_stats
+                 WHERE tenant = ?1 AND kind = ?2 AND key_hash = ?3",
+                params![tenant, kind, key_hash],
+                |row| row.get::<_, f64>(0),
+            )
+            .optional()?;
+
+        {
+            let mut stmt = conn.prepare(
+                "SELECT worker, ewma_seconds FROM upload_stats
+                 WHERE tenant = ?1 AND workspace_hash = ?2",
+            )?;
+            let rows = stmt.query_map(params![tenant, workspace_hash], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+            })?;
+            for row in rows {
+                let (worker, ewma) = row?;
+                snap.uploads.insert(worker, ewma);
+            }
+        }
+
+        Ok(snap)
+    }
+
+    pub fn insert_placement(&self, p: &NewPlacement<'_>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let tasks_json = serde_json::to_string(p.tasks)?;
+        let candidates_json = serde_json::to_string(p.candidates)?;
+        conn.execute(
+            "INSERT INTO placements (
+                id, tenant, kind, key_hash, repo, tasks_json, dir, workspace_hash,
+                client_worker, chosen_worker, local, policy, reason, warm,
+                expected_peak_mb, expected_duration_secs, candidates_json,
+                status, created_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, 'active', ?18
+            )",
+            params![
+                p.id,
+                p.tenant,
+                p.kind,
+                p.key_hash,
+                p.repo,
+                tasks_json,
+                p.dir,
+                p.workspace_hash,
+                p.client_worker,
+                p.chosen_worker,
+                if p.local { 1 } else { 0 },
+                p.policy.as_str(),
+                p.reason,
+                if p.warm { 1 } else { 0 },
+                p.expected_peak_mb as i64,
+                p.expected_duration_secs,
+                candidates_json,
+                p.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Mark a placement finished and update learned EWMA statistics for duration,
+    /// warm/cold penalty, peak memory, and upload time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_placement(
+        &self,
+        id: &str,
+        tenant: &str,
+        exit_code: i32,
+        actual_seconds: f64,
+        actual_peak_mb: u64,
+        actual_upload_seconds: Option<f64>,
+        ewma_alpha: f64,
+        finished_at: i64,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let meta: Option<(String, String, String, String, bool)> = tx
+            .query_row(
+                "SELECT kind, key_hash, workspace_hash, chosen_worker, warm
+                 FROM placements
+                 WHERE id = ?1 AND tenant = ?2",
+                params![id, tenant],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get::<_, i64>(4)? != 0,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((kind, key_hash, workspace_hash, worker, warm)) = meta else {
+            return Ok(false);
+        };
+
+        tx.execute(
+            "UPDATE placements
+             SET status = 'finished',
+                 finished_at = ?1,
+                 exit_code = ?2,
+                 actual_seconds = ?3,
+                 actual_peak_mb = ?4,
+                 actual_upload_seconds = ?5
+             WHERE id = ?6 AND tenant = ?7",
+            params![
+                finished_at,
+                exit_code,
+                actual_seconds,
+                actual_peak_mb as i64,
+                actual_upload_seconds,
+                id,
+                tenant,
+            ],
+        )?;
+
+        let alpha = ewma_alpha.clamp(0.05, 1.0);
+
+        if actual_seconds > 0.0 {
+            let warm_int = if warm { 1 } else { 0 };
+            let prev: Option<(f64, i64)> = tx
+                .query_row(
+                    "SELECT ewma_seconds, samples FROM duration_stats
+                     WHERE tenant = ?1 AND kind = ?2 AND key_hash = ?3
+                       AND worker = ?4 AND warm = ?5",
+                    params![tenant, kind, key_hash, worker, warm_int],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+
+            let (new_ewma, new_samples) = match prev {
+                Some((old, n)) => (alpha * actual_seconds + (1.0 - alpha) * old, n + 1),
+                None => (actual_seconds, 1),
+            };
+
+            tx.execute(
+                "INSERT INTO duration_stats
+                    (tenant, kind, key_hash, worker, warm, ewma_seconds, samples, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(tenant, kind, key_hash, worker, warm)
+                 DO UPDATE SET ewma_seconds = excluded.ewma_seconds,
+                               samples = excluded.samples,
+                               updated_at = excluded.updated_at",
+                params![
+                    tenant,
+                    kind,
+                    key_hash,
+                    worker,
+                    warm_int,
+                    new_ewma,
+                    new_samples,
+                    finished_at,
+                ],
+            )?;
+
+            // Learn cold penalty when both warm and cold durations exist for this key on this worker.
+            let opposite_warm = if warm { 0 } else { 1 };
+            let other: Option<f64> = tx
+                .query_row(
+                    "SELECT ewma_seconds FROM duration_stats
+                     WHERE tenant = ?1 AND kind = ?2 AND key_hash = ?3
+                       AND worker = ?4 AND warm = ?5",
+                    params![tenant, kind, key_hash, worker, opposite_warm],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            if let Some(other_ewma) = other {
+                let (warm_dur, cold_dur) = if warm {
+                    (new_ewma, other_ewma)
+                } else {
+                    (other_ewma, new_ewma)
+                };
+                let observed_penalty = (cold_dur - warm_dur).max(0.0);
+                let prev_pen: Option<(f64, i64)> = tx
+                    .query_row(
+                        "SELECT ewma_seconds, samples FROM cold_penalty_stats
+                         WHERE tenant = ?1 AND kind = ?2 AND worker = ?3",
+                        params![tenant, kind, worker],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let (pen_ewma, pen_samples) = match prev_pen {
+                    Some((old, n)) => (alpha * observed_penalty + (1.0 - alpha) * old, n + 1),
+                    None => (observed_penalty, 1),
+                };
+                tx.execute(
+                    "INSERT INTO cold_penalty_stats
+                        (tenant, kind, worker, ewma_seconds, samples, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(tenant, kind, worker)
+                     DO UPDATE SET ewma_seconds = excluded.ewma_seconds,
+                                   samples = excluded.samples,
+                                   updated_at = excluded.updated_at",
+                    params![tenant, kind, worker, pen_ewma, pen_samples, finished_at,],
+                )?;
+            }
+        }
+
+        if actual_peak_mb > 0 {
+            let prev: Option<(f64, i64)> = tx
+                .query_row(
+                    "SELECT ewma_peak_mb, samples FROM peak_stats
+                     WHERE tenant = ?1 AND kind = ?2 AND key_hash = ?3",
+                    params![tenant, kind, key_hash],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let peak_f = actual_peak_mb as f64;
+            let (new_ewma, new_samples) = match prev {
+                Some((old, n)) => (alpha * peak_f + (1.0 - alpha) * old, n + 1),
+                None => (peak_f, 1),
+            };
+            tx.execute(
+                "INSERT INTO peak_stats
+                    (tenant, kind, key_hash, ewma_peak_mb, samples, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(tenant, kind, key_hash)
+                 DO UPDATE SET ewma_peak_mb = excluded.ewma_peak_mb,
+                               samples = excluded.samples,
+                               updated_at = excluded.updated_at",
+                params![tenant, kind, key_hash, new_ewma, new_samples, finished_at],
+            )?;
+        }
+
+        if let Some(upload_secs) = actual_upload_seconds
+            && upload_secs >= 0.0
+        {
+            let prev: Option<(f64, i64)> = tx
+                .query_row(
+                    "SELECT ewma_seconds, samples FROM upload_stats
+                     WHERE tenant = ?1 AND workspace_hash = ?2 AND worker = ?3",
+                    params![tenant, workspace_hash, worker],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let (new_ewma, new_samples) = match prev {
+                Some((old, n)) => (alpha * upload_secs + (1.0 - alpha) * old, n + 1),
+                None => (upload_secs, 1),
+            };
+            tx.execute(
+                "INSERT INTO upload_stats
+                    (tenant, workspace_hash, worker, ewma_seconds, samples, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(tenant, workspace_hash, worker)
+                 DO UPDATE SET ewma_seconds = excluded.ewma_seconds,
+                               samples = excluded.samples,
+                               updated_at = excluded.updated_at",
+                params![
+                    tenant,
+                    workspace_hash,
+                    worker,
+                    new_ewma,
+                    new_samples,
+                    finished_at,
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn mark_placement_status(&self, id: &str, status: &str, finished_at: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE placements SET status = ?1, finished_at = ?2 WHERE id = ?3 AND status = 'active'",
+            params![status, finished_at, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_placements(
+        &self,
+        tenant: &str,
+        since_epoch: i64,
+        limit: usize,
+    ) -> Result<Vec<PlacementRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, tenant, kind, repo, tasks_json, dir, client_worker, chosen_worker,
+                    local, policy, reason, warm, expected_peak_mb, expected_duration_secs,
+                    candidates_json, status, created_at, finished_at, exit_code,
+                    actual_seconds, actual_peak_mb, actual_upload_seconds
+             FROM placements
+             WHERE tenant = ?1 AND created_at >= ?2
+             ORDER BY created_at DESC
+             LIMIT ?3",
+        )?;
+
+        let rows = stmt.query_map(params![tenant, since_epoch, limit as i64], |row| {
+            let tasks_json: String = row.get(4)?;
+            let policy_str: String = row.get(9)?;
+            let candidates_json: String = row.get(14)?;
+            let policy = match policy_str.as_str() {
+                "priority" => PlacementPolicy::Priority,
+                _ => PlacementPolicy::Fastest,
+            };
+            Ok(PlacementRecord {
+                id: row.get(0)?,
+                tenant: row.get(1)?,
+                kind: row.get(2)?,
+                repo: row.get(3)?,
+                tasks: serde_json::from_str(&tasks_json).unwrap_or_default(),
+                dir: row.get(5)?,
+                client_worker: row.get(6)?,
+                chosen_worker: row.get(7)?,
+                local: row.get::<_, i64>(8)? != 0,
+                policy,
+                reason: row.get(10)?,
+                warm: row.get::<_, i64>(11)? != 0,
+                expected_peak_mb: row.get::<_, i64>(12)?.max(0) as u64,
+                expected_duration_secs: row.get(13)?,
+                candidates: serde_json::from_str(&candidates_json).unwrap_or_default(),
+                status: row.get(15)?,
+                created_at: row.get(16)?,
+                finished_at: row.get(17)?,
+                exit_code: row.get(18)?,
+                actual_seconds: row.get(19)?,
+                actual_peak_mb: row.get::<_, Option<i64>>(20)?.map(|v| v.max(0) as u64),
+                actual_upload_seconds: row.get(21)?,
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::JobKey;
+
+    #[test]
+    fn ewma_learns_warm_cold_penalty_peak_and_upload() {
+        let store = Store::open_in_memory().unwrap();
+        let key = JobKey {
+            repo: "demo".to_string(),
+            tasks: vec!["assemble".to_string()],
+        };
+        let key_hash = key.hash_hex("gradle");
+
+        // Record a cold run taking 50s, 1500 MB, 4s upload.
+        store
+            .insert_placement(&NewPlacement {
+                id: "t1",
+                tenant: "alice",
+                kind: "gradle",
+                key_hash: &key_hash,
+                repo: "demo",
+                tasks: &key.tasks,
+                dir: "/home/alice/demo",
+                workspace_hash: "ws1",
+                client_worker: "laptop",
+                chosen_worker: "builder",
+                local: false,
+                policy: PlacementPolicy::Fastest,
+                reason: "fastest",
+                warm: false,
+                expected_peak_mb: 2048,
+                expected_duration_secs: 60.0,
+                candidates: &[],
+                created_at: 1000,
+            })
+            .unwrap();
+        store
+            .finish_placement("t1", "alice", 0, 50.0, 1500, Some(4.0), 0.5, 1050)
+            .unwrap();
+
+        // Record a warm run taking 20s, 1700 MB, 1s upload.
+        store
+            .insert_placement(&NewPlacement {
+                id: "t2",
+                tenant: "alice",
+                kind: "gradle",
+                key_hash: &key_hash,
+                repo: "demo",
+                tasks: &key.tasks,
+                dir: "/home/alice/demo",
+                workspace_hash: "ws1",
+                client_worker: "laptop",
+                chosen_worker: "builder",
+                local: false,
+                policy: PlacementPolicy::Fastest,
+                reason: "fastest",
+                warm: true,
+                expected_peak_mb: 1725,
+                expected_duration_secs: 30.0,
+                candidates: &[],
+                created_at: 1100,
+            })
+            .unwrap();
+        store
+            .finish_placement("t2", "alice", 0, 20.0, 1700, Some(1.0), 0.5, 1120)
+            .unwrap();
+
+        let hist = store
+            .load_history("alice", "gradle", &key_hash, "ws1")
+            .unwrap();
+        assert!((hist.duration("builder", false).unwrap() - 50.0).abs() < 1e-6);
+        assert!((hist.duration("builder", true).unwrap() - 20.0).abs() < 1e-6);
+        assert!((hist.cold_penalty("builder").unwrap() - 30.0).abs() < 1e-6);
+        assert!((hist.ewma_peak_mb.unwrap() - 1600.0).abs() < 1e-6);
+        assert!((hist.upload("builder").unwrap() - 2.5).abs() < 1e-6);
+
+        // Tenant isolation: bob sees empty history and no placements.
+        let bob_hist = store
+            .load_history("bob", "gradle", &key_hash, "ws1")
+            .unwrap();
+        assert!(bob_hist.durations.is_empty());
+        assert!(bob_hist.ewma_peak_mb.is_none());
+        assert!(store.list_placements("bob", 0, 10).unwrap().is_empty());
+        assert_eq!(store.list_placements("alice", 0, 10).unwrap().len(), 2);
+    }
+}
