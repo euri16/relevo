@@ -577,6 +577,56 @@ impl Store {
         Ok(out)
     }
 
+    /// Fetch a single placement record by ticket ID (scoped strictly to `tenant`).
+    pub fn get_placement(&self, tenant: &str, id: &str) -> Result<Option<PlacementRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let rec = conn
+            .query_row(
+                "SELECT id, tenant, kind, repo, tasks_json, dir, client_worker, chosen_worker,
+                        local, policy, reason, warm, expected_peak_mb, expected_duration_secs,
+                        candidates_json, status, created_at, finished_at, exit_code,
+                        actual_seconds, actual_peak_mb, actual_upload_seconds
+                 FROM placements
+                 WHERE tenant = ?1 AND id = ?2",
+                params![tenant, id],
+                |row| {
+                    let tasks_json: String = row.get(4)?;
+                    let policy_str: String = row.get(9)?;
+                    let candidates_json: String = row.get(14)?;
+                    let policy = match policy_str.as_str() {
+                        "priority" => PlacementPolicy::Priority,
+                        _ => PlacementPolicy::Fastest,
+                    };
+                    Ok(PlacementRecord {
+                        id: row.get(0)?,
+                        tenant: row.get(1)?,
+                        kind: row.get(2)?,
+                        repo: row.get(3)?,
+                        tasks: serde_json::from_str(&tasks_json).unwrap_or_default(),
+                        dir: row.get(5)?,
+                        client_worker: row.get(6)?,
+                        chosen_worker: row.get(7)?,
+                        local: row.get::<_, i64>(8)? != 0,
+                        policy,
+                        reason: row.get(10)?,
+                        warm: row.get::<_, i64>(11)? != 0,
+                        expected_peak_mb: row.get::<_, i64>(12)?.max(0) as u64,
+                        expected_duration_secs: row.get(13)?,
+                        candidates: serde_json::from_str(&candidates_json).unwrap_or_default(),
+                        status: row.get(15)?,
+                        created_at: row.get(16)?,
+                        finished_at: row.get(17)?,
+                        exit_code: row.get(18)?,
+                        actual_seconds: row.get(19)?,
+                        actual_peak_mb: row.get::<_, Option<i64>>(20)?.map(|v| v.max(0) as u64),
+                        actual_upload_seconds: row.get(21)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
     /// Estimate historical duration for a job key across workers (used for LPT shard ordering).
     pub fn estimate_key_duration(
         &self,

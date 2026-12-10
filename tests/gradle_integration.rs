@@ -89,6 +89,7 @@ async fn run_gradle_suite(gradle_version: &str) {
         tenants: vec![TenantConfig {
             name: "dev".to_string(),
             token_hash: hash_token(tenant_tok),
+            client_token_hashes: Vec::new(),
             client_uid: None,
         }],
         workers: vec![CoordinatorWorkerConfig {
@@ -484,6 +485,7 @@ tasks.register('test') {{
         tenants: vec![TenantConfig {
             name: "v2dev".to_string(),
             token_hash: hash_token(tenant_tok),
+            client_token_hashes: Vec::new(),
             client_uid: None,
         }],
         workers: vec![

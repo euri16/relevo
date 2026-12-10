@@ -33,11 +33,13 @@ async fn end_to_end_two_tenants_streaming_fetch_exit_code_and_fallback() {
             TenantConfig {
                 name: "alice".to_string(),
                 token_hash: hash_token(alice_token),
+                client_token_hashes: Vec::new(),
                 client_uid: None,
             },
             TenantConfig {
                 name: "bob".to_string(),
                 token_hash: hash_token(bob_token),
+                client_token_hashes: Vec::new(),
                 client_uid: None,
             },
         ],
@@ -286,6 +288,7 @@ async fn admission_hook_rejection_routes_to_next_worker() {
         tenants: vec![TenantConfig {
             name: "team".to_string(),
             token_hash: hash_token(tenant_tok),
+            client_token_hashes: Vec::new(),
             client_uid: None,
         }],
         workers: vec![
@@ -393,6 +396,7 @@ async fn distributed_relevo_test_runs_shards_across_two_workers_and_aggregates_j
         tenants: vec![TenantConfig {
             name: "qa".to_string(),
             token_hash: hash_token(tenant_tok),
+            client_token_hashes: Vec::new(),
             client_uid: None,
         }],
         workers: vec![

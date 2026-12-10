@@ -10,7 +10,7 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -24,8 +24,9 @@ use crate::cache::CacheStore;
 use crate::config::{CoordinatorConfig, CoordinatorWorkerConfig, TenantConfig};
 use crate::placement::{ActiveTicketInfo, PlacementParams, WorkerSnapshot, evaluate_placement};
 use crate::protocol::{
+    AdminConfigResponse, AdminTenantKeyRequest, AdminTenantSummary, AdminWorkerSummary,
     AdmitRequest, AdmitResponse, BatchPlacementRequest, BatchPlacementResponse,
-    BatchShardPlacement, LiveDaemonInfo, PlacementRequest, PlacementResponse,
+    BatchShardPlacement, LiveDaemonInfo, PlacementRecord, PlacementRequest, PlacementResponse,
     PlacementsHistoryResponse, RunningJobInfo, StatusResponse, StatusWorkerInfo,
     TicketFinishRequest, TicketRenewResponse, VerifyJobTokenRequest, VerifyJobTokenResponse,
     WorkerHeartbeat, workspace_hash,
@@ -65,6 +66,7 @@ struct ActiveTicketRecord {
     expected_peak_mb: u64,
     expected_duration_secs: f64,
     warm: bool,
+    wait_secs: f64,
     admitted: bool,
     created_at: i64,
     expires_at: i64,
@@ -81,6 +83,8 @@ pub struct CoordinatorState {
     pub store: Arc<Store>,
     pub cache: Option<Arc<CacheStore>>,
     http: reqwest::Client,
+    tenants: RwLock<Vec<TenantConfig>>,
+    workers: RwLock<Vec<CoordinatorWorkerConfig>>,
     live_workers: RwLock<HashMap<(String, String), LiveWorkerRecord>>,
     active_tickets: RwLock<HashMap<String, ActiveTicketRecord>>,
     job_tokens: RwLock<HashMap<String, String>>,
@@ -107,11 +111,15 @@ impl CoordinatorState {
             Some(http_timeout),
             config.tls_ca_cert.as_deref(),
         )?;
+        let tenants = RwLock::new(config.tenants.clone());
+        let workers = RwLock::new(config.workers.clone());
         Ok(Arc::new(Self {
             config,
             store,
             cache,
             http,
+            tenants,
+            workers,
             live_workers: RwLock::new(HashMap::new()),
             active_tickets: RwLock::new(HashMap::new()),
             job_tokens: RwLock::new(HashMap::new()),
@@ -170,23 +178,45 @@ impl CoordinatorState {
         }
     }
 
-    fn authenticate_tenant<'a>(&'a self, headers: &HeaderMap) -> Option<&'a TenantConfig> {
+    async fn authenticate_tenant(&self, headers: &HeaderMap) -> Option<TenantConfig> {
         let token = bearer_token(headers)?;
-        self.config
-            .tenants
+        let tenants = self.tenants.read().await;
+        tenants
             .iter()
-            .find(|t| verify_token(token, &t.token_hash))
+            .find(|t| t.matches_client_token(token))
+            .cloned()
     }
 
-    fn authenticate_worker<'a>(
-        &'a self,
-        headers: &HeaderMap,
-    ) -> Option<&'a CoordinatorWorkerConfig> {
+    async fn authenticate_worker(&self, headers: &HeaderMap) -> Option<CoordinatorWorkerConfig> {
         let token = bearer_token(headers)?;
-        self.config
-            .workers
+        let workers = self.workers.read().await;
+        workers
             .iter()
             .find(|w| verify_token(token, &w.token_hash))
+            .cloned()
+    }
+
+    /// Authenticate an admin request. Returns `Ok(())` only for configured admin keys;
+    /// returns `Err(FORBIDDEN)` if a non-admin client/worker key is presented, and
+    /// `Err(UNAUTHORIZED)` if no valid token is presented.
+    async fn authenticate_admin(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
+        let Some(token) = bearer_token(headers) else {
+            return Err(StatusCode::UNAUTHORIZED);
+        };
+        if self
+            .config
+            .admin_token_hashes
+            .iter()
+            .any(|h| !h.is_empty() && verify_token(token, h))
+        {
+            return Ok(());
+        }
+        if self.authenticate_tenant(headers).await.is_some()
+            || self.authenticate_worker(headers).await.is_some()
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Err(StatusCode::UNAUTHORIZED)
     }
 
     /// Authenticate a Remote Build Cache request. Accepts:
@@ -194,8 +224,8 @@ impl CoordinatorState {
     /// - `Authorization: Basic base64("relevo:<tenant_token>")`
     /// - `Authorization: Basic base64("job:<job_token>")` (for active remote jobs)
     async fn authenticate_cache_tenant(&self, headers: &HeaderMap) -> Option<String> {
-        if let Some(t) = self.authenticate_tenant(headers) {
-            return Some(t.name.clone());
+        if let Some(t) = self.authenticate_tenant(headers).await {
+            return Some(t.name);
         }
         let val = headers.get("authorization")?.to_str().ok()?;
         let encoded = val.strip_prefix("Basic ")?.trim();
@@ -213,10 +243,10 @@ impl CoordinatorState {
             }
             return None;
         }
-        self.config
-            .tenants
+        let tenants = self.tenants.read().await;
+        tenants
             .iter()
-            .find(|t| verify_token(pass, &t.token_hash))
+            .find(|t| t.matches_client_token(pass))
             .map(|t| t.name.clone())
     }
 
@@ -240,10 +270,11 @@ impl CoordinatorState {
         let snapshots = {
             let live = self.live_workers.read().await;
             let tickets = self.active_tickets.read().await;
+            let workers_cfg = self.workers.read().await;
             let timeout = self.config.worker_timeout_secs as i64;
 
             let mut worker_machine: HashMap<(&str, &str), String> = HashMap::new();
-            for wcfg in &self.config.workers {
+            for wcfg in workers_cfg.iter() {
                 let url = live
                     .get(&(wcfg.tenant.clone(), wcfg.name.clone()))
                     .map(|lr| lr.url.as_str());
@@ -253,12 +284,7 @@ impl CoordinatorState {
             }
 
             let mut list = Vec::new();
-            for wcfg in self
-                .config
-                .workers
-                .iter()
-                .filter(|w| w.tenant == tenant_cfg.name)
-            {
+            for wcfg in workers_cfg.iter().filter(|w| w.tenant == tenant_cfg.name) {
                 let live_rec = live.get(&(tenant_cfg.name.clone(), wcfg.name.clone()));
                 let this_machine = worker_machine.get(&(wcfg.tenant.as_str(), wcfg.name.as_str()));
 
@@ -446,6 +472,7 @@ impl CoordinatorState {
             .iter()
             .find(|c| c.worker == chosen_worker);
         let warm = chosen_cand.map(|c| c.warm).unwrap_or(false);
+        let wait_secs = chosen_cand.map(|c| c.wait_secs).unwrap_or(0.0);
         let expected_duration_secs = chosen_cand
             .map(|c| c.duration_secs)
             .unwrap_or(kind_cfg.default_duration_secs);
@@ -497,6 +524,7 @@ impl CoordinatorState {
                     expected_peak_mb: decision.expected_peak_mb,
                     expected_duration_secs,
                     warm,
+                    wait_secs,
                     admitted,
                     created_at: now,
                     expires_at,
@@ -525,6 +553,7 @@ impl CoordinatorState {
             workspace_hash: ws_hash,
             expected_peak_mb: decision.expected_peak_mb,
             warm,
+            wait_secs,
         })
     }
 }
@@ -545,11 +574,22 @@ pub fn build_router(state: Arc<CoordinatorState>) -> Router {
             post(create_placement).get(list_placements),
         )
         .route("/v1/placements/batch", post(create_batch_placement))
+        .route("/v1/placements/{id}", get(get_placement_detail))
         .route("/v1/tickets/{id}", get(get_ticket).delete(finish_ticket))
         .route("/v1/tickets/{id}/renew", post(renew_ticket))
         .route("/v1/workers/heartbeat", post(worker_heartbeat))
         .route("/v1/workers/verify-job-token", post(verify_job_token))
         .route("/v1/status", get(get_status))
+        .route("/v1/admin/config", get(admin_get_config))
+        .route("/v1/admin/workers", post(admin_upsert_worker))
+        .route(
+            "/v1/admin/workers/{tenant}/{name}",
+            delete(admin_delete_worker),
+        )
+        .route(
+            "/v1/admin/tenants/{name}/keys",
+            post(admin_add_tenant_key).delete(admin_revoke_tenant_key),
+        )
         .merge(cache_routes)
         .with_state(state)
 }
@@ -612,7 +652,7 @@ async fn health() -> Json<serde_json::Value> {
 async fn prometheus_metrics(State(state): State<Arc<CoordinatorState>>) -> Response {
     let now = now_epoch();
     let timeout = state.config.worker_timeout_secs as i64;
-    let total_workers = state.config.workers.len();
+    let total_workers = state.workers.read().await.len();
     let healthy_workers = {
         let live = state.live_workers.read().await;
         live.values()
@@ -749,7 +789,7 @@ async fn worker_heartbeat(
     headers: HeaderMap,
     Json(hb): Json<WorkerHeartbeat>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let Some(wcfg) = state.authenticate_worker(&headers) else {
+    let Some(wcfg) = state.authenticate_worker(&headers).await else {
         return Err(StatusCode::UNAUTHORIZED);
     };
     if wcfg.name != hb.name || wcfg.tenant != hb.tenant {
@@ -789,7 +829,7 @@ async fn verify_job_token(
     headers: HeaderMap,
     Json(req): Json<VerifyJobTokenRequest>,
 ) -> Result<Json<VerifyJobTokenResponse>, StatusCode> {
-    let Some(wcfg) = state.authenticate_worker(&headers) else {
+    let Some(wcfg) = state.authenticate_worker(&headers).await else {
         return Err(StatusCode::UNAUTHORIZED);
     };
 
@@ -848,7 +888,7 @@ async fn create_placement(
     headers: HeaderMap,
     Json(req): Json<PlacementRequest>,
 ) -> Result<Json<PlacementResponse>, (StatusCode, String)> {
-    let Some(tenant_cfg) = state.authenticate_tenant(&headers) else {
+    let Some(tenant_cfg) = state.authenticate_tenant(&headers).await else {
         return Err((StatusCode::UNAUTHORIZED, "invalid tenant token".to_string()));
     };
 
@@ -863,7 +903,7 @@ async fn create_placement(
     let now = now_epoch();
     state.reap_expired_tickets(now).await;
 
-    let resp = state.place_one(tenant_cfg, &req, now).await?;
+    let resp = state.place_one(&tenant_cfg, &req, now).await?;
     Ok(Json(resp))
 }
 
@@ -897,7 +937,7 @@ async fn create_batch_placement(
     headers: HeaderMap,
     Json(req): Json<BatchPlacementRequest>,
 ) -> Result<Json<BatchPlacementResponse>, (StatusCode, String)> {
-    let Some(tenant_cfg) = state.authenticate_tenant(&headers) else {
+    let Some(tenant_cfg) = state.authenticate_tenant(&headers).await else {
         return Err((StatusCode::UNAUTHORIZED, "invalid tenant token".to_string()));
     };
     if req.shards.is_empty() {
@@ -952,7 +992,7 @@ async fn create_batch_placement(
             dir_size_bytes: req.dir_size_bytes,
             where_override: req.where_override.clone(),
         };
-        let placement = state.place_one(tenant_cfg, &single_req, now).await?;
+        let placement = state.place_one(&tenant_cfg, &single_req, now).await?;
         placements_by_idx[idx] = Some(BatchShardPlacement {
             shard_id: shard.shard_id.clone(),
             placement,
@@ -968,7 +1008,7 @@ async fn get_ticket(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<PlacementResponse>, StatusCode> {
-    let Some(tenant_cfg) = state.authenticate_tenant(&headers) else {
+    let Some(tenant_cfg) = state.authenticate_tenant(&headers).await else {
         return Err(StatusCode::UNAUTHORIZED);
     };
     let now = now_epoch();
@@ -992,6 +1032,7 @@ async fn get_ticket(
         workspace_hash: t.workspace_hash.clone(),
         expected_peak_mb: t.expected_peak_mb,
         warm: t.warm,
+        wait_secs: t.wait_secs,
     }))
 }
 
@@ -1000,7 +1041,7 @@ async fn renew_ticket(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<TicketRenewResponse>, StatusCode> {
-    let Some(tenant_cfg) = state.authenticate_tenant(&headers) else {
+    let Some(tenant_cfg) = state.authenticate_tenant(&headers).await else {
         return Err(StatusCode::UNAUTHORIZED);
     };
 
@@ -1031,7 +1072,7 @@ async fn finish_ticket(
     AxumPath(id): AxumPath<String>,
     body: Option<Json<TicketFinishRequest>>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let Some(tenant_cfg) = state.authenticate_tenant(&headers) else {
+    let Some(tenant_cfg) = state.authenticate_tenant(&headers).await else {
         return Err(StatusCode::UNAUTHORIZED);
     };
 
@@ -1099,7 +1140,7 @@ async fn get_status(
     State(state): State<Arc<CoordinatorState>>,
     headers: HeaderMap,
 ) -> Result<Json<StatusResponse>, StatusCode> {
-    let Some(tenant_cfg) = state.authenticate_tenant(&headers) else {
+    let Some(tenant_cfg) = state.authenticate_tenant(&headers).await else {
         return Err(StatusCode::UNAUTHORIZED);
     };
 
@@ -1109,13 +1150,9 @@ async fn get_status(
     let timeout = state.config.worker_timeout_secs as i64;
     let workers = {
         let live = state.live_workers.read().await;
+        let workers_cfg = state.workers.read().await;
         let mut out = Vec::new();
-        for wcfg in state
-            .config
-            .workers
-            .iter()
-            .filter(|w| w.tenant == tenant_cfg.name)
-        {
+        for wcfg in workers_cfg.iter().filter(|w| w.tenant == tenant_cfg.name) {
             if let Some(lr) = live.get(&(tenant_cfg.name.clone(), wcfg.name.clone())) {
                 let age = (now - lr.last_seen).max(0);
                 out.push(StatusWorkerInfo {
@@ -1190,7 +1227,7 @@ async fn list_placements(
     headers: HeaderMap,
     Query(q): Query<PlacementsQuery>,
 ) -> Result<Json<PlacementsHistoryResponse>, StatusCode> {
-    let Some(tenant_cfg) = state.authenticate_tenant(&headers) else {
+    let Some(tenant_cfg) = state.authenticate_tenant(&headers).await else {
         return Err(StatusCode::UNAUTHORIZED);
     };
 
@@ -1210,6 +1247,161 @@ async fn list_placements(
     }))
 }
 
+async fn get_placement_detail(
+    State(state): State<Arc<CoordinatorState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<PlacementRecord>, StatusCode> {
+    let Some(tenant_cfg) = state.authenticate_tenant(&headers).await else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    let rec = state
+        .store
+        .get_placement(&tenant_cfg.name, &id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(rec))
+}
+
+async fn admin_get_config(
+    State(state): State<Arc<CoordinatorState>>,
+    headers: HeaderMap,
+) -> Result<Json<AdminConfigResponse>, StatusCode> {
+    state.authenticate_admin(&headers).await?;
+    let tenants = state
+        .tenants
+        .read()
+        .await
+        .iter()
+        .map(|t| AdminTenantSummary {
+            name: t.name.clone(),
+            client_key_count: t.key_count(),
+            client_uid: t.client_uid,
+        })
+        .collect();
+    let workers = state
+        .workers
+        .read()
+        .await
+        .iter()
+        .map(|w| AdminWorkerSummary {
+            name: w.name.clone(),
+            tenant: w.tenant.clone(),
+            speed: w.speed,
+            max_jobs: w.max_jobs,
+            priority: w.priority,
+            last_resort: w.last_resort,
+            kinds: w.kinds.clone(),
+            max_job_mb: w.max_job_mb,
+            machine: w.machine.clone(),
+        })
+        .collect();
+    Ok(Json(AdminConfigResponse {
+        policy: state.config.policy,
+        admin_key_count: state.config.admin_token_hashes.len(),
+        tenants,
+        workers,
+    }))
+}
+
+async fn admin_upsert_worker(
+    State(state): State<Arc<CoordinatorState>>,
+    headers: HeaderMap,
+    Json(worker_cfg): Json<CoordinatorWorkerConfig>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    state.authenticate_admin(&headers).await?;
+    if worker_cfg.name.is_empty()
+        || worker_cfg.tenant.is_empty()
+        || !worker_cfg.token_hash.starts_with("blake3:")
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut workers = state.workers.write().await;
+    if let Some(existing) = workers
+        .iter_mut()
+        .find(|w| w.tenant == worker_cfg.tenant && w.name == worker_cfg.name)
+    {
+        *existing = worker_cfg;
+    } else {
+        workers.push(worker_cfg);
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn admin_delete_worker(
+    State(state): State<Arc<CoordinatorState>>,
+    headers: HeaderMap,
+    AxumPath((tenant, name)): AxumPath<(String, String)>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    state.authenticate_admin(&headers).await?;
+    let mut workers = state.workers.write().await;
+    let before = workers.len();
+    workers.retain(|w| !(w.tenant == tenant && w.name == name));
+    if workers.len() == before {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    state.live_workers.write().await.remove(&(tenant, name));
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn admin_add_tenant_key(
+    State(state): State<Arc<CoordinatorState>>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+    Json(req): Json<AdminTenantKeyRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    state.authenticate_admin(&headers).await?;
+    if !req.token_hash.starts_with("blake3:") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut tenants = state.tenants.write().await;
+    let Some(tenant) = tenants.iter_mut().find(|t| t.name == name) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    if tenant.token_hash != req.token_hash
+        && !tenant
+            .client_token_hashes
+            .iter()
+            .any(|h| h == &req.token_hash)
+    {
+        tenant.client_token_hashes.push(req.token_hash);
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "client_key_count": tenant.key_count()
+    })))
+}
+
+async fn admin_revoke_tenant_key(
+    State(state): State<Arc<CoordinatorState>>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+    Json(req): Json<AdminTenantKeyRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    state.authenticate_admin(&headers).await?;
+    let mut tenants = state.tenants.write().await;
+    let Some(tenant) = tenants.iter_mut().find(|t| t.name == name) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let mut removed = false;
+    if tenant.token_hash == req.token_hash {
+        tenant.token_hash.clear();
+        removed = true;
+    }
+    let before = tenant.client_token_hashes.len();
+    tenant.client_token_hashes.retain(|h| h != &req.token_hash);
+    if tenant.client_token_hashes.len() < before {
+        removed = true;
+    }
+    if !removed {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "client_key_count": tenant.key_count()
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1223,11 +1415,13 @@ mod tests {
                 TenantConfig {
                     name: "alice".to_string(),
                     token_hash: hash_token("alice-secret"),
+                    client_token_hashes: Vec::new(),
                     client_uid: None,
                 },
                 TenantConfig {
                     name: "bob".to_string(),
                     token_hash: hash_token("bob-secret"),
+                    client_token_hashes: Vec::new(),
                     client_uid: None,
                 },
             ],
@@ -1377,11 +1571,13 @@ mod tests {
                 TenantConfig {
                     name: "alice".to_string(),
                     token_hash: hash_token("alice-secret"),
+                    client_token_hashes: Vec::new(),
                     client_uid: None,
                 },
                 TenantConfig {
                     name: "bob".to_string(),
                     token_hash: hash_token("bob-secret"),
+                    client_token_hashes: Vec::new(),
                     client_uid: None,
                 },
             ],

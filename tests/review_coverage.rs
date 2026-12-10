@@ -62,11 +62,13 @@ async fn malicious_http_sync_and_cross_tenant_token_against_all_worker_endpoints
             TenantConfig {
                 name: "alice".to_string(),
                 token_hash: hash_token("alice-tok"),
+                client_token_hashes: Vec::new(),
                 client_uid: None,
             },
             TenantConfig {
                 name: "bob".to_string(),
                 token_hash: hash_token("bob-tok"),
+                client_token_hashes: Vec::new(),
                 client_uid: None,
             },
         ],
@@ -354,6 +356,7 @@ async fn concurrency_cancel_env_scrubbing_timeouts_and_worker_death_mid_run() {
         tenants: vec![TenantConfig {
             name: "t1".to_string(),
             token_hash: hash_token("tok1"),
+            client_token_hashes: Vec::new(),
             client_uid: None,
         }],
         workers: vec![
@@ -639,6 +642,7 @@ async fn gradle_daemon_peak_memory_included_build_and_versions_8_13_and_9_1() {
         tenants: vec![TenantConfig {
             name: "dev".to_string(),
             token_hash: hash_token(tenant_tok),
+            client_token_hashes: Vec::new(),
             client_uid: None,
         }],
         workers: vec![CoordinatorWorkerConfig {
