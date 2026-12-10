@@ -6,7 +6,7 @@ It is the successor of [Mirakle](https://github.com/skrugly/mirakle) and [Mainfr
 
 ## Goals
 
-- Pick the machine where a job ends first, not just any machine with free memory. Local counts as a candidate like any other.
+- Place each job by an explicit policy: where it ends first, or on the preferred machines while they have room, keeping a busy machine (the one that runs the user's own heavy work) as the last resort. Local counts as a candidate like any other.
 - Stay transparent: the user or an AI agent runs the usual command, and only one line says where it ran.
 - Never lose a build to relevo. If anything fails before the command starts on a worker, the job runs locally.
 - Keep tenants apart. One coordinator serves several tenants (users, teams, or work contexts on one machine). A tenant never sees or touches another tenant's workspaces, caches, jobs or history.
@@ -51,14 +51,19 @@ finish(w) = wait(w) + upload(w) + duration(w) × contention(w)
 | `upload(w)` | 0 for the client's own worker. Otherwise the EWMA of earlier syncs of that `dir` to `w`, or an estimate from its size the first time |
 | `contention(w)` | `1 + alpha × running_jobs(w) / cores(w)`, with `alpha` in the config (default 1) |
 
-Pick the lowest. On a tie, the client's own worker. Because the cold term favours where a working tree is warm, a loop of incremental builds stays where it started while that still pays.
+How `finish(w)` is used depends on the coordinator's `policy`:
+
+- `fastest`: pick the lowest `finish(w)`. On a tie, the client's own worker.
+- `priority`: every worker has a `priority` (lower goes first). Among the workers of the best priority that can take the job **now** (healthy, the expected peak fits with margin, below `max_jobs`), pick the lowest `finish(w)`. If none can, try the next priority, and so on. Only when no worker of any priority can take it now does the job wait, for the worker expected to free up first, still preferring better priorities on a tie. A machine marked `last_resort = true` gets a job only when no other worker can take it now. With it, a busy main machine is used only when nobody else is free and it can.
+
+Both policies respect `local_only`, forced placements and the peak that must fit. Because the cold term favours where a working tree is warm, a loop of incremental builds stays where it started while that still pays, within the policy. Each worker can also limit which job kinds it takes (`kinds = [...]`) and the largest expected peak it accepts (`max_job_mb`), so a small or shared machine takes only small jobs.
 
 The expected peak memory of a key is the EWMA of measured peaks plus a margin. The first job of a key uses a configured default per kind. A worker can only be chosen if the peak fits there. These always run on the client's own worker:
 - jobs whose arguments match the kind's `local_only` patterns (for Gradle: `install*`, `uninstall*`, `connected*`, `device*`, `run`, `bootRun`);
 - jobs where the user forces it with `RELEVO_WHERE=local|<worker>` (or `-Prelevo.where=` in Gradle);
 - every job when no other worker is healthy.
 
-Every placement is recorded: candidates, each term, the choice, and the real result. That history is what the coordinator learns from. It lives in SQLite.
+Every placement is recorded: the policy, candidates, each term, why each candidate was or was not eligible, the choice, and the real result. That history is what the coordinator learns from. It lives in SQLite.
 
 ## Capacity and admission
 
