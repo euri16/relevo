@@ -17,7 +17,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpListener;
@@ -39,9 +39,10 @@ use crate::protocol::{
 };
 use crate::security::{constant_time_eq, current_uid, generate_random_token};
 use crate::sync::{
-    build_fetch_manifest, diff_fetch_manifest, diff_workspace_manifest, pack_zstd_tar,
-    touch_workspace_meta, unpack_zstd_tar, workspace_last_used,
+    ChannelReader, build_fetch_manifest, diff_fetch_manifest, diff_workspace_manifest,
+    pack_zstd_tar, touch_workspace_meta, unpack_zstd_tar_reader, workspace_last_used,
 };
+use crate::tls;
 
 #[derive(Debug, Clone)]
 struct VerifiedJobToken {
@@ -128,10 +129,7 @@ pub struct WorkerState {
 
 impl WorkerState {
     pub fn new(config: WorkerConfig) -> Result<Arc<Self>> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .context("failed to build worker HTTP client")?;
+        let http = tls::build_http_client(10, Some(10), config.tls_ca_cert.as_deref())?;
         let admission = Arc::new(AdmissionManager::new(
             config.admission_hook.clone(),
             config.admission_timeout_secs,
@@ -355,19 +353,21 @@ fn list_workspace_hashes(tenant_dir: &Path) -> Vec<String> {
 }
 
 pub fn build_router(state: Arc<WorkerState>) -> Router {
+    let upload_route = Router::new()
+        .route("/v1/workspaces/{hash}/upload", post(workspace_upload))
+        .layer(DefaultBodyLimit::disable());
+
     Router::new()
         .route("/health", get(health))
         .route("/v1/admit", post(admit_job))
         .route("/v1/admit/{ticket_id}", delete(release_admit))
         .route("/v1/workspaces/{hash}/manifest", post(workspace_manifest))
-        .route("/v1/workspaces/{hash}/upload", post(workspace_upload))
         .route("/v1/workspaces/{hash}/fetch-manifest", post(fetch_manifest))
         .route("/v1/workspaces/{hash}/fetch-download", post(fetch_download))
         .route("/v1/jobs", post(start_job))
         .route("/v1/jobs/{id}", delete(cancel_job))
         .route("/v1/jobs/{id}/follow", get(follow_job))
-        // Allow large compressed upload tarballs (up to 512 MiB).
-        .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
+        .merge(upload_route)
         .with_state(state)
 }
 
@@ -380,7 +380,11 @@ pub async fn start_server(
         .await
         .with_context(|| format!("failed to bind worker on {}", config.bind))?;
     let addr = listener.local_addr()?;
-    let advertise_url = config.effective_advertise_url(&addr.to_string());
+    let advertise_url = if config.advertise_url.is_none() && config.tls_cert.is_some() {
+        format!("https://{addr}")
+    } else {
+        config.effective_advertise_url(&addr.to_string())
+    };
 
     // Send an immediate heartbeat on startup, then every `heartbeat_interval_secs`.
     let hb_state = Arc::clone(&state);
@@ -407,19 +411,20 @@ pub async fn start_server(
         }
     });
 
+    let tls_cert = config.tls_cert.clone();
+    let tls_key = config.tls_key.clone();
     let app = build_router(Arc::clone(&state));
     info!(
         name = %config.name,
         tenant = %config.tenant,
         bind = %addr,
         advertise = %advertise_url,
+        tls = tls_cert.is_some(),
         "worker listening"
     );
 
     let handle = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .await
-            .context("worker server exited with error")
+        tls::serve_with_optional_tls(listener, app, tls_cert.as_deref(), tls_key.as_deref()).await
     });
 
     Ok((addr, state, handle))
@@ -505,7 +510,7 @@ async fn workspace_upload(
     State(state): State<Arc<WorkerState>>,
     headers: HeaderMap,
     AxumPath(hash): AxumPath<String>,
-    body: Bytes,
+    body: Body,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let tok = state.verify_job_token(&headers).await?;
     if tok.workspace_hash != hash {
@@ -514,8 +519,23 @@ async fn workspace_upload(
     let ws_dir = state.workspace_dir(&hash)?;
     let now = now_epoch();
 
+    // Stream request body directly through a bounded channel into blocking zstd+tar
+    // extraction so worker memory stays constant regardless of archive size.
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<Bytes, String>>(16);
+    let mut data_stream = body.into_data_stream();
+    let feeder = tokio::spawn(async move {
+        while let Some(item) = data_stream.next().await {
+            let mapped = item.map_err(|e| e.to_string());
+            let is_err = mapped.is_err();
+            if tx.send(mapped).await.is_err() || is_err {
+                break;
+            }
+        }
+    });
+
     let extracted = tokio::task::spawn_blocking(move || -> Result<usize> {
-        let n = unpack_zstd_tar(&ws_dir, &body)?;
+        let reader = ChannelReader::new(rx);
+        let n = unpack_zstd_tar_reader(&ws_dir, reader)?;
         touch_workspace_meta(&ws_dir, now);
         Ok(n)
     })
@@ -523,6 +543,7 @@ async fn workspace_upload(
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .map_err(|_| StatusCode::BAD_REQUEST)?;
 
+    let _ = feeder.await;
     Ok(Json(serde_json::json!({ "extracted": extracted })))
 }
 
@@ -621,6 +642,26 @@ async fn start_job(
 
     for (k, v) in &req.env {
         cmd.env(k, v);
+    }
+    // Inject ephemeral Remote Build Cache credentials scoped to this active job when enabled.
+    let cache_enabled = state.config.enable_build_cache
+        || req
+            .env
+            .get("RELEVO_CACHE")
+            .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE"))
+            .unwrap_or(false);
+    if cache_enabled && let Some(job_tok) = bearer_token(&headers) {
+        let cache_url = format!(
+            "{}/v1/cache/",
+            state.config.coordinator_url.trim_end_matches('/')
+        );
+        cmd.env("RELEVO_CACHE", "1")
+            .env("RELEVO_CACHE_URL", cache_url)
+            .env("RELEVO_CACHE_USER", "job")
+            .env("RELEVO_CACHE_PASS", job_tok);
+        if !req.env.contains_key("RELEVO_CACHE_PUSH") {
+            cmd.env("RELEVO_CACHE_PUSH", "1");
+        }
     }
     // Worker tenant environment takes precedence for host-specific settings (proxies, SDKs, CAs).
     for (k, v) in &state.config.job_env {

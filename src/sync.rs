@@ -336,14 +336,14 @@ pub fn pack_zstd_tar(root: &Path, paths: &[String]) -> Result<Vec<u8>> {
     encoder.finish().context("failed to finish zstd stream")
 }
 
-/// Safely extract a zstd-compressed tar archive into `dest`.
-/// Rejects path traversal, absolute paths, and non-regular files.
-pub fn unpack_zstd_tar(dest: &Path, compressed: &[u8]) -> Result<usize> {
+/// Safely extract a zstd-compressed tar archive from any `Read` stream into `dest`.
+/// Rejects path traversal, absolute paths, and non-regular files while using constant memory.
+pub fn unpack_zstd_tar_reader<R: Read>(dest: &Path, reader: R) -> Result<usize> {
     fs::create_dir_all(dest)
         .with_context(|| format!("failed to create extract dir {}", dest.display()))?;
 
     let decoder =
-        zstd::stream::Decoder::new(compressed).context("failed to initialize zstd decoder")?;
+        zstd::stream::Decoder::new(reader).context("failed to initialize zstd decoder")?;
     let mut archive = tar::Archive::new(decoder);
 
     let mut count = 0usize;
@@ -396,6 +396,47 @@ pub fn unpack_zstd_tar(dest: &Path, compressed: &[u8]) -> Result<usize> {
     }
 
     Ok(count)
+}
+
+/// Safely extract a zstd-compressed tar byte slice into `dest`.
+pub fn unpack_zstd_tar(dest: &Path, compressed: &[u8]) -> Result<usize> {
+    unpack_zstd_tar_reader(dest, compressed)
+}
+
+/// Synchronous `std::io::Read` adapter over a bounded `tokio::sync::mpsc::Receiver<Result<bytes::Bytes, String>>`
+/// so Axum request bodies can stream directly into blocking zstd/tar extraction with constant memory.
+pub struct ChannelReader {
+    rx: tokio::sync::mpsc::Receiver<std::result::Result<bytes::Bytes, String>>,
+    buf: bytes::Bytes,
+}
+
+impl ChannelReader {
+    pub fn new(rx: tokio::sync::mpsc::Receiver<std::result::Result<bytes::Bytes, String>>) -> Self {
+        Self {
+            rx,
+            buf: bytes::Bytes::new(),
+        }
+    }
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.buf.is_empty() {
+            match self.rx.blocking_recv() {
+                Some(Ok(chunk)) => {
+                    self.buf = chunk;
+                }
+                Some(Err(msg)) => {
+                    return Err(std::io::Error::other(msg));
+                }
+                None => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.buf.len());
+        out[..n].copy_from_slice(&self.buf[..n]);
+        let _ = self.buf.split_to(n);
+        Ok(n)
+    }
 }
 
 /// Scan `root` for files matching any of `globs` (ignoring `.gitignore` so build outputs match).
