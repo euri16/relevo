@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -22,7 +22,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpListener;
 use tokio::process::Command;
-use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -30,7 +30,7 @@ use crate::admission::AdmissionManager;
 use crate::config::WorkerConfig;
 use crate::memory::{
     JobCgroup, cpu_cores, detect_live_daemons, free_disk_bytes, read_load_1m,
-    read_memory_sources_mb, sample_process_tree_anon_mb,
+    read_memory_sources_mb, sample_job_and_daemons_anon_mb,
 };
 use crate::protocol::{
     AdmitRequest, AdmitResponse, FetchDownloadRequest, FetchManifestRequest, FetchManifestResponse,
@@ -39,15 +39,76 @@ use crate::protocol::{
 };
 use crate::security::{constant_time_eq, current_uid, generate_random_token};
 use crate::sync::{
-    ChannelReader, build_fetch_manifest, diff_fetch_manifest, diff_workspace_manifest,
-    pack_zstd_tar, touch_workspace_meta, unpack_zstd_tar_reader, workspace_last_used,
+    ChannelReader, ChannelWriter, build_fetch_manifest, diff_fetch_manifest,
+    diff_workspace_manifest, pack_zstd_tar_writer, touch_workspace_meta, unpack_zstd_tar_reader,
+    workspace_last_used,
 };
 use crate::tls;
+
+/// Maximum buffered output bytes retained per job in memory (4 MiB).
+const MAX_JOB_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct VerifiedJobToken {
     ticket_id: String,
     workspace_hash: String,
+    expires_at: i64,
+}
+
+#[derive(Debug, Clone)]
+struct StoredEvent {
+    id: u64,
+    event: JobStreamEvent,
+    approx_bytes: usize,
+}
+
+struct EventRing {
+    next_id: u64,
+    total_bytes: usize,
+    items: VecDeque<StoredEvent>,
+}
+
+impl EventRing {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            total_bytes: 0,
+            items: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, event: JobStreamEvent) {
+        let approx_bytes = match &event {
+            JobStreamEvent::Stdout { b64, .. } | JobStreamEvent::Stderr { b64, .. } => {
+                b64.len() + 48
+            }
+            _ => 96,
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.items.push_back(StoredEvent {
+            id,
+            event,
+            approx_bytes,
+        });
+        while self.total_bytes > MAX_JOB_BUFFER_BYTES && self.items.len() > 2 {
+            // Preserve the initial Started event when trimming old stdout/stderr chunks.
+            let drop_idx = if matches!(
+                self.items.front().map(|e| &e.event),
+                Some(JobStreamEvent::Started { .. })
+            ) {
+                1
+            } else {
+                0
+            };
+            if let Some(removed) = self.items.remove(drop_idx) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 struct RunningJobHandle {
@@ -59,9 +120,10 @@ struct RunningJobHandle {
     live_mb: AtomicU64,
     peak_mb: AtomicU64,
     finished: AtomicBool,
+    cancelled: AtomicBool,
     seq: AtomicU64,
-    events: Mutex<Vec<JobStreamEvent>>,
-    tx: broadcast::Sender<JobStreamEvent>,
+    ring: Mutex<EventRing>,
+    notify: Notify,
     attached_clients: AtomicUsize,
     disconnect_timer: Mutex<Option<JoinHandle<()>>>,
 }
@@ -73,7 +135,6 @@ impl RunningJobHandle {
         workspace_hash: String,
         started_at: i64,
     ) -> Arc<Self> {
-        let (tx, _) = broadcast::channel(512);
         Arc::new(Self {
             job_id,
             ticket_id,
@@ -83,9 +144,10 @@ impl RunningJobHandle {
             live_mb: AtomicU64::new(0),
             peak_mb: AtomicU64::new(0),
             finished: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
             seq: AtomicU64::new(0),
-            events: Mutex::new(Vec::new()),
-            tx,
+            ring: Mutex::new(EventRing::new()),
+            notify: Notify::new(),
             attached_clients: AtomicUsize::new(0),
             disconnect_timer: Mutex::new(None),
         })
@@ -97,18 +159,14 @@ impl RunningJobHandle {
 
     async fn push_event(&self, ev: JobStreamEvent) {
         {
-            let mut buf = self.events.lock().await;
-            buf.push(ev.clone());
-            // Keep history bounded to avoid unbounded memory growth on huge logs.
-            if buf.len() > 20_000 {
-                let drain = buf.len() - 15_000;
-                buf.drain(0..drain);
-            }
+            let mut ring = self.ring.lock().await;
+            ring.push(ev);
         }
-        let _ = self.tx.send(ev);
+        self.notify.notify_waiters();
     }
 
     async fn kill_process_tree(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
         let pid = self.child_pid.load(Ordering::SeqCst);
         if pid == 0 {
             return;
@@ -124,7 +182,14 @@ pub struct WorkerState {
     admission: Arc<AdmissionManager>,
     verified_tokens: RwLock<HashMap<String, VerifiedJobToken>>,
     jobs: RwLock<HashMap<String, Arc<RunningJobHandle>>>,
-    active_workspaces: RwLock<HashSet<String>>,
+    jobs_by_ticket: RwLock<HashMap<String, String>>,
+    completed_tickets: RwLock<HashSet<String>>,
+    /// Ref-counted active workspace users so cleanup never deletes an active workspace.
+    active_workspaces: RwLock<HashMap<String, usize>>,
+    /// Per-workspace mutex serializing mutating syncs and job execution in the same workspace.
+    workspace_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Enforces `max_jobs` concurrency on this worker.
+    job_slots: Arc<Semaphore>,
 }
 
 impl WorkerState {
@@ -134,12 +199,10 @@ impl WorkerState {
             config.admission_hook.clone(),
             config.admission_timeout_secs,
         ));
-        std::fs::create_dir_all(config.data_dir.join(&config.tenant)).with_context(|| {
-            format!(
-                "failed to create worker data dir {}",
-                config.data_dir.display()
-            )
-        })?;
+        let tenant_dir = config.data_dir.join(&config.tenant);
+        ensure_private_tenant_dir(&tenant_dir)?;
+
+        let max_slots = config.max_jobs.max(1);
         Ok(Arc::new(Self {
             config,
             http,
@@ -147,7 +210,11 @@ impl WorkerState {
             admission,
             verified_tokens: RwLock::new(HashMap::new()),
             jobs: RwLock::new(HashMap::new()),
-            active_workspaces: RwLock::new(HashSet::new()),
+            jobs_by_ticket: RwLock::new(HashMap::new()),
+            completed_tickets: RwLock::new(HashSet::new()),
+            active_workspaces: RwLock::new(HashMap::new()),
+            workspace_locks: Mutex::new(HashMap::new()),
+            job_slots: Arc::new(Semaphore::new(max_slots)),
         }))
     }
 
@@ -162,6 +229,30 @@ impl WorkerState {
         Ok(self.tenant_dir().join(hash))
     }
 
+    async fn workspace_lock(&self, hash: &str) -> Arc<Mutex<()>> {
+        let mut map = self.workspace_locks.lock().await;
+        Arc::clone(
+            map.entry(hash.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    async fn retain_workspace(&self, hash: &str) {
+        let mut active = self.active_workspaces.write().await;
+        *active.entry(hash.to_string()).or_insert(0) += 1;
+    }
+
+    async fn release_workspace(&self, hash: &str) {
+        let mut active = self.active_workspaces.write().await;
+        if let Some(count) = active.get_mut(hash) {
+            if *count <= 1 {
+                active.remove(hash);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
     fn verify_admit_token(&self, headers: &HeaderMap) -> bool {
         let Some(tok) = bearer_token(headers) else {
             return false;
@@ -173,9 +264,14 @@ impl WorkerState {
         let Some(tok) = bearer_token(headers) else {
             return Err(StatusCode::UNAUTHORIZED);
         };
+        let now = now_epoch();
+
+        // Check local cache and prune if expired.
         {
             let cache = self.verified_tokens.read().await;
-            if let Some(v) = cache.get(tok) {
+            if let Some(v) = cache.get(tok)
+                && (v.expires_at == 0 || now < v.expires_at)
+            {
                 return Ok(v.clone());
             }
         }
@@ -201,21 +297,41 @@ impl WorkerState {
         let verified: VerifyJobTokenResponse =
             resp.json().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
         if !verified.valid || verified.tenant != self.config.tenant {
+            self.verified_tokens.write().await.remove(tok);
             return Err(StatusCode::UNAUTHORIZED);
         }
 
+        let expires_at = if verified.expires_at > 0 {
+            verified.expires_at
+        } else {
+            now + 60
+        };
         let entry = VerifiedJobToken {
             ticket_id: verified.ticket_id,
             workspace_hash: verified.workspace_hash,
+            expires_at,
         };
         {
             let mut cache = self.verified_tokens.write().await;
+            cache.retain(|_, v| v.expires_at == 0 || now < v.expires_at);
             cache.insert(tok.to_string(), entry.clone());
         }
         Ok(entry)
     }
 
+    async fn revoke_ticket_tokens(&self, ticket_id: &str) {
+        let mut cache = self.verified_tokens.write().await;
+        cache.retain(|_, v| v.ticket_id != ticket_id);
+    }
+
     pub async fn send_heartbeat(&self, advertise_url: &str) -> Result<()> {
+        let now = now_epoch();
+        // Prune expired cached tokens periodically.
+        {
+            let mut cache = self.verified_tokens.write().await;
+            cache.retain(|_, v| v.expires_at == 0 || now < v.expires_at);
+        }
+
         let sources = self.config.effective_memory_sources();
         let (free_mb, total_mb) = read_memory_sources_mb(
             &sources,
@@ -278,7 +394,10 @@ impl WorkerState {
     /// Remove idle workspaces older than `workspace_ttl_days` and evict LRU workspaces
     /// when free disk space drops below `min_free_gb`.
     pub async fn cleanup_workspaces(&self, now: i64) -> usize {
-        let active = self.active_workspaces.read().await.clone();
+        let active: HashSet<String> = {
+            let map = self.active_workspaces.read().await;
+            map.keys().cloned().collect()
+        };
         let tenant_dir = self.tenant_dir();
         let ttl_secs = (self.config.workspace_ttl_days as i64).saturating_mul(86_400);
         let min_free_bytes = self.config.min_free_gb.saturating_mul(1024 * 1024 * 1024);
@@ -300,7 +419,6 @@ impl WorkerState {
             candidates.push((hash, path, last_used));
         }
 
-        // Oldest first.
         candidates.sort_by_key(|(_, _, last_used)| *last_used);
 
         let mut removed = 0usize;
@@ -332,6 +450,39 @@ impl WorkerState {
 
         removed
     }
+}
+
+/// Ensure `<data_dir>/<tenant>` exists, is owned by the current OS user, and has mode `0700`
+/// so other tenants on a shared host cannot read synced code or build outputs.
+fn ensure_private_tenant_dir(tenant_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(tenant_dir)
+        .with_context(|| format!("failed to create tenant dir {}", tenant_dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::symlink_metadata(tenant_dir)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            anyhow::bail!(
+                "tenant data dir {} must be a real directory",
+                tenant_dir.display()
+            );
+        }
+        let uid = current_uid();
+        if meta.uid() != uid {
+            anyhow::bail!(
+                "tenant data dir {} is owned by uid {}, expected {}",
+                tenant_dir.display(),
+                meta.uid(),
+                uid
+            );
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o700 {
+            std::fs::set_permissions(tenant_dir, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("failed to chmod 0700 on {}", tenant_dir.display()))?;
+        }
+    }
+    Ok(())
 }
 
 fn remove_workspace_dir(path: &Path) {
@@ -367,11 +518,15 @@ pub fn build_router(state: Arc<WorkerState>) -> Router {
         .route("/v1/jobs", post(start_job))
         .route("/v1/jobs/{id}", delete(cancel_job))
         .route("/v1/jobs/{id}/follow", get(follow_job))
+        .route(
+            "/v1/jobs/by-ticket/{ticket_id}",
+            delete(cancel_job_by_ticket),
+        )
         .merge(upload_route)
         .with_state(state)
 }
 
-/// Start the worker HTTP server, heartbeat loop, and workspace cleanup loop.
+/// Start the worker HTTP(S) server, heartbeat loop, and workspace cleanup loop.
 pub async fn start_server(
     config: WorkerConfig,
 ) -> Result<(SocketAddr, Arc<WorkerState>, JoinHandle<Result<()>>)> {
@@ -386,7 +541,6 @@ pub async fn start_server(
         config.effective_advertise_url(&addr.to_string())
     };
 
-    // Send an immediate heartbeat on startup, then every `heartbeat_interval_secs`.
     let hb_state = Arc::clone(&state);
     let hb_url = advertise_url.clone();
     let hb_interval = Duration::from_secs(config.heartbeat_interval_secs.max(1));
@@ -400,7 +554,6 @@ pub async fn start_server(
         }
     });
 
-    // Periodic workspace cleanup every 10 minutes.
     let clean_state = Arc::clone(&state);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(600));
@@ -494,6 +647,8 @@ async fn workspace_manifest(
         return Err(StatusCode::FORBIDDEN);
     }
     let ws_dir = state.workspace_dir(&hash)?;
+    let ws_lock = state.workspace_lock(&hash).await;
+    let _guard = ws_lock.lock().await;
     let now = now_epoch();
 
     let diff = tokio::task::spawn_blocking(move || {
@@ -517,10 +672,10 @@ async fn workspace_upload(
         return Err(StatusCode::FORBIDDEN);
     }
     let ws_dir = state.workspace_dir(&hash)?;
+    let ws_lock = state.workspace_lock(&hash).await;
+    let _guard = ws_lock.lock().await;
     let now = now_epoch();
 
-    // Stream request body directly through a bounded channel into blocking zstd+tar
-    // extraction so worker memory stays constant regardless of archive size.
     let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<Bytes, String>>(16);
     let mut data_stream = body.into_data_stream();
     let feeder = tokio::spawn(async move {
@@ -582,17 +737,26 @@ async fn fetch_download(
     }
     let ws_dir = state.workspace_dir(&hash)?;
 
-    let bytes = tokio::task::spawn_blocking(move || pack_zstd_tar(&ws_dir, &req.paths))
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    // Validate all requested relative paths before starting the response stream.
+    for p in &req.paths {
+        crate::security::validate_relative_path(p).map_err(|_| StatusCode::BAD_REQUEST)?;
+    }
 
-    let resp = Response::builder()
+    // Stream zstd+tar directly through a bounded channel (constant memory).
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(16);
+    tokio::task::spawn_blocking(move || {
+        let writer = ChannelWriter::new(tx.clone());
+        if let Err(err) = pack_zstd_tar_writer(&ws_dir, &req.paths, writer) {
+            let _ = tx.blocking_send(Err(std::io::Error::other(err.to_string())));
+        }
+    });
+
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/zstd")
-        .body(Body::from(bytes))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(resp)
+        .body(Body::from_stream(stream))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn start_job(
@@ -608,9 +772,61 @@ async fn start_job(
         return Err(StatusCode::BAD_REQUEST);
     }
 
+    // Reject reusing a ticket whose job already completed.
+    if state
+        .completed_tickets
+        .read()
+        .await
+        .contains(&req.ticket_id)
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+
+    // Idempotent start: if a job is already running for this ticket, reattach to it.
+    if let Some(existing_id) = state
+        .jobs_by_ticket
+        .read()
+        .await
+        .get(&req.ticket_id)
+        .cloned()
+        && let Some(handle) = state.jobs.read().await.get(&existing_id).cloned()
+    {
+        let stream = attach_stream(handle, state.config.disconnect_grace_secs, 0).await;
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/x-ndjson")
+            .body(Body::from_stream(stream))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
     let ws_dir = state.workspace_dir(&req.workspace_hash)?;
     std::fs::create_dir_all(&ws_dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    // Enforce max_jobs via worker semaphore (wait up to `queue_wait_secs` if busy).
+    let permit = match tokio::time::timeout(
+        Duration::from_secs(state.config.queue_wait_secs.max(1)),
+        Arc::clone(&state.job_slots).acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        _ => return Err(StatusCode::SERVICE_UNAVAILABLE),
+    };
+
+    // Acquire per-workspace lock so concurrent jobs in the same workspace do not collide.
+    let ws_lock = state.workspace_lock(&req.workspace_hash).await;
+    let ws_guard = match tokio::time::timeout(
+        Duration::from_secs(state.config.queue_wait_secs.max(1)),
+        ws_lock.lock_owned(),
+    )
+    .await
+    {
+        Ok(g) => g,
+        Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+    };
+
     touch_workspace_meta(&ws_dir, now_epoch());
+    state.admission.mark_job_started(&req.ticket_id).await;
 
     let job_id = uuid::Uuid::new_v4().to_string();
     let handle = RunningJobHandle::new(
@@ -625,11 +841,12 @@ async fn start_job(
         jobs.insert(job_id.clone(), Arc::clone(&handle));
     }
     {
-        let mut active = state.active_workspaces.write().await;
-        active.insert(req.workspace_hash.clone());
+        let mut by_ticket = state.jobs_by_ticket.write().await;
+        by_ticket.insert(req.ticket_id.clone(), job_id.clone());
     }
+    state.retain_workspace(&req.workspace_hash).await;
 
-    // Spawn the process inside its own process group.
+    // Spawn the process inside its own process group, scrubbing worker secret env vars.
     let mut cmd = Command::new(&req.command[0]);
     if req.command.len() > 1 {
         cmd.args(&req.command[1..]);
@@ -640,9 +857,22 @@ async fn start_job(
         .stderr(Stdio::piped())
         .env("RELEVO_ACTIVE", "1");
 
+    // Strip sensitive worker environment variables so untrusted build code cannot forge heartbeats.
+    for (k, _) in std::env::vars() {
+        if k == "RELEVO_WORKER_TOKEN"
+            || k == "RELEVO_TOKEN"
+            || k == "RELEVO_ADMISSION_HOOK"
+            || k == "RELEVO_TLS_KEY"
+            || k.starts_with("RELEVO_WORKER_")
+        {
+            cmd.env_remove(&k);
+        }
+    }
+
     for (k, v) in &req.env {
         cmd.env(k, v);
     }
+
     // Inject ephemeral Remote Build Cache credentials scoped to this active job when enabled.
     let cache_enabled = state.config.enable_build_cache
         || req
@@ -663,6 +893,7 @@ async fn start_job(
             cmd.env("RELEVO_CACHE_PUSH", "1");
         }
     }
+
     // Worker tenant environment takes precedence for host-specific settings (proxies, SDKs, CAs).
     for (k, v) in &state.config.job_env {
         cmd.env(k, v);
@@ -675,12 +906,11 @@ async fn start_job(
         Ok(c) => c,
         Err(err) => {
             state.jobs.write().await.remove(&job_id);
-            state
-                .active_workspaces
-                .write()
-                .await
-                .remove(&req.workspace_hash);
+            state.jobs_by_ticket.write().await.remove(&req.ticket_id);
+            state.release_workspace(&req.workspace_hash).await;
             state.admission.release(&req.ticket_id).await;
+            drop(ws_guard);
+            drop(permit);
             warn!(error = %err, command = ?req.command, "failed to spawn job command");
             return Err(StatusCode::BAD_REQUEST);
         }
@@ -692,22 +922,25 @@ async fn start_job(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    // Subscribe BEFORE emitting Started so the first attached client never misses it.
-    let stream = attach_stream(Arc::clone(&handle), state.config.disconnect_grace_secs, 0).await;
-
     handle
         .push_event(JobStreamEvent::Started {
             job_id: job_id.clone(),
         })
         .await;
 
+    let stream = attach_stream(Arc::clone(&handle), state.config.disconnect_grace_secs, 0).await;
+
     let run_state = Arc::clone(&state);
     let run_handle = Arc::clone(&handle);
     let ws_hash_owned = req.workspace_hash.clone();
     let ticket_owned = req.ticket_id.clone();
+    let kind_owned = req.kind.clone();
 
     tokio::spawn(async move {
+        let _permit = permit;
+        let _ws_guard = ws_guard;
         let start = Instant::now();
+        let uid = current_uid();
         let cgroup = JobCgroup::try_create(
             run_state.config.cgroup_path.as_deref(),
             &run_handle.job_id,
@@ -728,20 +961,30 @@ async fn start_job(
             }
         });
 
-        // Poll memory every 1 second until child exits.
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        // Take an immediate memory sample so even short warm builds record daemon memory,
+        // then poll every 1 s and emit NDJSON keepalives every 15 s.
+        let initial_mb = sample_job_and_daemons_anon_mb(pid, uid, &kind_owned);
+        run_handle.live_mb.store(initial_mb, Ordering::Relaxed);
+        run_handle.peak_mb.fetch_max(initial_mb, Ordering::Relaxed);
+
+        let mut mem_ticker = tokio::time::interval(Duration::from_secs(1));
+        let mut keepalive_ticker = tokio::time::interval(Duration::from_secs(15));
+        keepalive_ticker.tick().await;
+
         let exit_status = loop {
             tokio::select! {
                 status = child.wait() => {
                     break status;
                 }
-                _ = ticker.tick() => {
-                    let mb = cgroup
-                        .as_ref()
-                        .and_then(|cg| cg.current_mb())
-                        .unwrap_or_else(|| sample_process_tree_anon_mb(pid));
+                _ = mem_ticker.tick() => {
+                    let cg_mb = cgroup.as_ref().and_then(|cg| cg.current_mb()).unwrap_or(0);
+                    let sampled_mb = sample_job_and_daemons_anon_mb(pid, uid, &kind_owned);
+                    let mb = cg_mb.max(sampled_mb);
                     run_handle.live_mb.store(mb, Ordering::Relaxed);
                     run_handle.peak_mb.fetch_max(mb, Ordering::Relaxed);
+                }
+                _ = keepalive_ticker.tick() => {
+                    run_handle.push_event(JobStreamEvent::Keepalive).await;
                 }
             }
         };
@@ -749,9 +992,10 @@ async fn start_job(
         let _ = out_task.await;
         let _ = err_task.await;
 
+        let final_daemon_mb = sample_job_and_daemons_anon_mb(pid, uid, &kind_owned);
         let cgroup_peak = cgroup.as_ref().and_then(|cg| cg.peak_mb()).unwrap_or(0);
         let sampled_peak = run_handle.peak_mb.load(Ordering::Relaxed);
-        let peak_mb = cgroup_peak.max(sampled_peak);
+        let peak_mb = cgroup_peak.max(sampled_peak).max(final_daemon_mb);
         let seconds = start.elapsed().as_secs_f64();
         let code = match exit_status {
             Ok(s) => s.code().unwrap_or(137),
@@ -774,12 +1018,13 @@ async fn start_job(
             })
             .await;
 
+        run_state.release_workspace(&ws_hash_owned).await;
+        run_state.admission.release(&ticket_owned).await;
         run_state
-            .active_workspaces
+            .completed_tickets
             .write()
             .await
-            .remove(&ws_hash_owned);
-        run_state.admission.release(&ticket_owned).await;
+            .insert(ticket_owned.clone());
 
         info!(
             job_id = %run_handle.job_id,
@@ -790,12 +1035,19 @@ async fn start_job(
             "job finished"
         );
 
-        // Retain finished job history briefly for late follow requests, then clean up.
+        // Allow a short window for Down fetch with the same job_token, then clean up handles.
         let cleanup_state = Arc::clone(&run_state);
         let cleanup_id = run_handle.job_id.clone();
+        let cleanup_ticket = ticket_owned;
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(300)).await;
+            tokio::time::sleep(Duration::from_secs(120)).await;
             cleanup_state.jobs.write().await.remove(&cleanup_id);
+            cleanup_state
+                .jobs_by_ticket
+                .write()
+                .await
+                .remove(&cleanup_ticket);
+            cleanup_state.revoke_ticket_tokens(&cleanup_ticket).await;
         });
     });
 
@@ -859,6 +1111,26 @@ async fn cancel_job(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+async fn cancel_job_by_ticket(
+    State(state): State<Arc<WorkerState>>,
+    headers: HeaderMap,
+    AxumPath(ticket_id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let tok = state.verify_job_token(&headers).await?;
+    if tok.ticket_id != ticket_id {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let job_id = state.jobs_by_ticket.read().await.get(&ticket_id).cloned();
+    if let Some(id) = job_id
+        && let Some(handle) = state.jobs.read().await.get(&id).cloned()
+    {
+        info!(job_id = %id, ticket = %ticket_id, "cancelling job by ticket");
+        handle.kill_process_tree().await;
+    }
+    state.admission.release(&ticket_id).await;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
 async fn pump_stream<R: AsyncRead + Unpin>(
     mut reader: R,
     handle: Arc<RunningJobHandle>,
@@ -888,17 +1160,19 @@ fn event_seq(ev: &JobStreamEvent) -> Option<u64> {
         JobStreamEvent::Stdout { seq, .. }
         | JobStreamEvent::Stderr { seq, .. }
         | JobStreamEvent::Exit { seq, .. } => Some(*seq),
-        JobStreamEvent::Started { .. } | JobStreamEvent::Error { .. } => None,
+        JobStreamEvent::Started { .. }
+        | JobStreamEvent::Waiting { .. }
+        | JobStreamEvent::Keepalive
+        | JobStreamEvent::Error { .. } => None,
     }
 }
 
+/// Backpressure-safe NDJSON stream reading sequentially from `RunningJobHandle`'s ring
+/// buffer via a `Notify` wake loop so slow clients never lose chunks to broadcast lag.
 struct AttachedJobStream {
     handle: Arc<RunningJobHandle>,
     grace_secs: u64,
-    backlog: std::collections::VecDeque<JobStreamEvent>,
-    rx: tokio_stream::wrappers::BroadcastStream<JobStreamEvent>,
-    done: bool,
-    last_seq: u64,
+    inner: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>,
 }
 
 async fn attach_stream(
@@ -906,37 +1180,62 @@ async fn attach_stream(
     grace_secs: u64,
     since: u64,
 ) -> AttachedJobStream {
-    // Cancel any pending disconnect timeout since a client is now attached.
     if let Some(timer) = handle.disconnect_timer.lock().await.take() {
         timer.abort();
     }
     handle.attached_clients.fetch_add(1, Ordering::SeqCst);
 
-    let rx = tokio_stream::wrappers::BroadcastStream::new(handle.tx.subscribe());
-    let backlog_vec: Vec<JobStreamEvent> = {
-        let evs = handle.events.lock().await;
-        evs.iter()
-            .filter(|ev| match event_seq(ev) {
-                Some(s) => s > since,
-                None => since == 0,
-            })
-            .cloned()
-            .collect()
-    };
-    let last_seq = backlog_vec
-        .iter()
-        .filter_map(event_seq)
-        .max()
-        .unwrap_or(since);
-    let already_done = handle.finished.load(Ordering::SeqCst) && backlog_vec.is_empty();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+    let h = Arc::clone(&handle);
+    tokio::spawn(async move {
+        let mut cursor_id: u64 = 0;
+        loop {
+            let notified = h.notify.notified();
+            let batch: Vec<StoredEvent> = {
+                let ring = h.ring.lock().await;
+                ring.items
+                    .iter()
+                    .filter(|e| {
+                        if e.id <= cursor_id {
+                            return false;
+                        }
+                        if cursor_id == 0 {
+                            match event_seq(&e.event) {
+                                Some(s) => s > since,
+                                None => since == 0 || matches!(e.event, JobStreamEvent::Keepalive),
+                            }
+                        } else {
+                            true
+                        }
+                    })
+                    .cloned()
+                    .collect()
+            };
+
+            let mut saw_exit = false;
+            for item in batch {
+                cursor_id = item.id;
+                if matches!(item.event, JobStreamEvent::Exit { .. }) {
+                    saw_exit = true;
+                }
+                let mut line = serde_json::to_vec(&item.event).unwrap_or_default();
+                line.push(b'\n');
+                if tx.send(Ok(Bytes::from(line))).await.is_err() {
+                    return;
+                }
+            }
+
+            if saw_exit || h.finished.load(Ordering::SeqCst) {
+                break;
+            }
+            notified.await;
+        }
+    });
 
     AttachedJobStream {
         handle,
         grace_secs,
-        backlog: backlog_vec.into(),
-        rx,
-        done: already_done,
-        last_seq,
+        inner: Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)),
     }
 }
 
@@ -944,40 +1243,7 @@ impl Stream for AttachedJobStream {
     type Item = Result<Bytes, std::io::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
-        if let Some(ev) = self.backlog.pop_front() {
-            if matches!(ev, JobStreamEvent::Exit { .. }) {
-                self.done = true;
-            }
-            let mut line = serde_json::to_vec(&ev).unwrap_or_default();
-            line.push(b'\n');
-            return Poll::Ready(Some(Ok(Bytes::from(line))));
-        }
-
-        if self.done {
-            return Poll::Ready(None);
-        }
-
-        loop {
-            match Pin::new(&mut self.rx).poll_next(cx) {
-                Poll::Ready(Some(Ok(ev))) => {
-                    if let Some(seq) = event_seq(&ev) {
-                        if seq <= self.last_seq {
-                            continue;
-                        }
-                        self.last_seq = seq;
-                    }
-                    if matches!(ev, JobStreamEvent::Exit { .. }) {
-                        self.done = true;
-                    }
-                    let mut line = serde_json::to_vec(&ev).unwrap_or_default();
-                    line.push(b'\n');
-                    return Poll::Ready(Some(Ok(Bytes::from(line))));
-                }
-                Poll::Ready(Some(Err(_lagged))) => continue,
-                Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
+        self.inner.as_mut().poll_next(cx)
     }
 }
 
@@ -1057,6 +1323,7 @@ mod tests {
             last_resort: false,
             kinds: Vec::new(),
             max_job_mb: None,
+            machine: None,
         });
 
         let c_state = CoordinatorState::new(coord_cfg, Store::open_in_memory().unwrap()).unwrap();
@@ -1071,7 +1338,7 @@ mod tests {
             token: "worker-tok".to_string(),
             bind: "127.0.0.1:0".to_string(),
             data_dir: tmp.path().join("wdata"),
-            disconnect_grace_secs: 1, // short grace for unit test
+            disconnect_grace_secs: 1,
             ..Default::default()
         };
 
@@ -1120,7 +1387,6 @@ mod tests {
             .unwrap();
         assert!(resp.status().is_success());
 
-        // Read first chunk (Started event) to get job_id, then explicitly DELETE /v1/jobs/<id>.
         let first_chunk = resp.chunk().await.unwrap().unwrap();
         let line = std::str::from_utf8(&first_chunk)
             .unwrap()
@@ -1141,7 +1407,6 @@ mod tests {
             .unwrap();
         assert!(del.status().is_success());
 
-        // Wait briefly and verify the job finished promptly rather than sleeping 30s.
         tokio::time::sleep(Duration::from_millis(800)).await;
         let finished = {
             let jobs = w_state.jobs.read().await;
