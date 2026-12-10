@@ -1,0 +1,15 @@
+# Example client configuration for relevo (~/.config/relevo/client.toml, mode 0600).
+# Every option can also be overridden via RELEVO_* environment variables.
+
+coordinator_url = "http://127.0.0.1:7420"
+# Set token via RELEVO_TOKEN environment variable or here in a 0600 file:
+# token = ""
+
+# Name of the local worker running on this client machine.
+client_worker = "workstation"
+
+renew_interval_secs = 20
+connect_timeout_secs = 5
+
+# Client environment variables forwarded to remote workers.
+forward_env = ["CI", "GRADLE_OPTS", "JAVA_OPTS", "TERM"]

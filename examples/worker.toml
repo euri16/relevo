@@ -1,0 +1,31 @@
+# Example worker configuration for relevo.
+# Run one worker process per tenant as that tenant's OS user (never as root).
+# Provide the secret via RELEVO_WORKER_TOKEN or in a 0600 file outside git.
+
+name = "builder-1"
+tenant = "dev"
+coordinator_url = "http://127.0.0.1:7420"
+bind = "127.0.0.1:7421"
+# Set advertise_url to the private/tailnet address reachable by clients and coordinator:
+# advertise_url = "http://100.64.0.2:7421"
+
+data_dir = "./relevo-worker-data"
+
+# Memory source: "machine" (MemAvailable), "cgroup" (cgroup v2), or "container" (min of both)
+memory_source = "machine"
+# cgroup_path = "/sys/fs/cgroup/user.slice/user-1000.slice"
+
+max_jobs = 2
+heartbeat_interval_secs = 5
+disconnect_grace_secs = 30
+workspace_ttl_days = 7
+min_free_gb = 5
+
+# Optional external memory broker hook (`hook acquire <mb> <label>`, `renew`, `release`):
+# admission_hook = "/usr/local/bin/mem-broker-hook"
+# admission_timeout_secs = 10
+
+# Tenant environment applied to jobs running on this worker (proxies, CA bundles, SDK paths).
+[job_env]
+# JAVA_HOME = "/usr/lib/jvm/java-17-openjdk-amd64"
+# ANDROID_HOME = "/home/dev/Android/Sdk"

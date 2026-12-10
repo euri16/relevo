@@ -1,0 +1,47 @@
+# Example coordinator configuration for relevo.
+# Every scalar option can also be set via RELEVO_* environment variables.
+# Generate token hashes with: printf '%s' "$TOKEN" | relevo hash-token
+
+bind = "127.0.0.1:7420"
+db_path = "./relevo.db"
+
+# Placement policy: "fastest" or "priority"
+policy = "fastest"
+
+alpha = 1.0
+ewma_alpha = 0.3
+memory_margin_mb = 512
+peak_margin_ratio = 1.15
+ticket_ttl_secs = 60
+worker_timeout_secs = 15
+admission_timeout_secs = 10
+
+[[tenants]]
+name = "dev"
+# Replace with output of `relevo hash-token`
+token_hash = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+# Optional: enforce local directory UID match when coordinator shares filesystem with client
+# client_uid = 1000
+
+[[workers]]
+name = "builder-1"
+tenant = "dev"
+token_hash = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+speed = 0.6
+max_jobs = 2
+priority = 10
+last_resort = false
+kinds = ["gradle", "default"]
+max_job_mb = 12288
+
+[[workers]]
+name = "workstation"
+tenant = "dev"
+token_hash = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+speed = 1.0
+max_jobs = 1
+priority = 100
+# Under policy = "priority", only takes jobs when no other worker can take them now.
+last_resort = true
+kinds = []
+# max_job_mb = 8192
