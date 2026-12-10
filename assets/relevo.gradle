@@ -1,0 +1,271 @@
+import groovy.json.JsonSlurper
+import org.gradle.api.GradleException
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
+import org.gradle.build.event.BuildEventsListenerRegistry
+import org.gradle.tooling.events.FinishEvent
+import org.gradle.tooling.events.FailureResult
+import org.gradle.tooling.events.OperationCompletionListener
+
+import java.nio.file.Files
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+// Apply only to the root build and avoid recursion when already inside relevo.
+if (gradle.parent != null) {
+    return
+}
+if (System.getenv('RELEVO_ACTIVE') == '1' || System.getenv('RELEVO_DISABLE') == '1') {
+    return
+}
+
+abstract class RelevoLocalLeaseService
+    implements BuildService<BuildServiceParameters.None>, OperationCompletionListener, AutoCloseable {
+
+    private final AtomicReference<Map<String, Object>> active = new AtomicReference<>(null)
+    private final AtomicBoolean anyFailure = new AtomicBoolean(false)
+    private ScheduledExecutorService scheduler
+
+    void attach(String relevoBin, String ticketId, long startNanos) {
+        active.set([bin: relevoBin, ticket: ticketId, startNanos: startNanos])
+        anyFailure.set(false)
+        scheduler = Executors.newSingleThreadScheduledExecutor { Runnable r ->
+            Thread t = new Thread(r, 'relevo-ticket-renew')
+            t.setDaemon(true)
+            return t
+        }
+        scheduler.scheduleAtFixedRate({
+            try {
+                new ProcessBuilder(relevoBin, 'ticket', 'renew', ticketId)
+                    .redirectErrorStream(true)
+                    .start()
+                    .waitFor(10, TimeUnit.SECONDS)
+            } catch (Throwable ignored) {
+                // Best-effort renewal.
+            }
+        }, 20L, 20L, TimeUnit.SECONDS)
+    }
+
+    @Override
+    void onFinish(FinishEvent event) {
+        if (active.get() == null) {
+            return
+        }
+        if (event.result instanceof FailureResult) {
+            anyFailure.set(true)
+        }
+    }
+
+    @Override
+    void close() {
+        Map<String, Object> state = active.getAndSet(null)
+        if (scheduler != null) {
+            scheduler.shutdownNow()
+            scheduler = null
+        }
+        if (state == null) {
+            return
+        }
+        String bin = state.bin as String
+        String ticket = state.ticket as String
+        long startNanos = state.startNanos as long
+        double seconds = Math.max(0.01d, (System.nanoTime() - startNanos) / 1_000_000_000.0d)
+        Runtime rt = Runtime.getRuntime()
+        long usedMb = Math.max(1L, (long) ((rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)))
+        int exitCode = anyFailure.get() ? 1 : 0
+        try {
+            new ProcessBuilder(
+                bin, 'ticket', 'finish', ticket,
+                '--exit', String.valueOf(exitCode),
+                '--seconds', String.format(Locale.US, '%.3f', seconds),
+                '--peak-mb', String.valueOf(usedMb)
+            )
+                .redirectErrorStream(true)
+                .start()
+                .waitFor(10, TimeUnit.SECONDS)
+        } catch (Throwable ignored) {
+            // Never fail a completed build because reporting failed.
+        }
+    }
+}
+
+def relevoBin = System.getenv('RELEVO_BIN') ?: 'relevo'
+def sp = gradle.startParameter
+File origRoot = sp.projectDir ?: sp.currentDir
+
+// Reconstruct Gradle CLI arguments from StartParameter.
+List<String> gradleArgs = []
+gradleArgs.addAll(sp.taskNames)
+sp.excludedTaskNames.each { String t ->
+    gradleArgs.add('-x')
+    gradleArgs.add(t)
+}
+sp.projectProperties.each { String k, String v ->
+    gradleArgs.add("-P${k}=${v}".toString())
+}
+sp.systemPropertiesArgs.each { String k, String v ->
+    gradleArgs.add("-D${k}=${v}".toString())
+}
+if (sp.isRerunTasks()) gradleArgs.add('--rerun-tasks')
+if (sp.isOffline()) gradleArgs.add('--offline')
+if (sp.isContinueOnFailure()) gradleArgs.add('--continue')
+if (sp.isRefreshDependencies()) gradleArgs.add('--refresh-dependencies')
+if (sp.isBuildCacheEnabled()) gradleArgs.add('--build-cache')
+if (sp.isParallelProjectExecutionEnabled()) gradleArgs.add('--parallel')
+switch (sp.logLevel.toString()) {
+    case 'DEBUG': gradleArgs.add('--debug'); break
+    case 'INFO': gradleArgs.add('--info'); break
+    case 'WARN': gradleArgs.add('--warn'); break
+    case 'QUIET': gradleArgs.add('--quiet'); break
+}
+switch (sp.showStacktrace.toString()) {
+    case 'ALWAYS': gradleArgs.add('--stacktrace'); break
+    case 'ALWAYS_FULL': gradleArgs.add('--full-stacktrace'); break
+}
+// Forward configuration cache flag when enabled on Gradle 8+.
+try {
+    def ccProp = sp.getProperties().get('configurationCache')
+    if (ccProp != null && ccProp.metaClass.respondsTo(ccProp, 'get')) {
+        def ccVal = ccProp.get()
+        if (ccVal == Boolean.TRUE) {
+            gradleArgs.add('--configuration-cache')
+        } else if (ccVal == Boolean.FALSE) {
+            gradleArgs.add('--no-configuration-cache')
+        }
+    }
+} catch (Throwable ignored) {
+}
+
+long startNanos = System.nanoTime()
+
+// Ask relevo for placement and, when remote, verify the worker and finish upload
+// BEFORE touching StartParameter so any failure transparently continues locally.
+List<String> placeCmd = [
+    relevoBin, 'place',
+    '--kind', 'gradle',
+    '--dir', origRoot.absolutePath,
+    '--prepare',
+    '--json',
+    '--'
+]
+placeCmd.addAll(gradleArgs)
+
+Map<String, Object> placement = null
+try {
+    ProcessBuilder pb = new ProcessBuilder(placeCmd)
+    pb.directory(origRoot)
+    Process proc = pb.start()
+    String stdoutText = proc.inputStream.getText('UTF-8')
+    String stderrText = proc.errorStream.getText('UTF-8')
+    int code = proc.waitFor()
+    if (code == 0 && stdoutText != null && !stdoutText.trim().isEmpty()) {
+        placement = new JsonSlurper().parseText(stdoutText.trim()) as Map<String, Object>
+    } else if (stderrText != null && !stderrText.trim().isEmpty()) {
+        System.err.println("[relevo] placement failed; running locally: ${stderrText.trim()}")
+    }
+} catch (Throwable t) {
+    System.err.println("[relevo] unable to invoke '${relevoBin}'; running locally (${t.message})")
+}
+
+if (placement == null) {
+    return
+}
+
+boolean isLocal = Boolean.TRUE.equals(placement.local) || !Boolean.TRUE.equals(placement.prepared)
+String workerName = (placement.worker ?: 'local') as String
+String reason = (placement.reason ?: '') as String
+String ticketId = placement.ticket as String
+
+if (isLocal) {
+    System.err.println("[relevo] running locally on ${workerName} (${reason})")
+    if (ticketId != null && !ticketId.isEmpty()) {
+        def provider = gradle.sharedServices.registerIfAbsent(
+            'relevoLocalLease',
+            RelevoLocalLeaseService
+        ) {}
+        try {
+            def events = gradle.services.get(BuildEventsListenerRegistry)
+            events.onTaskCompletion(provider)
+        } catch (Throwable ignored) {
+        }
+        provider.get().attach(relevoBin, ticketId, startNanos)
+    }
+    return
+}
+
+// Remote placement succeeded and workspace upload is already complete.
+// Redirect StartParameter to a temporary stub project that executes `relevo run --ticket <id>`.
+System.err.println("[relevo] running on ${workerName} (${reason})")
+
+File stubDir = Files.createTempDirectory('relevo-gradle-stub-').toFile()
+File gradlewFile = new File(origRoot, 'gradlew')
+String gradleExe = (gradlewFile.exists() && gradlewFile.canExecute()) ? './gradlew' : 'gradle'
+
+List<String> remoteCmd = [gradleExe]
+remoteCmd.addAll(gradleArgs)
+
+File specFile = new File(stubDir, 'relevo-job.json')
+specFile.setText(groovy.json.JsonOutput.toJson([
+    bin: relevoBin,
+    dir: origRoot.absolutePath,
+    ticket: ticketId,
+    cmd: remoteCmd
+]), 'UTF-8')
+
+new File(stubDir, 'settings.gradle').setText("rootProject.name = 'relevo-stub'\n", 'UTF-8')
+new File(stubDir, 'build.gradle').setText('''
+import groovy.json.JsonSlurper
+import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.TaskAction
+
+abstract class RelevoRemoteRunTask extends DefaultTask {
+    @Input
+    abstract Property<String> getStubDirPath()
+
+    @TaskAction
+    void executeRemote() {
+        File stubDir = new File(stubDirPath.get())
+        File specFile = new File(stubDir, 'relevo-job.json')
+        Map<String, Object> spec = new JsonSlurper().parseText(specFile.getText('UTF-8')) as Map<String, Object>
+        List<String> fullCmd = [
+            spec.bin as String,
+            'run',
+            '--kind', 'gradle',
+            '--dir', spec.dir as String,
+            '--ticket', spec.ticket as String,
+            '--skip-upload',
+            '--quiet-banner',
+            '--'
+        ]
+        fullCmd.addAll(spec.cmd as List<String>)
+        int exitCode
+        try {
+            Process proc = new ProcessBuilder(fullCmd)
+                .directory(new File(spec.dir as String))
+                .inheritIO()
+                .start()
+            exitCode = proc.waitFor()
+        } finally {
+            stubDir.deleteDir()
+        }
+        if (exitCode != 0) {
+            throw new GradleException("Remote build failed with exit code ${exitCode}")
+        }
+    }
+}
+
+tasks.register('relevoRemoteRun', RelevoRemoteRunTask) {
+    stubDirPath.set(layout.projectDirectory.asFile.absolutePath)
+}
+''', 'UTF-8')
+
+sp.setCurrentDir(stubDir)
+sp.setProjectDir(stubDir)
+sp.setTaskNames(['relevoRemoteRun'])
+sp.setExcludedTaskNames([])
