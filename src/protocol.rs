@@ -1,0 +1,325 @@
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::PlacementPolicy;
+
+/// Stable key identifying a build workload for EWMA learning.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct JobKey {
+    pub repo: String,
+    pub tasks: Vec<String>,
+}
+
+impl JobKey {
+    pub fn hash_hex(&self, kind: &str) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(kind.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(self.repo.as_bytes());
+        for t in &self.tasks {
+            hasher.update(b"\0");
+            hasher.update(t.as_bytes());
+        }
+        hasher.finalize().to_hex()[..32].to_string()
+    }
+}
+
+/// Request sent to `POST /v1/placements`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlacementRequest {
+    pub kind: String,
+    pub key: JobKey,
+    pub dir: String,
+    pub client_worker: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub dir_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub where_override: Option<String>,
+}
+
+/// Response returned from `POST /v1/placements`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlacementResponse {
+    pub worker: String,
+    pub ticket: String,
+    pub local: bool,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_token: Option<String>,
+    #[serde(default)]
+    pub workspace_hash: String,
+    #[serde(default)]
+    pub expected_peak_mb: u64,
+    #[serde(default)]
+    pub warm: bool,
+}
+
+/// Evaluation of a single candidate worker during placement.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CandidateEval {
+    pub worker: String,
+    pub priority: i32,
+    pub last_resort: bool,
+    pub eligible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject_reason: Option<String>,
+    pub can_run_now: bool,
+    pub warm: bool,
+    pub wait_secs: f64,
+    pub upload_secs: f64,
+    pub duration_secs: f64,
+    pub contention: f64,
+    pub finish_secs: f64,
+}
+
+/// Request sent to `DELETE /v1/tickets/<id>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketFinishRequest {
+    pub exit: i32,
+    pub seconds: f64,
+    pub peak_mb: u64,
+    #[serde(default)]
+    pub upload_seconds: Option<f64>,
+}
+
+/// Response for `POST /v1/tickets/<id>/renew`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketRenewResponse {
+    pub ticket: String,
+    pub expires_at: i64,
+}
+
+/// Running job metrics reported in worker heartbeats.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunningJobInfo {
+    pub job_id: String,
+    pub ticket_id: String,
+    pub workspace_hash: String,
+    pub live_mb: u64,
+    pub started_at: i64,
+}
+
+/// Live build daemon count reported by a worker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveDaemonInfo {
+    pub kind: String,
+    pub count: usize,
+}
+
+/// Heartbeat sent every 5 s by a worker to `POST /v1/workers/heartbeat`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerHeartbeat {
+    pub name: String,
+    pub tenant: String,
+    pub url: String,
+    pub free_mb: u64,
+    pub total_mb: u64,
+    pub cores: usize,
+    pub load_1m: f64,
+    pub max_jobs: usize,
+    pub has_admission_hook: bool,
+    #[serde(default)]
+    pub admit_token: Option<String>,
+    #[serde(default)]
+    pub running_jobs: Vec<RunningJobInfo>,
+    #[serde(default)]
+    pub warm_workspaces: Vec<String>,
+    #[serde(default)]
+    pub live_daemons: Vec<LiveDaemonInfo>,
+    #[serde(default)]
+    pub user_uid: Option<u32>,
+}
+
+/// Request from worker to coordinator to verify an ephemeral per-job token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyJobTokenRequest {
+    pub job_token: String,
+}
+
+/// Response from coordinator for job token verification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyJobTokenResponse {
+    pub valid: bool,
+    pub ticket_id: String,
+    pub tenant: String,
+    pub workspace_hash: String,
+    pub expected_peak_mb: u64,
+}
+
+/// Coordinator-to-worker admission hook acquisition request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdmitRequest {
+    pub ticket_id: String,
+    pub memory_mb: u64,
+    pub label: String,
+}
+
+/// Worker response to `/v1/admit`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdmitResponse {
+    pub admitted: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// File entry in a sync manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestEntry {
+    pub path: String,
+    pub size: u64,
+    pub mtime: i64,
+    pub mode: u32,
+    pub blake3: String,
+}
+
+/// Request sent to `POST /v1/workspaces/<hash>/manifest`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestRequest {
+    pub files: Vec<ManifestEntry>,
+    #[serde(default)]
+    pub excludes: Vec<String>,
+}
+
+/// Response returned from `POST /v1/workspaces/<hash>/manifest`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestResponse {
+    pub needed: Vec<String>,
+    pub deleted: usize,
+}
+
+/// Request sent to `POST /v1/workspaces/<hash>/fetch-manifest`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FetchManifestRequest {
+    pub globs: Vec<String>,
+    #[serde(default)]
+    pub local_files: Vec<ManifestEntry>,
+}
+
+/// Response returned from `POST /v1/workspaces/<hash>/fetch-manifest`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FetchManifestResponse {
+    pub needed: Vec<String>,
+    pub deleted: Vec<String>,
+}
+
+/// Request sent to `POST /v1/workspaces/<hash>/fetch-download`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FetchDownloadRequest {
+    pub paths: Vec<String>,
+}
+
+/// Request sent to `POST /v1/jobs`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobStartRequest {
+    pub ticket_id: String,
+    pub workspace_hash: String,
+    pub kind: String,
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+}
+
+/// NDJSON event streamed from `POST /v1/jobs` and `GET /v1/jobs/<id>/follow`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum JobStreamEvent {
+    Started {
+        job_id: String,
+    },
+    Stdout {
+        seq: u64,
+        b64: String,
+    },
+    Stderr {
+        seq: u64,
+        b64: String,
+    },
+    Exit {
+        seq: u64,
+        code: i32,
+        seconds: f64,
+        peak_mb: u64,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Worker summary returned in `GET /v1/status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusWorkerInfo {
+    pub name: String,
+    pub healthy: bool,
+    pub free_mb: u64,
+    pub total_mb: u64,
+    pub cores: usize,
+    pub load_1m: f64,
+    pub max_jobs: usize,
+    pub priority: i32,
+    pub last_resort: bool,
+    pub kinds: Vec<String>,
+    pub max_job_mb: Option<u64>,
+    pub running_jobs: Vec<RunningJobInfo>,
+    pub warm_workspaces: usize,
+    pub live_daemons: Vec<LiveDaemonInfo>,
+    pub last_seen_secs_ago: i64,
+}
+
+/// Placement record stored in SQLite and returned by `GET /v1/placements` and `GET /v1/status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlacementRecord {
+    pub id: String,
+    pub tenant: String,
+    pub kind: String,
+    pub repo: String,
+    pub tasks: Vec<String>,
+    pub dir: String,
+    pub client_worker: String,
+    pub chosen_worker: String,
+    pub local: bool,
+    pub policy: PlacementPolicy,
+    pub reason: String,
+    pub warm: bool,
+    pub expected_peak_mb: u64,
+    pub expected_duration_secs: f64,
+    pub candidates: Vec<CandidateEval>,
+    pub status: String,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+    pub exit_code: Option<i32>,
+    pub actual_seconds: Option<f64>,
+    pub actual_peak_mb: Option<u64>,
+    pub actual_upload_seconds: Option<f64>,
+}
+
+/// Response returned by `GET /v1/status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusResponse {
+    pub tenant: String,
+    pub policy: PlacementPolicy,
+    pub workers: Vec<StatusWorkerInfo>,
+    pub active_tickets: usize,
+    pub recent_placements: Vec<PlacementRecord>,
+}
+
+/// Response returned by `GET /v1/placements?days=N`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlacementsHistoryResponse {
+    pub tenant: String,
+    pub days: u64,
+    pub placements: Vec<PlacementRecord>,
+}
+
+/// Compute the deterministic workspace directory hash for `(client_worker, dir)`.
+pub fn workspace_hash(client_worker: &str, dir: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(client_worker.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(dir.as_bytes());
+    hasher.finalize().to_hex()[..32].to_string()
+}

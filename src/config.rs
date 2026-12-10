@@ -1,0 +1,641 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// Placement policy supported by the coordinator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PlacementPolicy {
+    #[default]
+    Fastest,
+    Priority,
+}
+
+impl PlacementPolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fastest => "fastest",
+            Self::Priority => "priority",
+        }
+    }
+}
+
+/// Source used by a worker to measure available and total memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MemorySource {
+    #[default]
+    Machine,
+    Cgroup,
+    Container,
+}
+
+/// Configuration for a job kind (such as "gradle" or "default").
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KindConfig {
+    #[serde(default = "default_duration_secs")]
+    pub default_duration_secs: f64,
+    #[serde(default = "default_cold_penalty_secs")]
+    pub default_cold_penalty_secs: f64,
+    #[serde(default = "default_peak_mb")]
+    pub default_peak_mb: u64,
+    #[serde(default)]
+    pub has_daemon: bool,
+    #[serde(default)]
+    pub local_only: Vec<String>,
+    #[serde(default)]
+    pub excludes: Vec<String>,
+    #[serde(default)]
+    pub fetch: Vec<String>,
+}
+
+fn default_duration_secs() -> f64 {
+    30.0
+}
+
+fn default_cold_penalty_secs() -> f64 {
+    15.0
+}
+
+fn default_peak_mb() -> u64 {
+    512
+}
+
+impl Default for KindConfig {
+    fn default() -> Self {
+        Self {
+            default_duration_secs: default_duration_secs(),
+            default_cold_penalty_secs: default_cold_penalty_secs(),
+            default_peak_mb: default_peak_mb(),
+            has_daemon: false,
+            local_only: Vec::new(),
+            excludes: default_generic_excludes(),
+            fetch: Vec::new(),
+        }
+    }
+}
+
+pub fn default_generic_excludes() -> Vec<String> {
+    vec![
+        ".git/objects/**".to_string(),
+        ".git/logs/**".to_string(),
+        ".git/hooks/**".to_string(),
+        ".git/lfs/**".to_string(),
+        ".git/modules/**".to_string(),
+    ]
+}
+
+pub fn default_gradle_kind() -> KindConfig {
+    KindConfig {
+        default_duration_secs: 60.0,
+        default_cold_penalty_secs: 25.0,
+        default_peak_mb: 2048,
+        has_daemon: true,
+        local_only: vec![
+            "install*".to_string(),
+            "uninstall*".to_string(),
+            "connected*".to_string(),
+            "device*".to_string(),
+            "run".to_string(),
+            "bootRun".to_string(),
+        ],
+        excludes: vec![
+            "build/**".to_string(),
+            "**/build/**".to_string(),
+            ".gradle/**".to_string(),
+            "**/.gradle/**".to_string(),
+            ".idea/**".to_string(),
+            "local.properties".to_string(),
+            ".git/objects/**".to_string(),
+            ".git/logs/**".to_string(),
+            ".git/hooks/**".to_string(),
+            ".git/lfs/**".to_string(),
+            ".git/modules/**".to_string(),
+        ],
+        fetch: vec![
+            "**/build/outputs/**".to_string(),
+            "**/build/reports/**".to_string(),
+            "**/build/test-results/**".to_string(),
+            "build/outputs/**".to_string(),
+            "build/reports/**".to_string(),
+            "build/test-results/**".to_string(),
+        ],
+    }
+}
+
+pub fn default_kinds() -> HashMap<String, KindConfig> {
+    let mut map = HashMap::new();
+    map.insert("default".to_string(), KindConfig::default());
+    map.insert("gradle".to_string(), default_gradle_kind());
+    map
+}
+
+/// Tenant entry configured on the coordinator. Only the token hash is stored.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TenantConfig {
+    pub name: String,
+    pub token_hash: String,
+    #[serde(default)]
+    pub client_uid: Option<u32>,
+}
+
+/// Worker entry configured on the coordinator. Only the token hash is stored.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoordinatorWorkerConfig {
+    pub name: String,
+    pub tenant: String,
+    pub token_hash: String,
+    #[serde(default = "default_speed")]
+    pub speed: f64,
+    #[serde(default = "default_max_jobs")]
+    pub max_jobs: usize,
+    #[serde(default = "default_priority")]
+    pub priority: i32,
+    #[serde(default)]
+    pub last_resort: bool,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    #[serde(default)]
+    pub max_job_mb: Option<u64>,
+}
+
+fn default_speed() -> f64 {
+    1.0
+}
+
+fn default_max_jobs() -> usize {
+    2
+}
+
+fn default_priority() -> i32 {
+    100
+}
+
+/// Coordinator configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoordinatorConfig {
+    #[serde(default = "default_coordinator_bind")]
+    pub bind: String,
+    #[serde(default = "default_db_path")]
+    pub db_path: PathBuf,
+    #[serde(default)]
+    pub policy: PlacementPolicy,
+    #[serde(default = "default_alpha")]
+    pub alpha: f64,
+    #[serde(default = "default_ewma_alpha")]
+    pub ewma_alpha: f64,
+    #[serde(default = "default_memory_margin_mb")]
+    pub memory_margin_mb: u64,
+    #[serde(default = "default_peak_margin_ratio")]
+    pub peak_margin_ratio: f64,
+    #[serde(default = "default_ticket_ttl_secs")]
+    pub ticket_ttl_secs: u64,
+    #[serde(default = "default_worker_timeout_secs")]
+    pub worker_timeout_secs: u64,
+    #[serde(default = "default_upload_bytes_per_sec")]
+    pub default_upload_bytes_per_sec: f64,
+    #[serde(default = "default_upload_overhead_secs")]
+    pub default_upload_overhead_secs: f64,
+    #[serde(default = "default_admission_timeout_secs")]
+    pub admission_timeout_secs: u64,
+    #[serde(default = "default_kinds")]
+    pub kinds: HashMap<String, KindConfig>,
+    #[serde(default)]
+    pub tenants: Vec<TenantConfig>,
+    #[serde(default)]
+    pub workers: Vec<CoordinatorWorkerConfig>,
+}
+
+fn default_coordinator_bind() -> String {
+    "127.0.0.1:7420".to_string()
+}
+
+fn default_db_path() -> PathBuf {
+    PathBuf::from("relevo.db")
+}
+
+fn default_alpha() -> f64 {
+    1.0
+}
+
+fn default_ewma_alpha() -> f64 {
+    0.3
+}
+
+fn default_memory_margin_mb() -> u64 {
+    512
+}
+
+fn default_peak_margin_ratio() -> f64 {
+    1.15
+}
+
+fn default_ticket_ttl_secs() -> u64 {
+    60
+}
+
+fn default_worker_timeout_secs() -> u64 {
+    15
+}
+
+fn default_upload_bytes_per_sec() -> f64 {
+    50.0 * 1024.0 * 1024.0
+}
+
+fn default_upload_overhead_secs() -> f64 {
+    0.5
+}
+
+fn default_admission_timeout_secs() -> u64 {
+    10
+}
+
+impl Default for CoordinatorConfig {
+    fn default() -> Self {
+        Self {
+            bind: default_coordinator_bind(),
+            db_path: default_db_path(),
+            policy: PlacementPolicy::Fastest,
+            alpha: default_alpha(),
+            ewma_alpha: default_ewma_alpha(),
+            memory_margin_mb: default_memory_margin_mb(),
+            peak_margin_ratio: default_peak_margin_ratio(),
+            ticket_ttl_secs: default_ticket_ttl_secs(),
+            worker_timeout_secs: default_worker_timeout_secs(),
+            default_upload_bytes_per_sec: default_upload_bytes_per_sec(),
+            default_upload_overhead_secs: default_upload_overhead_secs(),
+            admission_timeout_secs: default_admission_timeout_secs(),
+            kinds: default_kinds(),
+            tenants: Vec::new(),
+            workers: Vec::new(),
+        }
+    }
+}
+
+impl CoordinatorConfig {
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        let mut cfg = match path {
+            Some(p) => {
+                let raw = std::fs::read_to_string(p).with_context(|| {
+                    format!("failed to read coordinator config {}", p.display())
+                })?;
+                toml::from_str::<Self>(&raw).with_context(|| {
+                    format!("failed to parse coordinator config {}", p.display())
+                })?
+            }
+            None => Self::default(),
+        };
+        // Ensure built-in default kinds exist unless explicitly defined.
+        for (k, v) in default_kinds() {
+            cfg.kinds.entry(k).or_insert(v);
+        }
+        cfg.apply_env();
+        Ok(cfg)
+    }
+
+    pub fn apply_env(&mut self) {
+        if let Ok(v) = std::env::var("RELEVO_COORDINATOR_BIND") {
+            self.bind = v;
+        }
+        if let Ok(v) = std::env::var("RELEVO_DB_PATH") {
+            self.db_path = PathBuf::from(v);
+        }
+        if let Ok(v) = std::env::var("RELEVO_POLICY") {
+            match v.to_lowercase().as_str() {
+                "fastest" => self.policy = PlacementPolicy::Fastest,
+                "priority" => self.policy = PlacementPolicy::Priority,
+                _ => {}
+            }
+        }
+        if let Ok(v) = std::env::var("RELEVO_ALPHA")
+            && let Ok(parsed) = v.parse()
+        {
+            self.alpha = parsed;
+        }
+        if let Ok(v) = std::env::var("RELEVO_EWMA_ALPHA")
+            && let Ok(parsed) = v.parse()
+        {
+            self.ewma_alpha = parsed;
+        }
+        if let Ok(v) = std::env::var("RELEVO_MEMORY_MARGIN_MB")
+            && let Ok(parsed) = v.parse()
+        {
+            self.memory_margin_mb = parsed;
+        }
+        if let Ok(v) = std::env::var("RELEVO_TICKET_TTL_SECS")
+            && let Ok(parsed) = v.parse()
+        {
+            self.ticket_ttl_secs = parsed;
+        }
+        if let Ok(v) = std::env::var("RELEVO_WORKER_TIMEOUT_SECS")
+            && let Ok(parsed) = v.parse()
+        {
+            self.worker_timeout_secs = parsed;
+        }
+    }
+
+    pub fn kind_config(&self, kind: &str) -> KindConfig {
+        self.kinds
+            .get(kind)
+            .cloned()
+            .or_else(|| self.kinds.get("default").cloned())
+            .unwrap_or_default()
+    }
+}
+
+/// Worker daemon configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerConfig {
+    pub name: String,
+    pub tenant: String,
+    pub coordinator_url: String,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default = "default_worker_bind")]
+    pub bind: String,
+    #[serde(default)]
+    pub advertise_url: Option<String>,
+    #[serde(default = "default_worker_data_dir")]
+    pub data_dir: PathBuf,
+    #[serde(default)]
+    pub memory_source: MemorySource,
+    #[serde(default)]
+    pub cgroup_path: Option<PathBuf>,
+    #[serde(default = "default_max_jobs")]
+    pub max_jobs: usize,
+    #[serde(default = "default_heartbeat_secs")]
+    pub heartbeat_interval_secs: u64,
+    #[serde(default = "default_disconnect_grace_secs")]
+    pub disconnect_grace_secs: u64,
+    #[serde(default = "default_workspace_ttl_days")]
+    pub workspace_ttl_days: u64,
+    #[serde(default = "default_min_free_gb")]
+    pub min_free_gb: u64,
+    #[serde(default)]
+    pub admission_hook: Option<String>,
+    #[serde(default = "default_admission_timeout_secs")]
+    pub admission_timeout_secs: u64,
+    #[serde(default)]
+    pub job_env: HashMap<String, String>,
+}
+
+fn default_worker_bind() -> String {
+    "127.0.0.1:7421".to_string()
+}
+
+fn default_worker_data_dir() -> PathBuf {
+    PathBuf::from("./relevo-worker-data")
+}
+
+fn default_heartbeat_secs() -> u64 {
+    5
+}
+
+fn default_disconnect_grace_secs() -> u64 {
+    30
+}
+
+fn default_workspace_ttl_days() -> u64 {
+    7
+}
+
+fn default_min_free_gb() -> u64 {
+    5
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        Self {
+            name: hostname_or_default(),
+            tenant: "default".to_string(),
+            coordinator_url: "http://127.0.0.1:7420".to_string(),
+            token: String::new(),
+            bind: default_worker_bind(),
+            advertise_url: None,
+            data_dir: default_worker_data_dir(),
+            memory_source: MemorySource::Machine,
+            cgroup_path: None,
+            max_jobs: default_max_jobs(),
+            heartbeat_interval_secs: default_heartbeat_secs(),
+            disconnect_grace_secs: default_disconnect_grace_secs(),
+            workspace_ttl_days: default_workspace_ttl_days(),
+            min_free_gb: default_min_free_gb(),
+            admission_hook: None,
+            admission_timeout_secs: default_admission_timeout_secs(),
+            job_env: HashMap::new(),
+        }
+    }
+}
+
+impl WorkerConfig {
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        let mut cfg = match path {
+            Some(p) => {
+                let raw = std::fs::read_to_string(p)
+                    .with_context(|| format!("failed to read worker config {}", p.display()))?;
+                toml::from_str::<Self>(&raw)
+                    .with_context(|| format!("failed to parse worker config {}", p.display()))?
+            }
+            None => Self::default(),
+        };
+        cfg.apply_env();
+        Ok(cfg)
+    }
+
+    pub fn apply_env(&mut self) {
+        if let Ok(v) = std::env::var("RELEVO_WORKER_NAME") {
+            self.name = v;
+        }
+        if let Ok(v) = std::env::var("RELEVO_TENANT") {
+            self.tenant = v;
+        }
+        if let Ok(v) = std::env::var("RELEVO_COORDINATOR_URL") {
+            self.coordinator_url = v;
+        }
+        if let Ok(v) = std::env::var("RELEVO_WORKER_TOKEN") {
+            self.token = v;
+        }
+        if let Ok(v) = std::env::var("RELEVO_WORKER_BIND") {
+            self.bind = v;
+        }
+        if let Ok(v) = std::env::var("RELEVO_WORKER_ADVERTISE_URL") {
+            self.advertise_url = Some(v);
+        }
+        if let Ok(v) = std::env::var("RELEVO_WORKER_DATA_DIR") {
+            self.data_dir = PathBuf::from(v);
+        }
+        if let Ok(v) = std::env::var("RELEVO_MEMORY_SOURCE") {
+            match v.to_lowercase().as_str() {
+                "machine" => self.memory_source = MemorySource::Machine,
+                "cgroup" => self.memory_source = MemorySource::Cgroup,
+                "container" => self.memory_source = MemorySource::Container,
+                _ => {}
+            }
+        }
+        if let Ok(v) = std::env::var("RELEVO_CGROUP_PATH") {
+            self.cgroup_path = Some(PathBuf::from(v));
+        }
+        if let Ok(v) = std::env::var("RELEVO_MAX_JOBS")
+            && let Ok(parsed) = v.parse()
+        {
+            self.max_jobs = parsed;
+        }
+        if let Ok(v) = std::env::var("RELEVO_DISCONNECT_GRACE_SECS")
+            && let Ok(parsed) = v.parse()
+        {
+            self.disconnect_grace_secs = parsed;
+        }
+        if let Ok(v) = std::env::var("RELEVO_WORKSPACE_TTL_DAYS")
+            && let Ok(parsed) = v.parse()
+        {
+            self.workspace_ttl_days = parsed;
+        }
+        if let Ok(v) = std::env::var("RELEVO_MIN_FREE_GB")
+            && let Ok(parsed) = v.parse()
+        {
+            self.min_free_gb = parsed;
+        }
+        if let Ok(v) = std::env::var("RELEVO_ADMISSION_HOOK") {
+            self.admission_hook = if v.is_empty() { None } else { Some(v) };
+        }
+    }
+
+    pub fn effective_advertise_url(&self, actual_bind: &str) -> String {
+        if let Some(url) = &self.advertise_url {
+            url.trim_end_matches('/').to_string()
+        } else {
+            format!("http://{}", actual_bind)
+        }
+    }
+}
+
+/// Client configuration (for `relevo run`, `relevo place`, `relevo status`, `relevo ticket`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientConfig {
+    #[serde(default = "default_coordinator_url")]
+    pub coordinator_url: String,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default = "hostname_or_default")]
+    pub client_worker: String,
+    #[serde(default = "default_renew_secs")]
+    pub renew_interval_secs: u64,
+    #[serde(default = "default_connect_timeout_secs")]
+    pub connect_timeout_secs: u64,
+    #[serde(default = "default_kinds")]
+    pub kinds: HashMap<String, KindConfig>,
+    #[serde(default)]
+    pub forward_env: Vec<String>,
+}
+
+fn default_coordinator_url() -> String {
+    "http://127.0.0.1:7420".to_string()
+}
+
+fn default_renew_secs() -> u64 {
+    20
+}
+
+fn default_connect_timeout_secs() -> u64 {
+    5
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            coordinator_url: default_coordinator_url(),
+            token: String::new(),
+            client_worker: hostname_or_default(),
+            renew_interval_secs: default_renew_secs(),
+            connect_timeout_secs: default_connect_timeout_secs(),
+            kinds: default_kinds(),
+            forward_env: vec![
+                "CI".to_string(),
+                "GRADLE_OPTS".to_string(),
+                "JAVA_OPTS".to_string(),
+                "TERM".to_string(),
+            ],
+        }
+    }
+}
+
+impl ClientConfig {
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        let default_path = default_client_config_path();
+        let chosen = match path {
+            Some(p) => Some(p.to_path_buf()),
+            None => std::env::var("RELEVO_CONFIG")
+                .ok()
+                .map(PathBuf::from)
+                .or_else(|| default_path.filter(|p| p.exists())),
+        };
+
+        let mut cfg = match chosen {
+            Some(p) => {
+                let raw = std::fs::read_to_string(&p)
+                    .with_context(|| format!("failed to read client config {}", p.display()))?;
+                toml::from_str::<Self>(&raw)
+                    .with_context(|| format!("failed to parse client config {}", p.display()))?
+            }
+            None => Self::default(),
+        };
+        for (k, v) in default_kinds() {
+            cfg.kinds.entry(k).or_insert(v);
+        }
+        cfg.apply_env();
+        Ok(cfg)
+    }
+
+    pub fn apply_env(&mut self) {
+        if let Ok(v) = std::env::var("RELEVO_COORDINATOR_URL") {
+            self.coordinator_url = v;
+        }
+        if let Ok(v) = std::env::var("RELEVO_TOKEN") {
+            self.token = v;
+        }
+        if let Ok(v) = std::env::var("RELEVO_CLIENT_WORKER") {
+            self.client_worker = v;
+        }
+        if let Ok(v) = std::env::var("RELEVO_RENEW_INTERVAL_SECS")
+            && let Ok(parsed) = v.parse()
+        {
+            self.renew_interval_secs = parsed;
+        }
+        if let Ok(v) = std::env::var("RELEVO_CONNECT_TIMEOUT_SECS")
+            && let Ok(parsed) = v.parse()
+        {
+            self.connect_timeout_secs = parsed;
+        }
+    }
+
+    pub fn kind_config(&self, kind: &str) -> KindConfig {
+        self.kinds
+            .get(kind)
+            .cloned()
+            .or_else(|| self.kinds.get("default").cloned())
+            .unwrap_or_default()
+    }
+}
+
+fn default_client_config_path() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .ok()
+        .map(|h| PathBuf::from(h).join(".config/relevo/client.toml"))
+}
+
+pub fn hostname_or_default() -> String {
+    if let Ok(h) = std::env::var("HOSTNAME")
+        && !h.is_empty()
+    {
+        return h;
+    }
+    if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "localhost".to_string()
+}
