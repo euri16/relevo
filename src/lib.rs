@@ -1,12 +1,15 @@
 pub mod admission;
+pub mod agent;
 pub mod cache;
 pub mod client;
 pub mod config;
 pub mod coordinator;
 pub mod gradle;
+pub mod mcp;
 pub mod memory;
 pub mod placement;
 pub mod protocol;
+pub mod runs;
 pub mod security;
 pub mod shard;
 pub mod store;

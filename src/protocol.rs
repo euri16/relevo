@@ -57,6 +57,8 @@ pub struct PlacementResponse {
     pub expected_peak_mb: u64,
     #[serde(default)]
     pub warm: bool,
+    #[serde(default)]
+    pub wait_secs: f64,
 }
 
 /// Evaluation of a single candidate worker during placement.
@@ -355,6 +357,43 @@ pub struct BatchShardPlacement {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchPlacementResponse {
     pub shards: Vec<BatchShardPlacement>,
+}
+
+/// Sanitized tenant summary returned by `GET /v1/admin/config`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminTenantSummary {
+    pub name: String,
+    pub client_key_count: usize,
+    pub client_uid: Option<u32>,
+}
+
+/// Sanitized worker summary returned by `GET /v1/admin/config`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminWorkerSummary {
+    pub name: String,
+    pub tenant: String,
+    pub speed: f64,
+    pub max_jobs: usize,
+    pub priority: i32,
+    pub last_resort: bool,
+    pub kinds: Vec<String>,
+    pub max_job_mb: Option<u64>,
+    pub machine: Option<String>,
+}
+
+/// Response returned by `GET /v1/admin/config` (requires admin key).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminConfigResponse {
+    pub policy: PlacementPolicy,
+    pub admin_key_count: usize,
+    pub tenants: Vec<AdminTenantSummary>,
+    pub workers: Vec<AdminWorkerSummary>,
+}
+
+/// Payload for adding or revoking a tenant client key hash via admin API.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminTenantKeyRequest {
+    pub token_hash: String,
 }
 
 /// Compute the deterministic workspace directory hash for `(client_worker, dir)`.

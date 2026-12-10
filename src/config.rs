@@ -223,13 +223,31 @@ where
     Ok(map)
 }
 
-/// Tenant entry configured on the coordinator. Only the token hash is stored.
+/// Tenant entry configured on the coordinator. Only token hashes are stored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TenantConfig {
     pub name: String,
+    #[serde(default)]
     pub token_hash: String,
     #[serde(default)]
+    pub client_token_hashes: Vec<String>,
+    #[serde(default)]
     pub client_uid: Option<u32>,
+}
+
+impl TenantConfig {
+    pub fn matches_client_token(&self, token: &str) -> bool {
+        if !self.token_hash.is_empty() && crate::security::verify_token(token, &self.token_hash) {
+            return true;
+        }
+        self.client_token_hashes
+            .iter()
+            .any(|h| !h.is_empty() && crate::security::verify_token(token, h))
+    }
+
+    pub fn key_count(&self) -> usize {
+        usize::from(!self.token_hash.is_empty()) + self.client_token_hashes.len()
+    }
 }
 
 /// Worker entry configured on the coordinator. Only the token hash is stored.
@@ -310,6 +328,8 @@ pub struct CoordinatorConfig {
     #[serde(default = "default_kinds", deserialize_with = "deserialize_kinds")]
     pub kinds: HashMap<String, KindConfig>,
     #[serde(default)]
+    pub admin_token_hashes: Vec<String>,
+    #[serde(default)]
     pub tenants: Vec<TenantConfig>,
     #[serde(default)]
     pub workers: Vec<CoordinatorWorkerConfig>,
@@ -385,6 +405,7 @@ impl Default for CoordinatorConfig {
             tls_key: None,
             tls_ca_cert: None,
             kinds: default_kinds(),
+            admin_token_hashes: Vec::new(),
             tenants: Vec::new(),
             workers: Vec::new(),
         }
@@ -477,6 +498,16 @@ impl CoordinatorConfig {
             && !v.is_empty()
         {
             self.tls_ca_cert = Some(PathBuf::from(v));
+        }
+        if let Ok(v) = std::env::var("RELEVO_ADMIN_TOKEN_HASH")
+            && !v.trim().is_empty()
+        {
+            for part in v.split(',') {
+                let h = part.trim();
+                if !h.is_empty() && !self.admin_token_hashes.iter().any(|x| x == h) {
+                    self.admin_token_hashes.push(h.to_string());
+                }
+            }
         }
     }
 
@@ -760,6 +791,8 @@ pub struct ClientConfig {
     pub coordinator_url: String,
     #[serde(default)]
     pub token: String,
+    #[serde(default)]
+    pub admin_token: String,
     #[serde(default = "hostname_or_default")]
     pub client_worker: String,
     #[serde(default = "default_renew_secs")]
@@ -817,6 +850,7 @@ impl Default for ClientConfig {
         Self {
             coordinator_url: default_coordinator_url(),
             token: String::new(),
+            admin_token: String::new(),
             client_worker: hostname_or_default(),
             renew_interval_secs: default_renew_secs(),
             connect_timeout_secs: default_connect_timeout_secs(),
@@ -870,6 +904,9 @@ impl ClientConfig {
         }
         if let Ok(v) = std::env::var("RELEVO_TOKEN") {
             self.token = v;
+        }
+        if let Ok(v) = std::env::var("RELEVO_ADMIN_TOKEN") {
+            self.admin_token = v;
         }
         if let Ok(v) = std::env::var("RELEVO_CLIENT_WORKER") {
             self.client_worker = v;

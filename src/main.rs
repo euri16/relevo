@@ -6,10 +6,13 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
+use relevo::agent::{self, RelevoCliError};
 use relevo::client::{self, RunOptions, TestOptions};
-use relevo::config::{ClientConfig, CoordinatorConfig, WorkerConfig};
+use relevo::config::{ClientConfig, CoordinatorConfig, CoordinatorWorkerConfig, WorkerConfig};
 use relevo::coordinator;
 use relevo::gradle;
+use relevo::mcp;
+use relevo::runs::exit_code;
 use relevo::security::hash_token;
 use relevo::shard::ShardBy;
 use relevo::worker;
@@ -18,7 +21,7 @@ use relevo::worker;
 #[command(
     name = "relevo",
     version,
-    about = "Run each build on the machine that will finish it first"
+    about = "Remote builds for humans and coding agents"
 )]
 struct Cli {
     /// Path to TOML configuration file
@@ -86,9 +89,85 @@ enum Commands {
         #[arg(long)]
         quiet_banner: bool,
 
+        /// Print only extracted compiler errors, failed tests, and the full log path
+        #[arg(long)]
+        summary: bool,
+
+        /// Start the build detached in the background and return its run ID immediately
+        #[arg(long)]
+        detach: bool,
+
+        /// Force placement onto a specific worker name or "local"
+        #[arg(long = "where")]
+        where_override: Option<String>,
+
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+
+        /// Internal run ID used by detached background runners
+        #[arg(long, hide = true)]
+        internal_detached_id: Option<String>,
+
         /// Command and arguments to run
         #[arg(last = true, required = true)]
         command: Vec<String>,
+    },
+
+    /// Wait for a detached run ID to finish
+    Wait {
+        /// Run ID returned by `relevo run --detach`
+        id: String,
+
+        /// Maximum seconds to wait before returning exit code 124
+        #[arg(long)]
+        timeout: Option<u64>,
+
+        /// Print only extracted errors, failed tests, and full log path
+        #[arg(long)]
+        summary: bool,
+
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Inspect logs or extracted errors for a run ID
+    Logs {
+        /// Run ID returned by `relevo run`
+        id: String,
+
+        /// Print only extracted compiler errors, failed tests, and full log path
+        #[arg(long)]
+        errors: bool,
+
+        /// Limit output to the last N lines (ignored when --errors is set)
+        #[arg(long)]
+        tail: Option<usize>,
+
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Cancel a running detached job remotely and locally
+    Cancel {
+        /// Run ID returned by `relevo run --detach`
+        id: String,
+
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Explain why a placement ticket ran on its chosen worker
+    Explain {
+        /// Placement ticket ID
+        ticket: String,
+
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Print the Gradle init script (`relevo.gradle`) for `~/.gradle/init.d/`
@@ -119,6 +198,10 @@ enum Commands {
         #[arg(long = "fetch")]
         fetch: Vec<String>,
 
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+
         /// Test command and arguments to run
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -137,14 +220,32 @@ enum Commands {
         action: TicketAction,
     },
 
+    /// Manage coordinator workers, keys, and configuration (requires an admin key)
+    Admin {
+        #[command(subcommand)]
+        action: AdminAction,
+    },
+
+    /// Start the Model Context Protocol (MCP) server over stdio
+    Mcp,
+
     /// Hash a token read from stdin for coordinator configuration
-    HashToken,
+    HashToken {
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 enum TicketAction {
     /// Renew an active ticket lease
-    Renew { ticket_id: String },
+    Renew {
+        ticket_id: String,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Finish a ticket and record its execution result
     Finish {
@@ -155,7 +256,103 @@ enum TicketAction {
         seconds: f64,
         #[arg(long, default_value_t = 0)]
         peak_mb: u64,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum AdminAction {
+    /// Inspect coordinator tenants, workers, and configuration summary
+    Config {
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Register or update a worker on the coordinator
+    UpsertWorker {
+        #[arg(long)]
+        tenant: String,
+        #[arg(long)]
+        name: String,
+        /// Worker token hash (`blake3:...`). If omitted, read from stdin.
+        #[arg(long)]
+        token_hash: Option<String>,
+        #[arg(long, default_value_t = 1.0)]
+        speed: f64,
+        #[arg(long, default_value_t = 2)]
+        max_jobs: usize,
+        #[arg(long, default_value_t = 100)]
+        priority: i32,
+        #[arg(long)]
+        last_resort: bool,
+        #[arg(long)]
+        max_job_mb: Option<u64>,
+        #[arg(long = "kind")]
+        kinds: Vec<String>,
+        #[arg(long)]
+        machine: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Remove a worker from the coordinator
+    DeleteWorker {
+        #[arg(long)]
+        tenant: String,
+        #[arg(long)]
+        name: String,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Add a client key hash (`blake3:...`) to a tenant
+    AddKey {
+        #[arg(long)]
+        tenant: String,
+        /// Client token hash (`blake3:...`). If omitted, read from stdin.
+        #[arg(long)]
+        token_hash: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Revoke a client key hash (`blake3:...`) from a tenant
+    RevokeKey {
+        #[arg(long)]
+        tenant: String,
+        /// Client token hash (`blake3:...`). If omitted, read from stdin.
+        #[arg(long)]
+        token_hash: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn read_hash_arg_or_stdin(arg: Option<String>) -> Result<String> {
+    let raw = match arg {
+        Some(v) => v,
+        None => {
+            let mut input = String::new();
+            std::io::stdin().read_to_string(&mut input)?;
+            input
+        }
+    };
+    let trimmed = raw.trim().to_string();
+    if !trimmed.starts_with("blake3:") {
+        return Err(RelevoCliError::Usage(
+            "expected a token hash starting with 'blake3:' (generate with `relevo hash-token`)"
+                .to_string(),
+        )
+        .into());
+    }
+    Ok(trimmed)
 }
 
 fn init_logging(is_service: bool) {
@@ -171,15 +368,34 @@ fn init_logging(is_service: bool) {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(err) => {
+            let is_help_or_version = matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            );
+            let _ = err.print();
+            return if is_help_or_version {
+                ExitCode::from(exit_code::OK as u8)
+            } else {
+                ExitCode::from(exit_code::USAGE as u8)
+            };
+        }
+    };
+
     let is_service = matches!(cli.command, Commands::Coordinator | Commands::Worker);
     init_logging(is_service);
 
     match dispatch(cli).await {
         Ok(code) => ExitCode::from(code as u8),
         Err(err) => {
+            let code = err
+                .downcast_ref::<RelevoCliError>()
+                .map(RelevoCliError::exit_code)
+                .unwrap_or(1);
             eprintln!("relevo: {err:#}");
-            ExitCode::from(1)
+            ExitCode::from(code as u8)
         }
     }
 }
@@ -195,7 +411,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 }
                 _ = tokio::signal::ctrl_c() => {}
             }
-            Ok(0)
+            Ok(exit_code::OK)
         }
         Commands::Worker => {
             let cfg = WorkerConfig::load(cli.config.as_deref())?;
@@ -206,7 +422,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 }
                 _ = tokio::signal::ctrl_c() => {}
             }
-            Ok(0)
+            Ok(exit_code::OK)
         }
         Commands::Place {
             kind,
@@ -232,7 +448,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                     out.reason
                 );
             }
-            Ok(0)
+            Ok(exit_code::OK)
         }
         Commands::Run {
             kind,
@@ -241,14 +457,36 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             ticket,
             skip_upload,
             quiet_banner,
+            summary,
+            detach,
+            where_override,
+            json,
+            internal_detached_id,
             command,
         } => {
-            let cfg = ClientConfig::load(cli.config.as_deref())?;
             let dir = match dir {
                 Some(d) => d,
                 None => std::env::current_dir()?,
             };
-            client::run(
+            if detach {
+                let meta = agent::spawn_detached_run(
+                    cli.config.as_deref(),
+                    &kind,
+                    &dir,
+                    &fetch,
+                    where_override.as_deref(),
+                    &command,
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&meta)?);
+                } else {
+                    println!("{}", meta.id);
+                }
+                return Ok(exit_code::OK);
+            }
+
+            let cfg = ClientConfig::load(cli.config.as_deref())?;
+            let out = client::run_detailed(
                 &cfg,
                 RunOptions {
                     kind,
@@ -257,18 +495,96 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                     ticket,
                     skip_upload,
                     quiet_banner,
+                    summary,
+                    json_output: json,
+                    detached_id: internal_detached_id,
+                    where_override,
                     command,
                 },
             )
-            .await
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            }
+            Ok(out.exit_code)
+        }
+        Commands::Wait {
+            id,
+            timeout,
+            summary,
+            json,
+        } => {
+            let (code, out) = agent::wait_for_run(&id, timeout, summary, json).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            }
+            Ok(code)
+        }
+        Commands::Logs {
+            id,
+            errors,
+            tail,
+            json,
+        } => {
+            let payload = agent::fetch_run_logs(&id, errors, tail)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else if errors {
+                if let Some(arr) = payload["errors"].as_array()
+                    && !arr.is_empty()
+                {
+                    println!("errors:");
+                    for e in arr {
+                        if let Some(s) = e.as_str() {
+                            println!("  {s}");
+                        }
+                    }
+                }
+                if let Some(arr) = payload["failed_tests"].as_array()
+                    && !arr.is_empty()
+                {
+                    println!("failed_tests:");
+                    for t in arr {
+                        if let Some(s) = t.as_str() {
+                            println!("  {s}");
+                        }
+                    }
+                }
+                if let Some(lp) = payload["log_path"].as_str() {
+                    println!("full_log={lp}");
+                }
+            } else if let Some(text) = payload["log"].as_str() {
+                print!("{text}");
+            }
+            Ok(exit_code::OK)
+        }
+        Commands::Cancel { id, json } => {
+            let cfg = ClientConfig::load(cli.config.as_deref())?;
+            let meta = agent::cancel_detached_run(&cfg, &id).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&meta)?);
+            } else {
+                println!("cancelled run={} state={}", meta.id, meta.state);
+            }
+            Ok(exit_code::OK)
+        }
+        Commands::Explain { ticket, json } => {
+            let cfg = ClientConfig::load(cli.config.as_deref())?;
+            let record = agent::fetch_placement_explain(&cfg, &ticket).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&record)?);
+            } else {
+                print!("{}", agent::format_explain_text(&record));
+            }
+            Ok(exit_code::OK)
         }
         Commands::GradleInit => {
             print!("{}", gradle::init_script());
-            Ok(0)
+            Ok(exit_code::OK)
         }
         Commands::GradlewWrapper => {
             print!("{}", gradle::gradlew_wrapper_script());
-            Ok(0)
+            Ok(exit_code::OK)
         }
         Commands::Test {
             kind,
@@ -276,6 +592,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             shards,
             by,
             fetch,
+            json,
             command,
         } => {
             let cfg = ClientConfig::load(cli.config.as_deref())?;
@@ -296,6 +613,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                     shards,
                     by: shard_by,
                     extra_fetch: fetch,
+                    json_output: json,
                     command,
                 },
             )
@@ -309,34 +627,180 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             } else {
                 print!("{}", client::format_status_table(&status));
             }
-            Ok(0)
+            Ok(exit_code::OK)
         }
         Commands::Ticket { action } => {
             let cfg = ClientConfig::load(cli.config.as_deref())?;
             match action {
-                TicketAction::Renew { ticket_id } => {
+                TicketAction::Renew { ticket_id, json } => {
                     client::ticket_renew_once(&cfg, &ticket_id).await?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "ticket": ticket_id,
+                                "renewed": true
+                            }))?
+                        );
+                    }
                 }
                 TicketAction::Finish {
                     ticket_id,
                     exit,
                     seconds,
                     peak_mb,
+                    json,
                 } => {
                     client::ticket_finish_once(&cfg, &ticket_id, exit, seconds, peak_mb).await?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "ticket": ticket_id,
+                                "finished": true,
+                                "exit": exit
+                            }))?
+                        );
+                    }
                 }
             }
-            Ok(0)
+            Ok(exit_code::OK)
         }
-        Commands::HashToken => {
+        Commands::Admin { action } => {
+            let cfg = ClientConfig::load(cli.config.as_deref())?;
+            match action {
+                AdminAction::Config { json } => {
+                    let resp = agent::admin_get_config(&cfg).await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    } else {
+                        println!(
+                            "Coordinator policy={} admin_keys={}",
+                            resp.policy.as_str(),
+                            resp.admin_key_count
+                        );
+                        println!("Tenants:");
+                        for t in &resp.tenants {
+                            println!("  {:<16} client_keys={}", t.name, t.client_key_count);
+                        }
+                        println!("Workers:");
+                        for w in &resp.workers {
+                            println!(
+                                "  {}/{} speed={:.2} max_jobs={} prio={} last_resort={}",
+                                w.tenant, w.name, w.speed, w.max_jobs, w.priority, w.last_resort
+                            );
+                        }
+                    }
+                }
+                AdminAction::UpsertWorker {
+                    tenant,
+                    name,
+                    token_hash,
+                    speed,
+                    max_jobs,
+                    priority,
+                    last_resort,
+                    max_job_mb,
+                    kinds,
+                    machine,
+                    json,
+                } => {
+                    let hash = read_hash_arg_or_stdin(token_hash)?;
+                    let worker_cfg = CoordinatorWorkerConfig {
+                        name: name.clone(),
+                        tenant: tenant.clone(),
+                        token_hash: hash,
+                        speed,
+                        max_jobs,
+                        priority,
+                        last_resort,
+                        kinds,
+                        max_job_mb,
+                        machine,
+                    };
+                    agent::admin_upsert_worker(&cfg, &worker_cfg).await?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "tenant": tenant,
+                                "name": name,
+                                "upserted": true
+                            }))?
+                        );
+                    } else {
+                        println!("upserted worker {tenant}/{name}");
+                    }
+                }
+                AdminAction::DeleteWorker { tenant, name, json } => {
+                    agent::admin_delete_worker(&cfg, &tenant, &name).await?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "tenant": tenant,
+                                "name": name,
+                                "deleted": true
+                            }))?
+                        );
+                    } else {
+                        println!("deleted worker {tenant}/{name}");
+                    }
+                }
+                AdminAction::AddKey {
+                    tenant,
+                    token_hash,
+                    json,
+                } => {
+                    let hash = read_hash_arg_or_stdin(token_hash)?;
+                    let resp = agent::admin_mutate_tenant_key(&cfg, &tenant, &hash, false).await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    } else {
+                        println!("added client key for tenant {tenant}");
+                    }
+                }
+                AdminAction::RevokeKey {
+                    tenant,
+                    token_hash,
+                    json,
+                } => {
+                    let hash = read_hash_arg_or_stdin(token_hash)?;
+                    let resp = agent::admin_mutate_tenant_key(&cfg, &tenant, &hash, true).await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    } else {
+                        println!("revoked client key for tenant {tenant}");
+                    }
+                }
+            }
+            Ok(exit_code::OK)
+        }
+        Commands::Mcp => {
+            let cfg = ClientConfig::load(cli.config.as_deref())?;
+            mcp::serve_stdio(cfg, cli.config).await?;
+            Ok(exit_code::OK)
+        }
+        Commands::HashToken { json } => {
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
             let trimmed = input.trim();
             if trimmed.is_empty() {
-                anyhow::bail!("provide a token on stdin (never as a CLI argument)");
+                return Err(RelevoCliError::Usage(
+                    "provide a token on stdin (never as a CLI argument)".to_string(),
+                )
+                .into());
             }
-            println!("{}", hash_token(trimmed));
-            Ok(0)
+            let digest = hash_token(trimmed);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&serde_json::json!({ "hash": digest }))?
+                );
+            } else {
+                println!("{digest}");
+            }
+            Ok(exit_code::OK)
         }
     }
 }

@@ -1,8 +1,10 @@
 # relevo
 
+**Remote builds for humans and coding agents.**
+
 relevo runs each build on the machine that will finish it first. A client asks a coordinator where a job should run. The coordinator weighs each worker's free memory, load, configured speed, warm workspaces and measured history, then picks one worker: the client's own machine or another one. When a remote worker is chosen, relevo syncs the working tree there, runs the command, streams stdout and stderr back live, fetches the build outputs and exits with the command's exit code.
 
-Gradle works transparently through a small init script in `~/.gradle/init.d/relevo.gradle`, with no changes to project build files. Any other CLI build tool (Kotlin/kotlinc, Amper, Cargo, Bazel, Maven, Make) works through `relevo run`.
+Gradle works transparently through a small init script in `~/.gradle/init.d/relevo.gradle`, with no changes to project build files. Any other CLI build tool (Kotlin/kotlinc, Amper, Cargo, Bazel, Maven, Make) works through `relevo run`. Coding agents can use compact error summaries (`--summary`), detached builds (`--detach` / `wait` / `logs` / `cancel`), `--json` output, placement explanations (`relevo explain`), an open Agent Skill (`skills/relevo/SKILL.md`), a built-in stdio MCP server (`relevo mcp`) and least-privilege client keys separate from admin keys.
 
 ## Architecture
 
@@ -263,6 +265,82 @@ relevo run --kind cargo --fetch "target/release/**" -- cargo build --release
 
 Define custom `[kinds.<name>]` sections in `coordinator.toml` and `client.toml` to configure `default_peak_mb`, `excludes`, `fetch` globs and `local_only` patterns per toolchain.
 
+## Using relevo with coding agents
+
+### Compact summaries, detached builds and lifelines
+
+Coding agents work under tight context limits and per-command timeouts. relevo provides first-class primitives for both:
+
+```sh
+# Print only compiler errors, failed tests, exit code and the path to the full log
+relevo run --kind gradle --summary -- ./gradlew :app:testDebugUnitTest
+
+# Start a long build in the background and track it in bounded chunks
+RUN_ID=$(relevo run --detach --kind gradle -- ./gradlew assembleDebug)
+relevo wait "$RUN_ID" --timeout 120 --summary --json
+relevo logs "$RUN_ID" --errors --json
+relevo cancel "$RUN_ID" --json
+
+# Explain why a placement ticket chose its worker (including rejected candidates)
+relevo explain <ticket-id> --json
+```
+
+While waiting for a busy worker slot or a detached build, non-JSON `relevo run` and `relevo wait` print a periodic lifeline on stderr showing the worker, placement reason and approximate remaining or elapsed time so agents do not mistake queueing for a hung command.
+
+### Stable exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Command or build succeeded |
+| `1..63` | Underlying build command exit code (or generic error) |
+| `64` | Invalid CLI usage or configuration error |
+| `65` | Authentication or authorization failure (bad token, or client key used on admin API) |
+| `66` | Requested run ID or placement ticket not found |
+| `69` | Coordinator unavailable when local fallback does not apply |
+| `124` | `relevo wait --timeout` expired while the build is still running |
+| `130` | Cancelled by `SIGINT` |
+| `143` | Cancelled by `SIGTERM` or `relevo cancel` |
+
+### Agent Skill
+
+An open Agent Skills definition for end users and coding agents lives at [skills/relevo/SKILL.md](skills/relevo/SKILL.md) (separate from the repository developer skills under `.agents/skills/relevo-*`). Install or point your coding agent at `skills/relevo/` so it knows when to use `relevo run --summary`, how to pin a machine (`--where` / `RELEVO_WHERE`), how to inspect errors and how to manage detached builds.
+
+### MCP server (`relevo mcp`)
+
+`relevo mcp` starts a stdio Model Context Protocol server built on the official Rust MCP SDK (`rmcp`), wrapping the same core client and detached-run logic:
+
+```json
+{
+  "mcpServers": {
+    "relevo": {
+      "command": "relevo",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Exposed tools:
+- `relevo_run`: run a build synchronously (returns structured errors, failed tests, exit code and full log path) or with `detach: true` (returns a run ID immediately).
+- `relevo_wait`: wait for a detached run ID with an optional `timeout_secs`.
+- `relevo_logs`: read logs or extracted compiler errors and failed tests (`errors_only: true`, optional `tail`).
+- `relevo_cancel`: cancel a detached job remotely and locally.
+- `relevo_status`: inspect workers, active tickets and recent placements.
+- `relevo_workers`: list workers and placement policy for the caller's tenant.
+- `relevo_explain`: explain why a placement ticket chose its worker.
+
+### Separate client keys and admin keys
+
+Give coding agents a tenant **client key** (`client_token_hashes` in `coordinator.toml`, passed to the agent via `RELEVO_TOKEN` or a `0600` `client.toml`). Keep **admin keys** (`admin_token_hashes` / `RELEVO_ADMIN_TOKEN`) restricted to operators:
+
+- A client key can place, run, inspect status, explain placements and cancel jobs for its own tenant, and gets `403 Forbidden` (exit `65`) on `/v1/admin/*`.
+- An admin key manages workers, rotates or revokes tenant client keys and inspects coordinator configuration via `relevo admin`:
+  ```sh
+  relevo admin config --json
+  printf '%s' "$AGENT_TOKEN" | relevo hash-token | relevo admin add-key --tenant dev
+  printf '%s' "$OLD_TOKEN"   | relevo hash-token | relevo admin revoke-key --tenant dev
+  ```
+
 ## Subcommands, configuration and API
 
 ### Subcommands
@@ -271,14 +349,20 @@ Define custom `[kinds.<name>]` sections in `coordinator.toml` and `client.toml` 
 |---|---|
 | `relevo coordinator` | Run the HTTP coordinator and SQLite placement store |
 | `relevo worker` | Run a per-tenant worker daemon |
-| `relevo run [--kind K] [--fetch GLOB]... -- <cmd>` | Place, sync, run, stream output, fetch results and exit with the command's code |
-| `relevo test [--kind K] [--shards N] [--by auto\|module\|class] -- <cmd>` | Distribute test shards across workers in parallel and aggregate JUnit XML results |
+| `relevo run [--kind K] [--fetch GLOB]... [--summary] [--detach] [--where W] [--json] -- <cmd>` | Place, sync, run, stream output, fetch results, print summaries or detach |
+| `relevo wait <id> [--timeout N] [--summary] [--json]` | Wait for a detached run ID with periodic progress lifelines |
+| `relevo logs <id> [--errors] [--tail N] [--json]` | Read logs or extracted compiler errors and failed tests for a run ID |
+| `relevo cancel <id> [--json]` | Cancel a detached job on the remote worker, coordinator and local runner |
+| `relevo explain <ticket> [--json]` | Explain why a placement ticket ran on its chosen worker |
+| `relevo test [--kind K] [--shards N] [--by auto\|module\|class] [--json] -- <cmd>` | Distribute test shards across workers in parallel and aggregate JUnit XML results |
 | `relevo place [--kind K] [--dir DIR] [--prepare] [--json] -- <args>` | Request a placement (with `--prepare`, also verifies worker health and uploads files) |
 | `relevo gradle-init` | Print `relevo.gradle` for `~/.gradle/init.d/` |
 | `relevo gradlew-wrapper` | Print an optional lightweight shell wrapper for `gradlew` that skips local Gradle JVM startup |
 | `relevo status [--json]` | Show workers, active tickets and recent placements for the caller's tenant |
-| `relevo ticket renew\|finish` | Renew or close an existing placement ticket |
-| `relevo hash-token` | Read a token from stdin and print its `blake3:` hash |
+| `relevo ticket renew\|finish [--json]` | Renew or close an existing placement ticket |
+| `relevo mcp` | Start the stdio MCP server for coding agents |
+| `relevo admin config\|upsert-worker\|delete-worker\|add-key\|revoke-key [--json]` | Manage workers, client keys and config (requires an admin key) |
+| `relevo hash-token [--json]` | Read a token from stdin and print its `blake3:` hash |
 
 ### Environment overrides
 
@@ -293,18 +377,20 @@ Define custom `[kinds.<name>]` sections in `coordinator.toml` and `client.toml` 
 | `RELEVO_WORKER_BIND`, `RELEVO_WORKER_ADVERTISE_URL`, `RELEVO_WORKER_DATA_DIR` | Worker | Listen address, advertised URL, workspace storage root |
 | `RELEVO_MEMORY_SOURCES`, `RELEVO_MEMORY_COMMAND`, `RELEVO_CGROUP_PATH` | Worker | Free memory sources (lowest wins) |
 | `RELEVO_ADMISSION_HOOK`, `RELEVO_MAX_JOBS`, `RELEVO_WORKSPACE_TTL_DAYS`, `RELEVO_MIN_FREE_GB` | Worker | External memory broker hook, concurrency and cleanup limits |
-| `RELEVO_COORDINATOR_URL`, `RELEVO_TOKEN`, `RELEVO_CLIENT_WORKER` | Client | Coordinator URL, tenant token and local worker name |
+| `RELEVO_COORDINATOR_URL`, `RELEVO_TOKEN`, `RELEVO_ADMIN_TOKEN`, `RELEVO_CLIENT_WORKER` | Client | Coordinator URL, tenant client token, admin token and local worker name |
+| `RELEVO_STATE_DIR`, `RELEVO_LIFELINE_SECS` | Client | Detached run metadata/log root and waiting lifeline interval |
 | `RELEVO_WHERE`, `RELEVO_CONFIG`, `RELEVO_BIN`, `RELEVO_DISABLE` | Client / Gradle | Placement override, config file path, binary path, disable init script |
 
 ### HTTP API
 
 Coordinator:
 - `GET /health`, `GET /metrics` (unauthenticated; `/metrics` exports aggregate Prometheus counters only)
-- `POST /v1/placements`, `POST /v1/placements/batch`, `GET /v1/placements?days=N` (tenant token)
-- `GET /v1/tickets/{id}`, `POST /v1/tickets/{id}/renew`, `DELETE /v1/tickets/{id}` (tenant token)
-- `GET /v1/status` (tenant token)
+- `POST /v1/placements`, `POST /v1/placements/batch`, `GET /v1/placements?days=N`, `GET /v1/placements/{id}` (tenant client token)
+- `GET /v1/tickets/{id}`, `POST /v1/tickets/{id}/renew`, `DELETE /v1/tickets/{id}` (tenant client token)
+- `GET /v1/status` (tenant client token)
 - `GET /v1/cache/{key}`, `HEAD /v1/cache/{key}`, `PUT /v1/cache/{key}` (tenant Bearer/Basic or per-job Basic token)
 - `POST /v1/workers/heartbeat`, `POST /v1/workers/verify-job-token` (worker token)
+- `GET /v1/admin/config`, `POST /v1/admin/workers`, `DELETE /v1/admin/workers/{tenant}/{name}`, `POST /v1/admin/tenants/{name}/keys`, `DELETE /v1/admin/tenants/{name}/keys` (admin token only; client keys receive `403 Forbidden`)
 
 Worker:
 - `GET /health` (unauthenticated)
@@ -315,7 +401,7 @@ Worker:
 
 ## Security model
 
-- **Hashed tokens only:** the coordinator stores only `blake3:` hashes of tenant and worker tokens and verifies them in constant time. Ephemeral per-job tokens are created per placement and validated by workers against the coordinator.
+- **Hashed tokens and client/admin separation:** the coordinator stores only `blake3:` hashes of admin keys, tenant client keys and worker tokens and verifies them in constant time. Client keys (including keys issued to coding agents) cannot touch `/v1/admin/*` endpoints (`403 Forbidden`). Ephemeral per-job tokens are created per placement and validated by workers against the coordinator.
 - **Tenant isolation:** every placement, status query, worker pool, ticket operation and SQLite lookup is scoped strictly to the authenticated tenant.
 - **OS-user isolation on workers:** run one worker process per tenant as that tenant's OS user. Nothing runs as root. Workspaces live under `<data_dir>/<tenant>/<workspace_hash>`.
 - **Directory ownership without following links:** clients and coordinators verify that a job directory is a real directory owned by the tenant's UID (using `lstat`) and reject symlinks and path traversal. Tar extraction rejects absolute paths, `..`, symlinks and non-regular files.

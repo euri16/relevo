@@ -22,13 +22,20 @@ Guidelines for coding agents and contributors working in the `relevo` repository
 | `src/tls.rs` | Optional native `rustls` TLS server acceptor and custom CA certificate HTTP client builder |
 | `src/memory.rs` | Multi-source free memory (lowest wins: `machine`, `cgroup`, `container`, `command`), process-tree `RssAnon` sampler, cgroup v2 helper, daemon detection, `statvfs` |
 | `src/admission.rs` | External memory broker hook (`acquire`, `renew`, `release`) |
-| `src/coordinator.rs` | Axum coordinator service, tenant/worker auth, batch placement, build cache, Prometheus `/metrics`, ticket expiry reaper |
+| `src/coordinator.rs` | Axum coordinator service, tenant/worker/admin auth, batch placement, build cache, Prometheus `/metrics`, ticket expiry reaper |
 | `src/worker.rs` | Axum worker service, heartbeats, streaming uploads, process-group jobs, NDJSON streaming, `follow`, cancel, workspace cleanup |
-| `src/client.rs` | `place`, `run`, `test` (sharded), `status`, `ticket`, ticket renewal, fallback-to-local logic |
+| `src/client.rs` | `place`, `run` (`--summary`, lifelines), `test` (sharded), `status`, `ticket`, ticket renewal, fallback-to-local logic |
+| `src/runs.rs` | Local run metadata/log persistence, compiler/test error extraction, compact summaries, stable CLI exit codes |
+| `src/agent.rs` | Detached runs (`--detach`, `wait`, `logs`, `cancel`), `explain`, and `/v1/admin/*` client calls |
+| `src/mcp.rs` | Thin stdio MCP server (`relevo mcp`) built on `rmcp` over the same client/run core |
+| `skills/relevo/SKILL.md` | End-user / coding-agent Agent Skill (separate from developer skills in `.agents/skills/`) |
 | `assets/relevo.gradle` | Embedded Gradle init script (Gradle 7/8/9 + `--configuration-cache` + `HttpBuildCache`) |
 | `assets/gradlew-wrapper.sh` | Optional lightweight shell wrapper (`relevo gradlew-wrapper`) skipping local Gradle JVM startup |
 | `tests/integration.rs` | Multi-tenant localhost coordinator + 2 workers + streaming + fetch + fallback + admission tests |
 | `tests/gradle_integration.rs` | Real Gradle 8.14.2 and 9.0.0 tests with wrapper, JDK 17, and `--configuration-cache` |
+| `tests/review_regressions.rs` | Regression tests covering the v1 independent review findings |
+| `tests/review_coverage.rs` | Extended coverage: live Gradle 8.13/9.1.0 daemon, included builds, cancel, worker death, timeouts, concurrency, malicious HTTP tar |
+| `tests/agent_ready.rs` | Agent CLI (`--summary`, `--detach`/`wait`/`logs`/`cancel`, `explain`, lifelines, exit codes), client vs admin key isolation, and `relevo mcp` stdio JSON-RPC |
 
 ## Non-negotiable rules
 
