@@ -32,7 +32,7 @@ One Rust binary, `relevo`, with subcommands:
 
 ```json
 {"kind": "gradle", "key": {"repo": "<remote URL or dir name>", "tasks": [":app:assembleDebug"]},
- "dir": "/home/u/repos/app", "client_worker": "sanson", "args": ["..."]}
+ "dir": "/home/u/repos/app", "client_worker": "workstation", "args": ["..."]}
 ```
 
 The answer is `{"worker": "<name>", "ticket": "<id>", "local": true|false, "reason": "..."}`. A ticket lives while the client renews it (`POST /v1/tickets/<id>/renew` every 20 s; it expires after 60 s without renewal). Its memory counts against the worker until it ends. `DELETE /v1/tickets/<id>` ends it and records the result (`{"exit", "seconds", "peak_mb"}`).
