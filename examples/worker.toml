@@ -11,9 +11,17 @@ bind = "127.0.0.1:7421"
 
 data_dir = "./relevo-worker-data"
 
-# Memory source: "machine" (MemAvailable), "cgroup" (cgroup v2), or "container" (min of both)
-memory_source = "machine"
-# cgroup_path = "/sys/fs/cgroup/user.slice/user-1000.slice"
+# One or more memory sources; the lowest reported free memory wins.
+# Supported entries: "machine" (MemAvailable), "cgroup" (cgroup v2),
+# "container" (min of machine and cgroup), or a command table that prints megabytes:
+#   { kind = "command", command = ["/usr/local/bin/host-free-mb"] }
+memory_sources = ["machine"]
+# memory_sources = [
+#   "machine",
+#   { kind = "cgroup", path = "/sys/fs/cgroup/user.slice/user-1000.slice" },
+#   { kind = "command", command = ["/usr/local/bin/host-free-mb"] },
+# ]
+# memory_command_timeout_secs = 5
 
 max_jobs = 2
 heartbeat_interval_secs = 5

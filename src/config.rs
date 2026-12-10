@@ -22,7 +22,7 @@ impl PlacementPolicy {
     }
 }
 
-/// Source used by a worker to measure available and total memory.
+/// Simple built-in memory source name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum MemorySource {
@@ -30,6 +30,41 @@ pub enum MemorySource {
     Machine,
     Cgroup,
     Container,
+}
+
+/// Detailed memory source table allowing optional paths or external commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum DetailedMemorySource {
+    Machine,
+    Cgroup {
+        #[serde(default)]
+        path: Option<PathBuf>,
+    },
+    Container {
+        #[serde(default)]
+        cgroup_path: Option<PathBuf>,
+    },
+    Command {
+        command: Vec<String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    },
+}
+
+/// Configured memory source entry: either a simple name (`"machine"`, `"cgroup"`,
+/// `"container"`) or a tagged table (such as `{ kind = "command", command = [...] }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MemorySourceSpec {
+    Simple(MemorySource),
+    Detailed(DetailedMemorySource),
+}
+
+impl From<MemorySource> for MemorySourceSpec {
+    fn from(s: MemorySource) -> Self {
+        Self::Simple(s)
+    }
 }
 
 /// Configuration for a job kind (such as "gradle" or "default").
@@ -360,7 +395,11 @@ pub struct WorkerConfig {
     #[serde(default = "default_worker_data_dir")]
     pub data_dir: PathBuf,
     #[serde(default)]
-    pub memory_source: MemorySource,
+    pub memory_source: Option<MemorySource>,
+    #[serde(default)]
+    pub memory_sources: Vec<MemorySourceSpec>,
+    #[serde(default = "default_memory_command_timeout_secs")]
+    pub memory_command_timeout_secs: u64,
     #[serde(default)]
     pub cgroup_path: Option<PathBuf>,
     #[serde(default = "default_max_jobs")]
@@ -405,6 +444,10 @@ fn default_min_free_gb() -> u64 {
     5
 }
 
+fn default_memory_command_timeout_secs() -> u64 {
+    5
+}
+
 impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
@@ -415,7 +458,9 @@ impl Default for WorkerConfig {
             bind: default_worker_bind(),
             advertise_url: None,
             data_dir: default_worker_data_dir(),
-            memory_source: MemorySource::Machine,
+            memory_source: None,
+            memory_sources: Vec::new(),
+            memory_command_timeout_secs: default_memory_command_timeout_secs(),
             cgroup_path: None,
             max_jobs: default_max_jobs(),
             heartbeat_interval_secs: default_heartbeat_secs(),
@@ -468,11 +513,46 @@ impl WorkerConfig {
         }
         if let Ok(v) = std::env::var("RELEVO_MEMORY_SOURCE") {
             match v.to_lowercase().as_str() {
-                "machine" => self.memory_source = MemorySource::Machine,
-                "cgroup" => self.memory_source = MemorySource::Cgroup,
-                "container" => self.memory_source = MemorySource::Container,
+                "machine" => self.memory_source = Some(MemorySource::Machine),
+                "cgroup" => self.memory_source = Some(MemorySource::Cgroup),
+                "container" => self.memory_source = Some(MemorySource::Container),
                 _ => {}
             }
+        }
+        if let Ok(v) = std::env::var("RELEVO_MEMORY_SOURCES") {
+            let parsed: Vec<MemorySourceSpec> = v
+                .split(',')
+                .filter_map(|part| match part.trim().to_lowercase().as_str() {
+                    "machine" => Some(MemorySourceSpec::Simple(MemorySource::Machine)),
+                    "cgroup" => Some(MemorySourceSpec::Simple(MemorySource::Cgroup)),
+                    "container" => Some(MemorySourceSpec::Simple(MemorySource::Container)),
+                    _ => None,
+                })
+                .collect();
+            if !parsed.is_empty() {
+                self.memory_sources = parsed;
+            }
+        }
+        if let Ok(v) = std::env::var("RELEVO_MEMORY_COMMAND") {
+            let parts: Vec<String> = v.split_whitespace().map(|s| s.to_string()).collect();
+            if !parts.is_empty() {
+                if self.memory_sources.is_empty() {
+                    self.memory_sources.push(MemorySourceSpec::Simple(
+                        self.memory_source.unwrap_or(MemorySource::Machine),
+                    ));
+                }
+                self.memory_sources.push(MemorySourceSpec::Detailed(
+                    DetailedMemorySource::Command {
+                        command: parts,
+                        timeout_secs: None,
+                    },
+                ));
+            }
+        }
+        if let Ok(v) = std::env::var("RELEVO_MEMORY_COMMAND_TIMEOUT_SECS")
+            && let Ok(parsed) = v.parse()
+        {
+            self.memory_command_timeout_secs = parsed;
         }
         if let Ok(v) = std::env::var("RELEVO_CGROUP_PATH") {
             self.cgroup_path = Some(PathBuf::from(v));
@@ -507,6 +587,17 @@ impl WorkerConfig {
             url.trim_end_matches('/').to_string()
         } else {
             format!("http://{}", actual_bind)
+        }
+    }
+
+    /// Return the effective list of configured memory sources (defaults to `[Machine]`).
+    pub fn effective_memory_sources(&self) -> Vec<MemorySourceSpec> {
+        if !self.memory_sources.is_empty() {
+            self.memory_sources.clone()
+        } else if let Some(single) = self.memory_source {
+            vec![MemorySourceSpec::Simple(single)]
+        } else {
+            vec![MemorySourceSpec::Simple(MemorySource::Machine)]
         }
     }
 }
@@ -655,6 +746,23 @@ mod tests {
         let worker = WorkerConfig::load(Some(&root.join("worker.toml"))).unwrap();
         assert_eq!(worker.name, "builder-1");
         assert_eq!(worker.tenant, "dev");
+        assert_eq!(
+            worker.effective_memory_sources(),
+            vec![MemorySourceSpec::Simple(MemorySource::Machine)]
+        );
+
+        let multi_toml = r#"
+name = "vm-worker"
+tenant = "dev"
+coordinator_url = "http://127.0.0.1:7420"
+memory_sources = [
+  "machine",
+  { kind = "cgroup", path = "/sys/fs/cgroup/dev" },
+  { kind = "command", command = ["/usr/local/bin/host-free-mb", "--quiet"], timeout_secs = 3 },
+]
+"#;
+        let parsed: WorkerConfig = toml::from_str(multi_toml).unwrap();
+        assert_eq!(parsed.effective_memory_sources().len(), 3);
 
         let client = ClientConfig::load(Some(&root.join("client.toml"))).unwrap();
         assert_eq!(client.client_worker, "workstation");

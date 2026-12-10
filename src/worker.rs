@@ -29,8 +29,8 @@ use tracing::{info, warn};
 use crate::admission::AdmissionManager;
 use crate::config::WorkerConfig;
 use crate::memory::{
-    JobCgroup, cpu_cores, detect_live_daemons, free_disk_bytes, read_load_1m, read_memory_mb,
-    sample_process_tree_anon_mb,
+    JobCgroup, cpu_cores, detect_live_daemons, free_disk_bytes, read_load_1m,
+    read_memory_sources_mb, sample_process_tree_anon_mb,
 };
 use crate::protocol::{
     AdmitRequest, AdmitResponse, FetchDownloadRequest, FetchManifestRequest, FetchManifestResponse,
@@ -218,10 +218,13 @@ impl WorkerState {
     }
 
     pub async fn send_heartbeat(&self, advertise_url: &str) -> Result<()> {
-        let (free_mb, total_mb) = read_memory_mb(
-            self.config.memory_source,
+        let sources = self.config.effective_memory_sources();
+        let (free_mb, total_mb) = read_memory_sources_mb(
+            &sources,
             self.config.cgroup_path.as_deref(),
-        );
+            self.config.memory_command_timeout_secs,
+        )
+        .await;
         let running_jobs = {
             let jobs = self.jobs.read().await;
             jobs.values()

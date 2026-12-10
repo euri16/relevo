@@ -1,9 +1,134 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
-use crate::config::MemorySource;
+use tokio::process::Command;
+use tracing::warn;
+
+use crate::config::{DetailedMemorySource, MemorySource, MemorySourceSpec};
 use crate::protocol::LiveDaemonInfo;
+
+/// Evaluate one or more configured memory sources and return `(min_free_mb, total_mb)`.
+/// The lowest reported free memory across all sources wins.
+pub async fn read_memory_sources_mb(
+    sources: &[MemorySourceSpec],
+    default_cgroup_path: Option<&Path>,
+    default_cmd_timeout_secs: u64,
+) -> (u64, u64) {
+    if sources.is_empty() {
+        return read_memory_mb(MemorySource::Machine, default_cgroup_path);
+    }
+
+    let mut min_free: Option<u64> = None;
+    let mut min_total: Option<u64> = None;
+
+    for src in sources {
+        let reading: (u64, Option<u64>) = match src {
+            MemorySourceSpec::Simple(s) => {
+                let (f, t) = read_memory_mb(*s, default_cgroup_path);
+                (f, Some(t))
+            }
+            MemorySourceSpec::Detailed(DetailedMemorySource::Machine) => {
+                let (f, t) = read_memory_mb(MemorySource::Machine, None);
+                (f, Some(t))
+            }
+            MemorySourceSpec::Detailed(DetailedMemorySource::Cgroup { path }) => {
+                let p = path.as_deref().or(default_cgroup_path);
+                let (f, t) = read_memory_mb(MemorySource::Cgroup, p);
+                (f, Some(t))
+            }
+            MemorySourceSpec::Detailed(DetailedMemorySource::Container { cgroup_path }) => {
+                let p = cgroup_path.as_deref().or(default_cgroup_path);
+                let (f, t) = read_memory_mb(MemorySource::Container, p);
+                (f, Some(t))
+            }
+            MemorySourceSpec::Detailed(DetailedMemorySource::Command {
+                command,
+                timeout_secs,
+            }) => {
+                let timeout =
+                    Duration::from_secs(timeout_secs.unwrap_or(default_cmd_timeout_secs).max(1));
+                let free = run_memory_command_mb(command, timeout).await;
+                (free, None)
+            }
+        };
+
+        min_free = Some(match min_free {
+            Some(cur) => cur.min(reading.0),
+            None => reading.0,
+        });
+        if let Some(t) = reading.1 {
+            min_total = Some(match min_total {
+                Some(cur) => cur.min(t),
+                None => t,
+            });
+        }
+    }
+
+    let free_mb = min_free.unwrap_or(0);
+    let total_mb = min_total.unwrap_or(free_mb);
+    (free_mb, total_mb)
+}
+
+/// Execute an external command that prints free memory in megabytes to stdout.
+/// On failure, timeout, or unparseable output, returns `0` so the worker fails safe.
+async fn run_memory_command_mb(command: &[String], timeout: Duration) -> u64 {
+    let Some((program, args)) = command.split_first() else {
+        warn!("memory command source has empty command");
+        return 0;
+    };
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(err)) => {
+            warn!(program = %program, error = %err, "memory command failed to run");
+            return 0;
+        }
+        Err(_) => {
+            warn!(program = %program, "memory command timed out");
+            return 0;
+        }
+    };
+
+    if !output.status.success() {
+        warn!(
+            program = %program,
+            code = ?output.status.code(),
+            "memory command exited non-zero"
+        );
+        return 0;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    match parse_mb_output(&stdout) {
+        Some(mb) => mb,
+        None => {
+            warn!(program = %program, stdout = %stdout.trim(), "memory command output not a valid MB number");
+            0
+        }
+    }
+}
+
+fn parse_mb_output(stdout: &str) -> Option<u64> {
+    let token = stdout.split_whitespace().next()?;
+    if let Ok(v) = token.parse::<u64>() {
+        return Some(v);
+    }
+    let f = token.parse::<f64>().ok()?;
+    if !f.is_finite() || f < 0.0 {
+        return None;
+    }
+    Some(f.floor() as u64)
+}
 
 /// Return `(free_mb, total_mb)` according to the configured memory source.
 pub fn read_memory_mb(source: MemorySource, cgroup_path: Option<&Path>) -> (u64, u64) {
@@ -393,5 +518,76 @@ mod tests {
             assert_eq!(total_mb, 2048);
             assert_eq!(free_mb, 1536);
         }
+    }
+
+    #[tokio::test]
+    async fn multiple_memory_sources_pick_lowest_including_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cg = tmp.path().join("cg");
+        fs::create_dir(&cg).unwrap();
+        // Fake cgroup with 4096 MB max, 1024 MB current -> 3072 MB free.
+        fs::write(
+            cg.join("memory.max"),
+            format!("{}\n", 4096u64 * 1024 * 1024),
+        )
+        .unwrap();
+        fs::write(
+            cg.join("memory.current"),
+            format!("{}\n", 1024u64 * 1024 * 1024),
+        )
+        .unwrap();
+
+        // Command prints 1200.7 MB -> lowest wins (1200 MB).
+        let sources = vec![
+            MemorySourceSpec::Detailed(DetailedMemorySource::Cgroup {
+                path: Some(cg.clone()),
+            }),
+            MemorySourceSpec::Detailed(DetailedMemorySource::Command {
+                command: vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "echo 1200.7".to_string(),
+                ],
+                timeout_secs: Some(5),
+            }),
+        ];
+        let (free_mb, total_mb) = read_memory_sources_mb(&sources, None, 5).await;
+        assert_eq!(free_mb, 1200);
+        #[cfg(target_os = "linux")]
+        assert_eq!(total_mb, 4096);
+
+        // When command reports MORE (8000 MB) than cgroup (3072 MB), cgroup wins!
+        let sources_higher = vec![
+            MemorySourceSpec::Detailed(DetailedMemorySource::Cgroup {
+                path: Some(cg.clone()),
+            }),
+            MemorySourceSpec::Detailed(DetailedMemorySource::Command {
+                command: vec!["sh".to_string(), "-c".to_string(), "echo 8000".to_string()],
+                timeout_secs: Some(5),
+            }),
+        ];
+        let (free_mb2, _) = read_memory_sources_mb(&sources_higher, None, 5).await;
+        #[cfg(target_os = "linux")]
+        assert_eq!(free_mb2, 3072);
+
+        // Failing command fails safe to 0 MB free.
+        let sources_fail = vec![
+            MemorySourceSpec::Simple(MemorySource::Machine),
+            MemorySourceSpec::Detailed(DetailedMemorySource::Command {
+                command: vec!["sh".to_string(), "-c".to_string(), "exit 1".to_string()],
+                timeout_secs: Some(5),
+            }),
+        ];
+        let (free_fail, _) = read_memory_sources_mb(&sources_fail, None, 5).await;
+        assert_eq!(free_fail, 0);
+
+        // Command as the sole source sets both free and total to its reported value.
+        let sole_cmd = vec![MemorySourceSpec::Detailed(DetailedMemorySource::Command {
+            command: vec!["sh".to_string(), "-c".to_string(), "echo 2048".to_string()],
+            timeout_secs: Some(5),
+        })];
+        let (free_sole, total_sole) = read_memory_sources_mb(&sole_cmd, None, 5).await;
+        assert_eq!(free_sole, 2048);
+        assert_eq!(total_sole, 2048);
     }
 }
