@@ -33,6 +33,14 @@ min_free_gb = 5
 # admission_hook = "/usr/local/bin/mem-broker-hook"
 # admission_timeout_secs = 10
 
+# Enable automatic per-job Remote Build Cache credentials for Gradle jobs
+enable_build_cache = false
+
+# Optional native TLS (rustls)
+# tls_cert = "/etc/relevo/worker.pem"
+# tls_key = "/etc/relevo/worker.key"
+# tls_ca_cert = "/etc/relevo/ca.pem"
+
 # Tenant environment applied to jobs running on this worker (proxies, CA bundles, SDK paths).
 [job_env]
 # JAVA_HOME = "/usr/lib/jvm/java-17-openjdk-amd64"

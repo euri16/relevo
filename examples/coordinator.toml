@@ -16,6 +16,15 @@ ticket_ttl_secs = 60
 worker_timeout_secs = 15
 admission_timeout_secs = 10
 
+# Optional per-tenant HTTP Remote Build Cache (compatible with Gradle HttpBuildCache)
+# cache_dir = "./relevo-cache"
+max_cache_gb = 10
+
+# Optional native TLS (rustls)
+# tls_cert = "/etc/relevo/coordinator.pem"
+# tls_key = "/etc/relevo/coordinator.key"
+# tls_ca_cert = "/etc/relevo/ca.pem"
+
 [[tenants]]
 name = "dev"
 # Replace with output of `relevo hash-token`

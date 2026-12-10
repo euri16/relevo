@@ -167,6 +167,17 @@ impl Store {
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (tenant, workspace_hash, worker)
             );
+
+            CREATE TABLE IF NOT EXISTS cache_entries (
+                tenant TEXT NOT NULL,
+                cache_key TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                last_access INTEGER NOT NULL,
+                PRIMARY KEY (tenant, cache_key)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_cache_entries_tenant_lru
+                ON cache_entries (tenant, last_access ASC);
             ",
         )
         .context("failed to initialize sqlite schema")?;
@@ -552,6 +563,115 @@ impl Store {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Estimate historical duration for a job key across workers (used for LPT shard ordering).
+    pub fn estimate_key_duration(
+        &self,
+        tenant: &str,
+        kind: &str,
+        key_hash: &str,
+    ) -> Result<Option<f64>> {
+        let conn = self.conn.lock().unwrap();
+        let val: Option<f64> = conn
+            .query_row(
+                "SELECT AVG(ewma_seconds) FROM duration_stats
+                 WHERE tenant = ?1 AND kind = ?2 AND key_hash = ?3",
+                params![tenant, kind, key_hash],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(val)
+    }
+
+    /// Update the last_access timestamp of a cache entry and return its size if tracked.
+    pub fn cache_touch(&self, tenant: &str, cache_key: &str, now: i64) -> Result<Option<u64>> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE cache_entries SET last_access = ?1
+             WHERE tenant = ?2 AND cache_key = ?3",
+            params![now, tenant, cache_key],
+        )?;
+        let size: Option<i64> = conn
+            .query_row(
+                "SELECT size_bytes FROM cache_entries
+                 WHERE tenant = ?1 AND cache_key = ?2",
+                params![tenant, cache_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(size.map(|s| s.max(0) as u64))
+    }
+
+    /// Insert or update a cache entry for `tenant`, then evict the least recently accessed
+    /// entries for that tenant while total bytes exceed `max_bytes`. Returns evicted keys.
+    pub fn cache_upsert_and_evict(
+        &self,
+        tenant: &str,
+        cache_key: &str,
+        size_bytes: u64,
+        now: i64,
+        max_bytes: u64,
+    ) -> Result<Vec<String>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        tx.execute(
+            "INSERT INTO cache_entries (tenant, cache_key, size_bytes, last_access)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(tenant, cache_key)
+             DO UPDATE SET size_bytes = excluded.size_bytes,
+                           last_access = excluded.last_access",
+            params![tenant, cache_key, size_bytes as i64, now],
+        )?;
+
+        let mut evicted = Vec::new();
+        if max_bytes > 0 {
+            let mut total: u64 = tx
+                .query_row(
+                    "SELECT COALESCE(SUM(size_bytes), 0) FROM cache_entries WHERE tenant = ?1",
+                    params![tenant],
+                    |row| row.get::<_, i64>(0),
+                )?
+                .max(0) as u64;
+
+            if total > max_bytes {
+                let candidates: Vec<(String, u64)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT cache_key, size_bytes FROM cache_entries
+                         WHERE tenant = ?1 AND cache_key != ?2
+                         ORDER BY last_access ASC, rowid ASC",
+                    )?;
+                    let rows = stmt.query_map(params![tenant, cache_key], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?.max(0) as u64,
+                        ))
+                    })?;
+                    let mut list = Vec::new();
+                    for r in rows {
+                        list.push(r?);
+                    }
+                    list
+                };
+
+                for (old_key, old_size) in candidates {
+                    if total <= max_bytes {
+                        break;
+                    }
+                    tx.execute(
+                        "DELETE FROM cache_entries WHERE tenant = ?1 AND cache_key = ?2",
+                        params![tenant, old_key],
+                    )?;
+                    total = total.saturating_sub(old_size);
+                    evicted.push(old_key);
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(evicted)
     }
 }
 

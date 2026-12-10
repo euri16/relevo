@@ -18,12 +18,15 @@ use tracing::{debug, warn};
 use crate::config::ClientConfig;
 use crate::memory::sample_process_tree_anon_mb;
 use crate::protocol::{
-    FetchDownloadRequest, FetchManifestRequest, FetchManifestResponse, JobKey, JobStartRequest,
-    JobStreamEvent, ManifestEntry, ManifestRequest, ManifestResponse, PlacementRequest,
-    PlacementResponse, StatusResponse, TicketFinishRequest,
+    BatchPlacementRequest, BatchPlacementResponse, BatchShardSpec, FetchDownloadRequest,
+    FetchManifestRequest, FetchManifestResponse, JobKey, JobStartRequest, JobStreamEvent,
+    ManifestEntry, ManifestRequest, ManifestResponse, PlacementRequest, PlacementResponse,
+    StatusResponse, TicketFinishRequest,
 };
 use crate::security::{current_uid, validate_relative_path, verify_dir_ownership};
+use crate::shard::{ShardBy, TestShardPlan, plan_test_shards, summarize_junit_xml};
 use crate::sync::{build_fetch_manifest, build_manifest, pack_zstd_tar, unpack_zstd_tar};
+use crate::tls;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaceOutput {
@@ -46,11 +49,18 @@ pub struct RunOptions {
     pub command: Vec<String>,
 }
 
-fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(timeout_secs.max(1)))
-        .build()
-        .context("failed to build HTTP client")
+#[derive(Debug, Clone)]
+pub struct TestOptions {
+    pub kind: String,
+    pub dir: PathBuf,
+    pub shards: usize,
+    pub by: ShardBy,
+    pub extra_fetch: Vec<String>,
+    pub command: Vec<String>,
+}
+
+fn build_http_client(cfg: &ClientConfig) -> Result<reqwest::Client> {
+    tls::build_http_client(cfg.connect_timeout_secs, None, cfg.tls_ca_cert.as_deref())
 }
 
 /// Detect repository identifier from git remote origin URL (with credentials stripped),
@@ -167,7 +177,7 @@ pub async fn place(
     verify_dir_ownership(&abs_dir, current_uid())
         .with_context(|| format!("directory ownership check failed for {}", abs_dir.display()))?;
 
-    let http = build_http_client(cfg.connect_timeout_secs)?;
+    let http = build_http_client(cfg)?;
     let kind_cfg = cfg.kind_config(kind);
     let repo = detect_repo_name(&abs_dir);
     let tasks = extract_tasks(kind, args);
@@ -319,7 +329,7 @@ pub async fn run(cfg: &ClientConfig, opts: RunOptions) -> Result<i32> {
     verify_dir_ownership(&abs_dir, current_uid())
         .with_context(|| format!("directory ownership check failed for {}", abs_dir.display()))?;
 
-    let http = build_http_client(cfg.connect_timeout_secs)?;
+    let http = build_http_client(cfg)?;
     let kind_cfg = cfg.kind_config(&opts.kind);
 
     let mut fetch_globs = kind_cfg.fetch.clone();
@@ -473,6 +483,13 @@ pub async fn run(cfg: &ClientConfig, opts: RunOptions) -> Result<i32> {
             forwarded_env.insert(var.clone(), val);
         }
     }
+    if cfg.enable_build_cache {
+        forwarded_env.insert("RELEVO_CACHE".to_string(), "1".to_string());
+        forwarded_env.insert(
+            "RELEVO_CACHE_PUSH".to_string(),
+            if cfg.build_cache_push { "1" } else { "0" }.to_string(),
+        );
+    }
 
     let start_req = JobStartRequest {
         ticket_id: placement.ticket.clone(),
@@ -577,6 +594,7 @@ pub async fn run(cfg: &ClientConfig, opts: RunOptions) -> Result<i32> {
             &placement.workspace_hash,
             &abs_dir,
             &fetch_globs,
+            true,
         )
         .await
     {
@@ -777,6 +795,7 @@ async fn sync_down(
     workspace_hash: &str,
     dir: &Path,
     globs: &[String],
+    prune_deleted: bool,
 ) -> Result<()> {
     let base = worker_url.trim_end_matches('/');
     let dir_owned = dir.to_path_buf();
@@ -823,13 +842,452 @@ async fn sync_down(
             .context("fetch unpack panicked")??;
     }
 
-    for stale in diff.deleted {
-        if let Ok(rel) = validate_relative_path(&stale) {
-            let _ = std::fs::remove_file(dir.join(rel));
+    if prune_deleted {
+        for stale in diff.deleted {
+            if let Ok(rel) = validate_relative_path(&stale) {
+                let _ = std::fs::remove_file(dir.join(rel));
+            }
         }
     }
 
     Ok(())
+}
+
+/// Run a sharded test suite concurrently across multiple workers using
+/// `POST /v1/placements/batch`, aggregating JUnit XML totals and returning a
+/// non-zero exit code if any shard failed.
+pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<i32> {
+    if opts.command.is_empty() {
+        anyhow::bail!("no command provided to relevo test");
+    }
+
+    let abs_dir = resolve_abs_dir(&opts.dir)?;
+    #[cfg(unix)]
+    verify_dir_ownership(&abs_dir, current_uid())
+        .with_context(|| format!("directory ownership check failed for {}", abs_dir.display()))?;
+
+    let plans = plan_test_shards(&opts.kind, &abs_dir, &opts.command, opts.shards, opts.by);
+    if plans.len() <= 1 {
+        return run(
+            cfg,
+            RunOptions {
+                kind: opts.kind,
+                dir: abs_dir,
+                extra_fetch: opts.extra_fetch,
+                ticket: None,
+                skip_upload: false,
+                quiet_banner: false,
+                command: opts.command,
+            },
+        )
+        .await;
+    }
+
+    let http = build_http_client(cfg)?;
+    let kind_cfg = cfg.kind_config(&opts.kind);
+    let mut fetch_globs = kind_cfg.fetch.clone();
+    fetch_globs.extend(opts.extra_fetch.iter().cloned());
+    if fetch_globs.is_empty() {
+        fetch_globs.push("**/build/test-results/**".to_string());
+        fetch_globs.push("**/build/reports/**".to_string());
+    }
+
+    let abs_for_scan = abs_dir.clone();
+    let excludes_for_scan = kind_cfg.excludes.clone();
+    let (manifest, dir_size_bytes) = tokio::task::spawn_blocking(move || {
+        build_manifest(&abs_for_scan, &excludes_for_scan, true)
+    })
+    .await
+    .context("manifest scan panicked")??;
+
+    let repo = detect_repo_name(&abs_dir);
+    let where_override = std::env::var("RELEVO_WHERE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    let batch_req = BatchPlacementRequest {
+        kind: opts.kind.clone(),
+        dir: abs_dir.to_string_lossy().into_owned(),
+        client_worker: cfg.client_worker.clone(),
+        dir_size_bytes: Some(dir_size_bytes),
+        where_override,
+        shards: plans
+            .iter()
+            .map(|p| BatchShardSpec {
+                shard_id: p.shard_id.clone(),
+                key: JobKey {
+                    repo: repo.clone(),
+                    tasks: p.tasks.clone(),
+                },
+                args: p.command.clone(),
+            })
+            .collect(),
+    };
+
+    let batch_url = format!(
+        "{}/v1/placements/batch",
+        cfg.coordinator_url.trim_end_matches('/')
+    );
+    let batch_resp: BatchPlacementResponse = match http
+        .post(&batch_url)
+        .bearer_auth(&cfg.token)
+        .timeout(Duration::from_secs(cfg.connect_timeout_secs.max(5)))
+        .json(&batch_req)
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r.json().await.context("invalid batch response")?,
+        Ok(r) => {
+            eprintln!(
+                "[relevo] batch placement failed (HTTP {}); running locally",
+                r.status()
+            );
+            return run_local_plain(&abs_dir, &opts.command).await;
+        }
+        Err(err) => {
+            eprintln!("[relevo] coordinator unavailable ({err}); running locally");
+            return run_local_plain(&abs_dir, &opts.command).await;
+        }
+    };
+
+    // Deduplicate Up sync per distinct remote worker before launching parallel shards.
+    let mut synced_workers: HashMap<String, Result<f64, String>> = HashMap::new();
+    for sp in &batch_resp.shards {
+        let p = &sp.placement;
+        if p.local || synced_workers.contains_key(&p.worker) {
+            continue;
+        }
+        let res = match (p.worker_url.as_deref(), p.job_token.as_deref()) {
+            (Some(url), Some(tok)) => sync_up(
+                &http,
+                url,
+                tok,
+                &p.workspace_hash,
+                &abs_dir,
+                &manifest,
+                &kind_cfg.excludes,
+            )
+            .await
+            .map_err(|e| e.to_string()),
+            _ => Err("missing worker_url or job_token".to_string()),
+        };
+        synced_workers.insert(p.worker.clone(), res);
+    }
+
+    let plan_by_id: HashMap<String, TestShardPlan> =
+        plans.into_iter().map(|p| (p.shard_id.clone(), p)).collect();
+
+    let mut join_set = tokio::task::JoinSet::new();
+    for sp in batch_resp.shards {
+        let Some(plan) = plan_by_id.get(&sp.shard_id).cloned() else {
+            continue;
+        };
+        let cfg_clone = cfg.clone();
+        let http_clone = http.clone();
+        let abs_dir_clone = abs_dir.clone();
+        let kind_clone = opts.kind.clone();
+        let fetch_clone = fetch_globs.clone();
+        let upload_result = synced_workers.get(&sp.placement.worker).cloned();
+
+        join_set.spawn(async move {
+            execute_one_shard(
+                cfg_clone,
+                http_clone,
+                abs_dir_clone,
+                kind_clone,
+                fetch_clone,
+                plan,
+                sp.placement,
+                upload_result,
+            )
+            .await
+        });
+    }
+
+    let mut shard_results = Vec::new();
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(Ok(r)) => shard_results.push(r),
+            Ok(Err(err)) => {
+                eprintln!("[relevo] shard execution error: {err}");
+                shard_results.push(("unknown".to_string(), "local".to_string(), 1));
+            }
+            Err(err) => {
+                eprintln!("[relevo] shard task panicked: {err}");
+                shard_results.push(("unknown".to_string(), "local".to_string(), 1));
+            }
+        }
+    }
+
+    shard_results.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut exit_code = 0;
+    for (sid, worker, code) in &shard_results {
+        if *code != 0 && exit_code == 0 {
+            exit_code = *code;
+        }
+        eprintln!("[relevo] {sid} on {worker}: exit={code}");
+    }
+
+    let summary = summarize_junit_xml(&abs_dir);
+    if summary.files > 0 {
+        eprintln!(
+            "[relevo] test summary: {} tests, {} failures, {} errors, {} skipped across {} shards",
+            summary.tests,
+            summary.failures,
+            summary.errors,
+            summary.skipped,
+            shard_results.len()
+        );
+    }
+
+    Ok(exit_code)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_one_shard(
+    cfg: ClientConfig,
+    http: reqwest::Client,
+    abs_dir: PathBuf,
+    kind: String,
+    fetch_globs: Vec<String>,
+    plan: TestShardPlan,
+    placement: PlacementResponse,
+    upload_result: Option<Result<f64, String>>,
+) -> Result<(String, String, i32)> {
+    let prefix = format!("[{} @ {}] ", plan.shard_id, placement.worker);
+    eprintln!(
+        "[relevo] {} -> {} ({})",
+        plan.shard_id, placement.worker, placement.reason
+    );
+
+    let renewer = spawn_ticket_renewer(
+        http.clone(),
+        cfg.coordinator_url.clone(),
+        cfg.token.clone(),
+        placement.ticket.clone(),
+        cfg.renew_interval_secs,
+    );
+
+    if placement.local {
+        let (code, seconds, peak_mb) =
+            run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env).await?;
+        renewer.abort();
+        let _ = finish_ticket(
+            &http,
+            &cfg,
+            &placement.ticket,
+            TicketFinishRequest {
+                exit: code,
+                seconds,
+                peak_mb,
+                upload_seconds: Some(0.0),
+            },
+        )
+        .await;
+        return Ok((plan.shard_id, placement.worker, code));
+    }
+
+    let upload_secs = match upload_result {
+        Some(Ok(secs)) => Some(secs),
+        Some(Err(err)) => {
+            renewer.abort();
+            cancel_ticket_best_effort(&http, &cfg, &placement.ticket).await;
+            eprintln!(
+                "[relevo] {} upload to {} failed ({err}); falling back to local",
+                plan.shard_id, placement.worker
+            );
+            let (code, _, _) =
+                run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env).await?;
+            return Ok((plan.shard_id, cfg.client_worker, code));
+        }
+        None => None,
+    };
+
+    let (Some(worker_url), Some(job_token)) =
+        (placement.worker_url.clone(), placement.job_token.clone())
+    else {
+        renewer.abort();
+        cancel_ticket_best_effort(&http, &cfg, &placement.ticket).await;
+        let (code, _, _) =
+            run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env).await?;
+        return Ok((plan.shard_id, cfg.client_worker, code));
+    };
+
+    let mut env = HashMap::new();
+    for var in &cfg.forward_env {
+        if let Ok(val) = std::env::var(var) {
+            env.insert(var.clone(), val);
+        }
+    }
+    if cfg.enable_build_cache {
+        env.insert("RELEVO_CACHE".to_string(), "1".to_string());
+        env.insert(
+            "RELEVO_CACHE_PUSH".to_string(),
+            if cfg.build_cache_push { "1" } else { "0" }.to_string(),
+        );
+    }
+    for (k, v) in &plan.extra_env {
+        env.insert(k.clone(), v.clone());
+    }
+
+    let start_resp = match http
+        .post(format!("{}/v1/jobs", worker_url.trim_end_matches('/')))
+        .bearer_auth(&job_token)
+        .json(&JobStartRequest {
+            ticket_id: placement.ticket.clone(),
+            workspace_hash: placement.workspace_hash.clone(),
+            kind,
+            command: plan.command.clone(),
+            env,
+        })
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            renewer.abort();
+            cancel_ticket_best_effort(&http, &cfg, &placement.ticket).await;
+            eprintln!(
+                "[relevo] {} rejected by {} (HTTP {}); falling back to local",
+                plan.shard_id,
+                placement.worker,
+                r.status()
+            );
+            let (code, _, _) =
+                run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env).await?;
+            return Ok((plan.shard_id, cfg.client_worker, code));
+        }
+        Err(err) => {
+            renewer.abort();
+            cancel_ticket_best_effort(&http, &cfg, &placement.ticket).await;
+            eprintln!(
+                "[relevo] {} worker {} failed before start ({err}); falling back to local",
+                plan.shard_id, placement.worker
+            );
+            let (code, _, _) =
+                run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env).await?;
+            return Ok((plan.shard_id, cfg.client_worker, code));
+        }
+    };
+
+    let mut exit_info: Option<(i32, f64, u64)> = None;
+    let mut stream = start_resp.bytes_stream();
+    let mut pending = Vec::new();
+    while let Some(Ok(chunk)) = stream.next().await {
+        pending.extend_from_slice(&chunk);
+        while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
+            let trimmed = String::from_utf8_lossy(&line_bytes);
+            if let Ok(ev) = serde_json::from_str::<JobStreamEvent>(trimmed.trim()) {
+                match ev {
+                    JobStreamEvent::Stdout { b64, .. } => {
+                        if let Ok(bytes) = B64.decode(&b64) {
+                            let text = String::from_utf8_lossy(&bytes);
+                            let mut out = std::io::stdout().lock();
+                            for l in text.lines() {
+                                let _ = writeln!(out, "{prefix}{l}");
+                            }
+                            let _ = out.flush();
+                        }
+                    }
+                    JobStreamEvent::Stderr { b64, .. } => {
+                        if let Ok(bytes) = B64.decode(&b64) {
+                            let text = String::from_utf8_lossy(&bytes);
+                            let mut err = std::io::stderr().lock();
+                            for l in text.lines() {
+                                let _ = writeln!(err, "{prefix}{l}");
+                            }
+                            let _ = err.flush();
+                        }
+                    }
+                    JobStreamEvent::Exit {
+                        code,
+                        seconds,
+                        peak_mb,
+                        ..
+                    } => {
+                        exit_info = Some((code, seconds, peak_mb));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Fetch test results without deleting sibling shards' fetched files.
+    if !fetch_globs.is_empty() {
+        let _ = sync_down(
+            &http,
+            &worker_url,
+            &job_token,
+            &placement.workspace_hash,
+            &abs_dir,
+            &fetch_globs,
+            false,
+        )
+        .await;
+    }
+
+    renewer.abort();
+    let (code, seconds, peak_mb) = exit_info.unwrap_or((1, 0.0, 0));
+    let _ = finish_ticket(
+        &http,
+        &cfg,
+        &placement.ticket,
+        TicketFinishRequest {
+            exit: code,
+            seconds,
+            peak_mb,
+            upload_seconds: upload_secs,
+        },
+    )
+    .await;
+
+    Ok((plan.shard_id, placement.worker, code))
+}
+
+async fn run_local_measured_with_env(
+    dir: &Path,
+    command: &[String],
+    extra_env: &[(String, String)],
+) -> Result<(i32, f64, u64)> {
+    let start = Instant::now();
+    let mut cmd = Command::new(&command[0]);
+    if command.len() > 1 {
+        cmd.args(&command[1..]);
+    }
+    cmd.current_dir(dir)
+        .env("RELEVO_ACTIVE", "1")
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn local command '{}'", command[0]))?;
+
+    let pid = child.id().unwrap_or(0);
+    let peak = Arc::new(AtomicU64::new(0));
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    let status = loop {
+        tokio::select! {
+            res = child.wait() => break res?,
+            _ = ticker.tick() => {
+                if pid > 0 {
+                    let mb = sample_process_tree_anon_mb(pid);
+                    peak.fetch_max(mb, Ordering::Relaxed);
+                }
+            }
+        }
+    };
+
+    Ok((
+        status.code().unwrap_or(1),
+        start.elapsed().as_secs_f64(),
+        peak.load(Ordering::Relaxed),
+    ))
 }
 
 async fn request_placement(
@@ -940,7 +1398,7 @@ async fn cancel_ticket_best_effort(http: &reqwest::Client, cfg: &ClientConfig, t
 
 /// Renew an active ticket once (used by external integrations such as `relevo.gradle`).
 pub async fn ticket_renew_once(cfg: &ClientConfig, ticket_id: &str) -> Result<()> {
-    let http = build_http_client(cfg.connect_timeout_secs)?;
+    let http = build_http_client(cfg)?;
     let url = format!(
         "{}/v1/tickets/{}/renew",
         cfg.coordinator_url.trim_end_matches('/'),
@@ -961,7 +1419,7 @@ pub async fn ticket_finish_once(
     seconds: f64,
     peak_mb: u64,
 ) -> Result<()> {
-    let http = build_http_client(cfg.connect_timeout_secs)?;
+    let http = build_http_client(cfg)?;
     finish_ticket(
         &http,
         cfg,
@@ -978,7 +1436,7 @@ pub async fn ticket_finish_once(
 
 /// Fetch status from coordinator.
 pub async fn fetch_status(cfg: &ClientConfig) -> Result<StatusResponse> {
-    let http = build_http_client(cfg.connect_timeout_secs)?;
+    let http = build_http_client(cfg)?;
     let url = format!("{}/v1/status", cfg.coordinator_url.trim_end_matches('/'));
     let resp = http.get(url).bearer_auth(&cfg.token).send().await?;
     if !resp.status().is_success() {

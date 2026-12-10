@@ -315,6 +315,41 @@ pub struct PlacementsHistoryResponse {
     pub placements: Vec<PlacementRecord>,
 }
 
+/// Single shard entry in `POST /v1/placements/batch`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchShardSpec {
+    pub shard_id: String,
+    pub key: JobKey,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+/// Request sent to `POST /v1/placements/batch` for distributed test sharding.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchPlacementRequest {
+    pub kind: String,
+    pub dir: String,
+    pub client_worker: String,
+    #[serde(default)]
+    pub dir_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub where_override: Option<String>,
+    pub shards: Vec<BatchShardSpec>,
+}
+
+/// Placement result for one shard in a batch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchShardPlacement {
+    pub shard_id: String,
+    pub placement: PlacementResponse,
+}
+
+/// Response returned from `POST /v1/placements/batch`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchPlacementResponse {
+    pub shards: Vec<BatchShardPlacement>,
+}
+
 /// Compute the deterministic workspace directory hash for `(client_worker, dir)`.
 pub fn workspace_hash(client_worker: &str, dir: &str) -> String {
     let mut hasher = blake3::Hasher::new();

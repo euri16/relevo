@@ -6,11 +6,12 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
-use relevo::client::{self, RunOptions};
+use relevo::client::{self, RunOptions, TestOptions};
 use relevo::config::{ClientConfig, CoordinatorConfig, WorkerConfig};
 use relevo::coordinator;
 use relevo::gradle;
 use relevo::security::hash_token;
+use relevo::shard::ShardBy;
 use relevo::worker;
 
 #[derive(Debug, Parser)]
@@ -92,6 +93,36 @@ enum Commands {
 
     /// Print the Gradle init script (`relevo.gradle`) for `~/.gradle/init.d/`
     GradleInit,
+
+    /// Print an optional lightweight shell wrapper for `gradlew` that skips local Gradle JVM startup
+    GradlewWrapper,
+
+    /// Run tests distributed across multiple workers in parallel
+    Test {
+        /// Build kind (defaults to gradle)
+        #[arg(long, default_value = "gradle")]
+        kind: String,
+
+        /// Working tree directory (defaults to current directory)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+
+        /// Number of parallel shards
+        #[arg(long, default_value_t = 2)]
+        shards: usize,
+
+        /// Sharding strategy: auto, module, or class
+        #[arg(long, default_value = "auto")]
+        by: String,
+
+        /// Additional glob patterns to fetch back after each shard ends
+        #[arg(long = "fetch")]
+        fetch: Vec<String>,
+
+        /// Test command and arguments to run
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
 
     /// Show workers, running jobs, and recent placements visible to the caller's token
     Status {
@@ -234,6 +265,41 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Commands::GradleInit => {
             print!("{}", gradle::init_script());
             Ok(0)
+        }
+        Commands::GradlewWrapper => {
+            print!("{}", gradle::gradlew_wrapper_script());
+            Ok(0)
+        }
+        Commands::Test {
+            kind,
+            dir,
+            shards,
+            by,
+            fetch,
+            command,
+        } => {
+            let cfg = ClientConfig::load(cli.config.as_deref())?;
+            let dir = match dir {
+                Some(d) => d,
+                None => std::env::current_dir()?,
+            };
+            let shard_by = match by.to_lowercase().as_str() {
+                "module" => ShardBy::Module,
+                "class" => ShardBy::Class,
+                _ => ShardBy::Auto,
+            };
+            client::run_sharded_tests(
+                &cfg,
+                TestOptions {
+                    kind,
+                    dir,
+                    shards,
+                    by: shard_by,
+                    extra_fetch: fetch,
+                    command,
+                },
+            )
+            .await
         }
         Commands::Status { json } => {
             let cfg = ClientConfig::load(cli.config.as_deref())?;

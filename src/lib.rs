@@ -1,4 +1,5 @@
 pub mod admission;
+pub mod cache;
 pub mod client;
 pub mod config;
 pub mod coordinator;
@@ -7,6 +8,8 @@ pub mod memory;
 pub mod placement;
 pub mod protocol;
 pub mod security;
+pub mod shard;
 pub mod store;
 pub mod sync;
+pub mod tls;
 pub mod worker;
