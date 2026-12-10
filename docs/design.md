@@ -1,0 +1,118 @@
+# relevo: design
+
+relevo runs each build on the machine that will finish it first. A client asks a coordinator where a job should run. The coordinator weighs every worker's free memory, load, measured speed and what it already has warm, and answers with one worker: the client's own machine or another one. On another worker, relevo syncs the working tree there, runs the same command, streams its output back, brings the results home and exits with the command's exit code. Gradle is the first client and is transparent: `./gradlew` keeps working as before through an init script.
+
+It is the successor of [Mirakle](https://github.com/skrugly/mirakle) and [Mainframer](https://github.com/buildfoundation/mainframer), neither maintained since 2023. They move every build to one fixed remote machine. relevo balances builds across machines and learns how long and how much memory each kind of build takes.
+
+## Goals
+
+- Pick the machine where a job ends first, not just any machine with free memory. Local counts as a candidate like any other.
+- Stay transparent: the user or an AI agent runs the usual command, and only one line says where it ran.
+- Never lose a build to relevo. If anything fails before the command starts on a worker, the job runs locally.
+- Keep tenants apart. One coordinator serves several tenants (users, teams, or work contexts on one machine). A tenant never sees or touches another tenant's workspaces, caches, jobs or history.
+- Ship as one static binary for Linux and macOS, plus a tiny Gradle init script.
+
+Non-goals for v1: Windows, distributing the tasks of one build across machines, remote build caches, and a web UI.
+
+## Components
+
+One Rust binary, `relevo`, with subcommands:
+
+| Subcommand | Role |
+|---|---|
+| `relevo coordinator` | HTTP service that keeps the workers' state and the job history, and answers placements |
+| `relevo worker` | Runs on every machine that can run jobs, including the client's own machine. One process per tenant, running as that tenant's OS user. Reports capacity, receives syncs, runs jobs, measures them and cleans up |
+| `relevo run [--kind K] [--fetch GLOB]... -- <command>` | Generic client: placement, sync, remote run, streaming, fetch, exit code. The Mainframer replacement |
+| `relevo gradle-init` | Prints the Gradle init script (`relevo.gradle`) for `~/.gradle/init.d/` |
+| `relevo status` | Workers, running jobs and recent placements visible to the caller's token |
+
+## Placement
+
+`POST /v1/placements` with the tenant's token:
+
+```json
+{"kind": "gradle", "key": {"repo": "<remote URL or dir name>", "tasks": [":app:assembleDebug"]},
+ "dir": "/home/u/repos/app", "client_worker": "sanson", "args": ["..."]}
+```
+
+The answer is `{"worker": "<name>", "ticket": "<id>", "local": true|false, "reason": "..."}`. A ticket lives while the client renews it (`POST /v1/tickets/<id>/renew` every 20 s; it expires after 60 s without renewal). Its memory counts against the worker until it ends. `DELETE /v1/tickets/<id>` ends it and records the result (`{"exit", "seconds", "peak_mb"}`).
+
+For each healthy candidate worker `w`:
+
+```
+finish(w) = wait(w) + upload(w) + duration(w) × contention(w)
+```
+
+| Term | How |
+|---|---|
+| `duration(w)` | EWMA of real durations for the same key on `w`, kept apart for warm and cold runs. Without history on `w`: the client worker's duration × `speed[w]`, the worker's measured factor in the config. Without any history: a configured default |
+| warm / cold | Cold means the first job of that `dir` on `w`, or no live build daemon for that tenant there. The cold penalty is learned the same way, from the warm/cold difference |
+| `wait(w)` | 0 if the job's expected peak memory fits now within `w`'s capacity with margin and below `max_jobs[w]`. Otherwise, when the running jobs are expected to end and free enough memory |
+| `upload(w)` | 0 for the client's own worker. Otherwise the EWMA of earlier syncs of that `dir` to `w`, or an estimate from its size the first time |
+| `contention(w)` | `1 + alpha × running_jobs(w) / cores(w)`, with `alpha` in the config (default 1) |
+
+Pick the lowest. On a tie, the client's own worker. Because the cold term favours where a working tree is warm, a loop of incremental builds stays where it started while that still pays.
+
+The expected peak memory of a key is the EWMA of measured peaks plus a margin. The first job of a key uses a configured default per kind. A worker can only be chosen if the peak fits there. These always run on the client's own worker:
+- jobs whose arguments match the kind's `local_only` patterns (for Gradle: `install*`, `uninstall*`, `connected*`, `device*`, `run`, `bootRun`);
+- jobs where the user forces it with `RELEVO_WHERE=local|<worker>` (or `-Prelevo.where=` in Gradle);
+- every job when no other worker is healthy.
+
+Every placement is recorded: candidates, each term, the choice, and the real result. That history is what the coordinator learns from. It lives in SQLite.
+
+## Capacity and admission
+
+A worker reports every 5 s:
+- free memory;
+- cores and load;
+- running jobs and their live memory;
+- warm workspaces and live build daemons per workspace.
+
+Free memory comes from a configurable source: the machine (`MemAvailable`), a cgroup's `memory.max`/`memory.high` minus `memory.current`, or a container's limits.
+
+A worker may also have an **admission hook**, a command that acquires, renews and releases memory from an outside accountant before a job starts there. A host that already has its own memory broker uses it to keep jobs from competing with its other work. The hook is called as `hook acquire <mb> <label>` (prints a handle), `hook renew <handle>` and `hook release <handle>`. If acquire fails or times out, the coordinator treats the worker as full.
+
+## Sync
+
+Service mode needs no SSH accounts. The client talks to the worker's HTTP API, through the coordinator's address book, with a per-job token the coordinator hands out.
+
+- **Up:**
+  1. The client sends a manifest: path, size, mtime, mode and BLAKE3 hash of every file under `dir`, minus the kind's excludes (Gradle: `build/`, `.gradle/`, `.idea/`, `local.properties`, plus `.gitignore`d build outputs; never `.git` internals beyond what the build needs).
+  2. The worker answers which files it lacks or has stale, and deletes the files that are gone.
+  3. The client sends those files as a zstd-compressed tar stream.
+
+  Workspaces live at `<worker data>/<tenant>/<hash of client worker + dir>` and persist between jobs. That keeps remote incremental builds incremental.
+- **Run:** the worker runs the command in the workspace with the job's environment: the client's relevant variables plus the tenant's configured environment on that worker (proxies, CA bundles, SDK paths). It streams stdout and stderr as JSON lines and measures the job's peak memory (cgroup v2 when it can create one, else sampling the process tree's anonymous memory every second).
+- **Down:** after the command ends, the worker sends back the files matching the kind's fetch globs (Gradle: `**/build/outputs/**`, `**/build/reports/**`, `**/build/test-results/**`) the same way. Only then does the client exit with the command's code.
+- **Cancel:** if the client goes away, the worker cancels the job 30 s later unless the client reattaches (`GET /v1/jobs/<id>/follow`). `DELETE /v1/jobs/<id>` kills the whole process tree.
+
+## Gradle client
+
+`relevo.gradle`, installed in `~/.gradle/init.d/`, applies only to the root build (`gradle.parent == null`). It must work with the configuration cache, isolated projects and Gradle 8 and 9, so it never mutates projects. Its work is limited to:
+- running `relevo place --kind gradle --dir <root> -- <the original arguments>` before the settings are evaluated;
+- for a local placement, keeping the ticket renewed and ending it when the build ends;
+- for a remote placement, making the local build a no-op that runs `relevo run --ticket <id> -- ./gradlew <args>`, streams its output and fails or succeeds with it.
+
+How to turn the local build into that no-op is the main technical risk: read Mirakle's approach and Gradle's current lifecycle, test against Gradle 8.x and 9.x, and document the chosen mechanism. If the init script cannot do it cleanly, a small wrapper on `PATH` that intercepts `gradlew` is the fallback, and the design notes why.
+
+## Tenancy and security
+
+- **Tokens:** a token per tenant (client side) and per worker. The coordinator stores only their hashes. The coordinator and workers bind to the addresses in their config (loopback and private networks by default) and expect a private network (a VPN, a tailnet); TLS is optional in v1.
+- **Directories:** the coordinator and workers check that a `dir` belongs to the tenant's OS user on the client machine, without following links. The local worker runs as that user, so it cannot read other tenants' trees anyway.
+- **Isolation on remote workers:** one worker process per tenant OS user, so jobs run with that user's rights and its own build caches. Nothing runs as root.
+- **Synced secrets:** files the build needs that are not in git (for example a properties file with API keys) are synced like any other file unless excluded. The docs say plainly that a worker is as trusted as the client machine for that tenant's files.
+
+## Operations
+
+- Each subcommand reads a TOML config (example files in `examples/`). Every value can be overridden by environment.
+- Logs are JSON lines to stderr. `GET /health` answers without a token; `GET /v1/status` and `GET /v1/placements?days=N` need one.
+- Workspaces unused for 7 days are deleted. When the worker's data disk falls below a configured free space, the least recently used go first.
+- Build daemons the jobs leave behind follow the build tool's own idle timeout. The worker reports them so the coordinator knows what is warm.
+
+## Code, tests and docs
+
+- Rust stable as packaged by Ubuntu 26.04 (1.93) as the minimum supported version. Dependencies are few, widely used and maintained, all compatible with Apache-2.0.
+- Unit tests cover the placement formula, warm/cold and peak learning, ticket expiry, path ownership checks, token separation between tenants, manifest diffing and cancellation.
+- An integration test starts a coordinator and two workers on localhost (two tenants), runs `relevo run` against a fake build, and checks streaming, fetch, the exit code and the fallback to local when a worker dies.
+- A Gradle test runs a small Gradle project through the init script, locally and on a localhost worker, with the configuration cache on.
+- The README (English) explains what relevo is, how it differs from Mirakle and Mainframer, a quickstart with one coordinator and two workers, the Gradle setup and the security model. Plain, concrete prose, no em dashes or en dashes as pauses.
