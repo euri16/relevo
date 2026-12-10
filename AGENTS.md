@@ -1,0 +1,56 @@
+# AGENTS.md
+
+Guidelines for coding agents and contributors working in the `relevo` repository.
+
+## Project overview
+
+`relevo` is an Apache-2.0 Rust binary (MSRV 1.93, edition 2024) that runs each build on the machine that will finish it first. The authoritative design specification lives in [docs/design.md](docs/design.md). Follow it closely; if a requirement cannot be met as written, explain why before changing direction.
+
+## Architecture map
+
+| Path | Responsibility |
+|---|---|
+| `src/main.rs` | CLI entrypoint (`clap`) and JSON stderr logging (`tracing`) |
+| `src/config.rs` | TOML + `RELEVO_*` env config for coordinator, worker, client, and kinds |
+| `src/protocol.rs` | Shared HTTP/JSON payloads, NDJSON stream events, workspace hashing |
+| `src/security.rs` | BLAKE3 token hashing, constant-time compare, `lstat` UID ownership checks, safe relative paths |
+| `src/placement.rs` | `fastest` and `priority` (`last_resort`) placement policies, `finish(w)` formula, `kinds`/`max_job_mb` filters |
+| `src/store.rs` | SQLite persistence (WAL) for placements and EWMA stats (duration warm/cold, cold penalty, peak, upload) |
+| `src/sync.rs` | BLAKE3 manifest scanning/diffing, zstd tar packing/extraction, fetch globs |
+| `src/memory.rs` | Multi-source free memory (lowest wins: `machine`, `cgroup`, `container`, `command`), process-tree `RssAnon` sampler, cgroup v2 helper, daemon detection, `statvfs` |
+| `src/admission.rs` | External memory broker hook (`acquire`, `renew`, `release`) |
+| `src/coordinator.rs` | Axum coordinator service, tenant/worker auth, ticket expiry reaper |
+| `src/worker.rs` | Axum worker service, heartbeats, process-group jobs, NDJSON streaming, `follow`, cancel, workspace cleanup |
+| `src/client.rs` | `place`, `run`, `status`, `ticket`, ticket renewal, fallback-to-local logic |
+| `assets/relevo.gradle` | Embedded Gradle init script (Gradle 7/8/9 + `--configuration-cache`) |
+| `tests/integration.rs` | Multi-tenant localhost coordinator + 2 workers + streaming + fetch + fallback + admission tests |
+| `tests/gradle_integration.rs` | Real Gradle 8.14.2 and 9.0.0 tests with wrapper, JDK 17, and `--configuration-cache` |
+
+## Non-negotiable rules
+
+1. **Dependencies and MSRV:** keep dependencies small, actively maintained, and compatible with Apache-2.0. Maintain `rust-version = "1.93"` and commit `Cargo.lock`.
+2. **Never put secrets in git or on command lines:** tokens belong in `0600` config files, environment variables, or stdin (`relevo hash-token`). The coordinator stores only `blake3:` hashes.
+3. **Never lose a build to relevo:** any failure before a remote job starts (coordinator down, worker unreachable, admission rejected, upload error) must fall back cleanly to local execution.
+4. **Strict tenant isolation:** every coordinator query, worker snapshot, ticket lookup, and SQLite query must filter by the authenticated tenant. Never expose one tenant's workers, jobs, or history to another.
+5. **Path safety:** never follow symlinks when checking directory ownership or extracting tar archives. Always validate relative sync paths against `..` and absolute paths.
+6. **Gradle configuration cache rules:**
+   - Never mutate projects or tasks in `assets/relevo.gradle`.
+   - Never use `StartParameter.setSettingsFile`, `setBuildFile`, or `gradle.buildFinished` (removed or incompatible with Gradle 9 / configuration cache).
+   - Never place ephemeral values (ticket ID, lease, streams) in `BuildServiceParameters`.
+   - Confirm remote worker health and finish the upload sync (`relevo place --prepare`) BEFORE modifying `StartParameter`.
+7. **Prose and commits:** write code, comments, commit messages, and documentation in plain, concrete English. Do not use em dashes or en dashes as pauses. Keep commits small and focused.
+8. **Verification gate before pushing:** all three must pass with zero warnings:
+   ```sh
+   cargo fmt --check
+   cargo clippy --all-targets -- -D warnings
+   cargo test
+   ```
+
+## Repository skills
+
+Task-specific runbooks live in `.agents/skills/` (also linked at `.claude/skills/`):
+
+- `relevo-dev`: building, running unit/integration/Gradle tests, and adding endpoints or modules.
+- `relevo-placement`: editing placement policies (`fastest`, `priority`, `last_resort`), EWMA learning, and multi-source memory reporting.
+- `relevo-gradle-init`: maintaining `assets/relevo.gradle` across Gradle 8 and 9 with `--configuration-cache`.
+- `relevo-ops`: deploying coordinator and per-tenant workers on a private network, token hashing, memory commands, and admission hooks.
