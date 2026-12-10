@@ -11,5 +11,10 @@ client_worker = "workstation"
 renew_interval_secs = 20
 connect_timeout_secs = 5
 
+# Optional Remote Build Cache and custom TLS CA
+enable_build_cache = false
+build_cache_push = true
+# tls_ca_cert = "/etc/relevo/ca.pem"
+
 # Client environment variables forwarded to remote workers.
 forward_env = ["CI", "GRADLE_OPTS", "JAVA_OPTS", "TERM"]

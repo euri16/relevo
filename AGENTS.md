@@ -15,14 +15,18 @@ Guidelines for coding agents and contributors working in the `relevo` repository
 | `src/protocol.rs` | Shared HTTP/JSON payloads, NDJSON stream events, workspace hashing |
 | `src/security.rs` | BLAKE3 token hashing, constant-time compare, `lstat` UID ownership checks, safe relative paths |
 | `src/placement.rs` | `fastest` and `priority` (`last_resort`) placement policies, `finish(w)` formula, `kinds`/`max_job_mb` filters |
-| `src/store.rs` | SQLite persistence (WAL) for placements and EWMA stats (duration warm/cold, cold penalty, peak, upload) |
-| `src/sync.rs` | BLAKE3 manifest scanning/diffing, zstd tar packing/extraction, fetch globs |
+| `src/store.rs` | SQLite persistence (WAL) for placements, EWMA stats, and Remote Build Cache LRU index |
+| `src/cache.rs` | Per-tenant HTTP Remote Build Cache storage, atomic streaming PUT, and LRU eviction |
+| `src/sync.rs` | BLAKE3 manifest scanning/diffing, constant-memory streaming zstd tar extraction, fetch globs |
+| `src/shard.rs` | Gradle module/class test discovery, shard planning, and JUnit XML summary aggregation |
+| `src/tls.rs` | Optional native `rustls` TLS server acceptor and custom CA certificate HTTP client builder |
 | `src/memory.rs` | Multi-source free memory (lowest wins: `machine`, `cgroup`, `container`, `command`), process-tree `RssAnon` sampler, cgroup v2 helper, daemon detection, `statvfs` |
 | `src/admission.rs` | External memory broker hook (`acquire`, `renew`, `release`) |
-| `src/coordinator.rs` | Axum coordinator service, tenant/worker auth, ticket expiry reaper |
-| `src/worker.rs` | Axum worker service, heartbeats, process-group jobs, NDJSON streaming, `follow`, cancel, workspace cleanup |
-| `src/client.rs` | `place`, `run`, `status`, `ticket`, ticket renewal, fallback-to-local logic |
-| `assets/relevo.gradle` | Embedded Gradle init script (Gradle 7/8/9 + `--configuration-cache`) |
+| `src/coordinator.rs` | Axum coordinator service, tenant/worker auth, batch placement, build cache, Prometheus `/metrics`, ticket expiry reaper |
+| `src/worker.rs` | Axum worker service, heartbeats, streaming uploads, process-group jobs, NDJSON streaming, `follow`, cancel, workspace cleanup |
+| `src/client.rs` | `place`, `run`, `test` (sharded), `status`, `ticket`, ticket renewal, fallback-to-local logic |
+| `assets/relevo.gradle` | Embedded Gradle init script (Gradle 7/8/9 + `--configuration-cache` + `HttpBuildCache`) |
+| `assets/gradlew-wrapper.sh` | Optional lightweight shell wrapper (`relevo gradlew-wrapper`) skipping local Gradle JVM startup |
 | `tests/integration.rs` | Multi-tenant localhost coordinator + 2 workers + streaming + fetch + fallback + admission tests |
 | `tests/gradle_integration.rs` | Real Gradle 8.14.2 and 9.0.0 tests with wrapper, JDK 17, and `--configuration-cache` |
 

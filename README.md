@@ -8,8 +8,8 @@ Gradle works transparently through a small init script in `~/.gradle/init.d/rele
 
 ```mermaid
 flowchart LR
-    Client["Client (relevo run / ./gradlew)"]
-    Coord["Coordinator (HTTP + SQLite)"]
+    Client["Client (relevo run / test / ./gradlew)"]
+    Coord["Coordinator (HTTP/TLS + SQLite + Build Cache)"]
     WLocal["Local Worker (tenant OS user)"]
     WRemote1["Remote Worker A (tenant OS user)"]
     WRemote2["Remote Worker B (tenant OS user)"]
@@ -18,9 +18,10 @@ flowchart LR
     WRemote1 -- "Heartbeat every 5 s" --> Coord
     WRemote2 -- "Heartbeat every 5 s" --> Coord
 
-    Client -- "1. POST /v1/placements (tenant token)" --> Coord
+    Client -- "1. POST /v1/placements[/batch] (tenant token)" --> Coord
     Coord -- "2. ticket + worker URL + per-job token" --> Client
-    Client -- "3. BLAKE3 manifest + zstd tar sync + NDJSON stream + fetch" --> WRemote1
+    Client -- "3. BLAKE3 manifest + streaming zstd tar + NDJSON + fetch" --> WRemote1
+    WRemote1 <-- "GET/PUT /v1/cache/{key} (optional HttpBuildCache)" --> Coord
     Client -- "4. Renew every 20 s / DELETE with exit, secs, peak MB" --> Coord
 ```
 
@@ -211,11 +212,42 @@ flowchart TD
 
 Useful Gradle controls:
 - `-Prelevo.where=local` or `-Prelevo.where=<worker>` overrides placement for one invocation.
+- `RELEVO_CACHE=1` enables Gradle's `HttpBuildCache` automatically against the coordinator's per-tenant `/v1/cache/` endpoint (works with `--build-cache --configuration-cache` on both local and remote workers).
 - `RELEVO_DISABLE=1` bypasses `relevo.gradle` completely.
 - `RELEVO_BIN=/path/to/relevo` sets the binary path if `relevo` is not on `PATH`.
 - Tasks matching `local_only` (`install*`, `uninstall*`, `connected*`, `device*`, `run`, `bootRun`) always stay local.
+- Optional wrapper: `relevo gradlew-wrapper > ~/bin/gradlew-relevo && chmod +x ~/bin/gradlew-relevo` skips the ~1-2 s local Gradle JVM startup before routing remote builds through `relevo run`.
 
-Full lifecycle notes are in [docs/design.md](docs/design.md).
+Full lifecycle notes are in [docs/design.md](docs/design.md) and [docs/design-v2.md](docs/design-v2.md).
+
+## Distributed test sharding and Remote Build Cache (v2)
+
+### Per-tenant Remote Build Cache
+
+Set `cache_dir` and `max_cache_gb` in `coordinator.toml` (or `RELEVO_CACHE_DIR` / `RELEVO_MAX_CACHE_GB`), and enable `enable_build_cache = true` (or `RELEVO_CACHE=1`) on workers and clients:
+
+```sh
+RELEVO_CACHE=1 ./gradlew assembleDebug --build-cache --configuration-cache
+```
+
+Workers receive short-lived per-job Basic credentials (`job:<job_token>`) scoped to the active ticket's tenant so remote builds push and pull compiled task outputs without ever holding the tenant's long-lived token. When a tenant exceeds `max_cache_gb`, least recently accessed entries for that tenant are evicted automatically.
+
+### Distributed tests (`relevo test`)
+
+Spread independent test suites across multiple workers in parallel using `POST /v1/placements/batch` (ordered Longest Processing Time first using SQLite EWMA history):
+
+```sh
+# Multi-module Gradle project (sharded by module)
+relevo test --kind gradle --shards 3 --by module -- ./gradlew test --no-daemon
+
+# Single-module Gradle project (sharded by *Test.kt / *Test.java classes)
+relevo test --kind gradle --shards 2 --by class -- ./gradlew test --no-daemon
+
+# Any CLI test runner (receives RELEVO_SHARD_INDEX and RELEVO_SHARD_TOTAL)
+relevo test --kind default --shards 2 --fetch "build/test-results/**" -- ./run-tests.sh
+```
+
+`relevo test` uploads once per distinct target worker, runs all shards concurrently with prefixed logs, fetches JUnit XML reports without clobbering sibling shards, prints a consolidated test summary, and exits non-zero if any shard fails.
 
 ## Running other toolchains (Kotlin, Amper, Cargo, Bazel)
 
@@ -240,8 +272,10 @@ Define custom `[kinds.<name>]` sections in `coordinator.toml` and `client.toml` 
 | `relevo coordinator` | Run the HTTP coordinator and SQLite placement store |
 | `relevo worker` | Run a per-tenant worker daemon |
 | `relevo run [--kind K] [--fetch GLOB]... -- <cmd>` | Place, sync, run, stream output, fetch results and exit with the command's code |
+| `relevo test [--kind K] [--shards N] [--by auto\|module\|class] -- <cmd>` | Distribute test shards across workers in parallel and aggregate JUnit XML results |
 | `relevo place [--kind K] [--dir DIR] [--prepare] [--json] -- <args>` | Request a placement (with `--prepare`, also verifies worker health and uploads files) |
 | `relevo gradle-init` | Print `relevo.gradle` for `~/.gradle/init.d/` |
+| `relevo gradlew-wrapper` | Print an optional lightweight shell wrapper for `gradlew` that skips local Gradle JVM startup |
 | `relevo status [--json]` | Show workers, active tickets and recent placements for the caller's tenant |
 | `relevo ticket renew\|finish` | Renew or close an existing placement ticket |
 | `relevo hash-token` | Read a token from stdin and print its `blake3:` hash |
@@ -251,6 +285,9 @@ Define custom `[kinds.<name>]` sections in `coordinator.toml` and `client.toml` 
 | Variable | Component | Purpose |
 |---|---|---|
 | `RELEVO_COORDINATOR_BIND`, `RELEVO_DB_PATH`, `RELEVO_POLICY` | Coordinator | Bind address, SQLite path, `fastest` or `priority` |
+| `RELEVO_CACHE_DIR`, `RELEVO_MAX_CACHE_GB` | Coordinator | Per-tenant HTTP Remote Build Cache directory and LRU quota |
+| `RELEVO_TLS_CERT`, `RELEVO_TLS_KEY`, `RELEVO_TLS_CA_CERT` | Coordinator / Worker / Client | Optional native rustls TLS server cert/key and custom CA cert |
+| `RELEVO_CACHE`, `RELEVO_CACHE_PUSH` | Worker / Client / Gradle | Enable Gradle `HttpBuildCache` and push behavior |
 | `RELEVO_ALPHA`, `RELEVO_EWMA_ALPHA`, `RELEVO_MEMORY_MARGIN_MB` | Coordinator | Contention factor, EWMA weight, memory safety margin |
 | `RELEVO_WORKER_NAME`, `RELEVO_TENANT`, `RELEVO_WORKER_TOKEN` | Worker | Identity and worker authentication token |
 | `RELEVO_WORKER_BIND`, `RELEVO_WORKER_ADVERTISE_URL`, `RELEVO_WORKER_DATA_DIR` | Worker | Listen address, advertised URL, workspace storage root |
@@ -262,10 +299,11 @@ Define custom `[kinds.<name>]` sections in `coordinator.toml` and `client.toml` 
 ### HTTP API
 
 Coordinator:
-- `GET /health` (unauthenticated)
-- `POST /v1/placements`, `GET /v1/placements?days=N` (tenant token)
+- `GET /health`, `GET /metrics` (unauthenticated; `/metrics` exports aggregate Prometheus counters only)
+- `POST /v1/placements`, `POST /v1/placements/batch`, `GET /v1/placements?days=N` (tenant token)
 - `GET /v1/tickets/{id}`, `POST /v1/tickets/{id}/renew`, `DELETE /v1/tickets/{id}` (tenant token)
 - `GET /v1/status` (tenant token)
+- `GET /v1/cache/{key}`, `HEAD /v1/cache/{key}`, `PUT /v1/cache/{key}` (tenant Bearer/Basic or per-job Basic token)
 - `POST /v1/workers/heartbeat`, `POST /v1/workers/verify-job-token` (worker token)
 
 Worker:
@@ -281,5 +319,5 @@ Worker:
 - **Tenant isolation:** every placement, status query, worker pool, ticket operation and SQLite lookup is scoped strictly to the authenticated tenant.
 - **OS-user isolation on workers:** run one worker process per tenant as that tenant's OS user. Nothing runs as root. Workspaces live under `<data_dir>/<tenant>/<workspace_hash>`.
 - **Directory ownership without following links:** clients and coordinators verify that a job directory is a real directory owned by the tenant's UID (using `lstat`) and reject symlinks and path traversal. Tar extraction rejects absolute paths, `..`, symlinks and non-regular files.
-- **Private network transport:** coordinator and workers bind to `127.0.0.1` by default and are intended to run over loopback, a VPN or a tailnet (TLS is optional in v1; terminate TLS in front if exposed across untrusted links).
+- **Private network transport and optional TLS:** coordinator and workers bind to `127.0.0.1` by default for loopback, VPN, or tailnet deployments, and support optional native `rustls` TLS (`tls_cert`, `tls_key`, `tls_ca_cert`).
 - **Synced secrets:** untracked files inside a workspace that are not excluded (such as a properties file with API keys) are synced to the chosen worker like any other file. Treat every worker configured for a tenant as equally trusted as the client machine for that tenant's files.

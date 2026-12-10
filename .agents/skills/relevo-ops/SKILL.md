@@ -44,6 +44,10 @@ Never pass plaintext tokens on a command line or commit them to git.
 ## Troubleshooting
 
 - Check coordinator and worker reachability without tokens: `curl http://<host>:<port>/health`.
+- Scrape aggregate Prometheus counters (no tenant names or secrets): `curl http://<host>:<port>/metrics`.
+- Enable the per-tenant Remote Build Cache by setting `cache_dir` and `max_cache_gb` in `coordinator.toml`, plus `enable_build_cache = true` (or `RELEVO_CACHE=1`) on workers and clients.
+- Enable native TLS by setting `tls_cert` and `tls_key` on coordinator/workers and `tls_ca_cert` on clients and workers.
+- Distribute Gradle test suites in parallel across workers: `relevo test --kind gradle --shards 2 --by module -- ./gradlew test --no-daemon`.
 - Inspect visible workers, active tickets, and recent placement decisions: `relevo status` (or `relevo status --json`).
 - Inspect full candidate evaluations and rejection reasons over the last N days: `GET /v1/placements?days=7` with the tenant Bearer token.
 - Bypass Gradle offloading temporarily: `RELEVO_DISABLE=1 ./gradlew ...` or `./gradlew ... -Prelevo.where=local`.
