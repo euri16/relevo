@@ -1,0 +1,377 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
+
+use tokio::process::Command;
+
+use relevo::config::{
+    CoordinatorConfig, CoordinatorWorkerConfig, PlacementPolicy, TenantConfig, WorkerConfig,
+};
+use relevo::coordinator::{CoordinatorState, start_server_with_state};
+use relevo::protocol::{PlacementsHistoryResponse, StatusResponse};
+use relevo::security::hash_token;
+use relevo::store::Store;
+use relevo::worker;
+
+fn relevo_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_relevo")
+}
+
+#[tokio::test]
+async fn end_to_end_two_tenants_streaming_fetch_exit_code_and_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    let alice_token = "alice-client-secret";
+    let bob_token = "bob-client-secret";
+    let alice_worker_token = "alice-worker-secret";
+    let bob_worker_token = "bob-worker-secret";
+
+    let coord_cfg = CoordinatorConfig {
+        db_path: tmp.path().join("coord.db"),
+        policy: PlacementPolicy::Fastest,
+        tenants: vec![
+            TenantConfig {
+                name: "alice".to_string(),
+                token_hash: hash_token(alice_token),
+                client_uid: None,
+            },
+            TenantConfig {
+                name: "bob".to_string(),
+                token_hash: hash_token(bob_token),
+                client_uid: None,
+            },
+        ],
+        workers: vec![
+            CoordinatorWorkerConfig {
+                name: "alice-remote".to_string(),
+                tenant: "alice".to_string(),
+                token_hash: hash_token(alice_worker_token),
+                speed: 0.4,
+                max_jobs: 2,
+                priority: 10,
+                last_resort: false,
+                kinds: Vec::new(),
+                max_job_mb: None,
+            },
+            CoordinatorWorkerConfig {
+                name: "bob-remote".to_string(),
+                tenant: "bob".to_string(),
+                token_hash: hash_token(bob_worker_token),
+                speed: 0.4,
+                max_jobs: 2,
+                priority: 10,
+                last_resort: false,
+                kinds: Vec::new(),
+                max_job_mb: None,
+            },
+        ],
+        ..Default::default()
+    };
+
+    let store = Store::open(&coord_cfg.db_path).unwrap();
+    let c_state = CoordinatorState::new(coord_cfg, store).unwrap();
+    let (c_addr, _c_handle) = start_server_with_state(c_state, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let coord_url = format!("http://{c_addr}");
+
+    // Start Alice's worker with custom tenant environment marker.
+    let mut alice_env = std::collections::HashMap::new();
+    alice_env.insert(
+        "WORKER_MARKER".to_string(),
+        "ran-on-alice-remote".to_string(),
+    );
+    let alice_w_cfg = WorkerConfig {
+        name: "alice-remote".to_string(),
+        tenant: "alice".to_string(),
+        coordinator_url: coord_url.clone(),
+        token: alice_worker_token.to_string(),
+        bind: "127.0.0.1:0".to_string(),
+        data_dir: tmp.path().join("worker-alice"),
+        job_env: alice_env,
+        ..Default::default()
+    };
+    let (aw_addr, aw_state, aw_handle) = worker::start_server(alice_w_cfg).await.unwrap();
+    aw_state
+        .send_heartbeat(&format!("http://{aw_addr}"))
+        .await
+        .unwrap();
+
+    // Start Bob's worker (second tenant).
+    let mut bob_env = std::collections::HashMap::new();
+    bob_env.insert("WORKER_MARKER".to_string(), "ran-on-bob-remote".to_string());
+    let bob_w_cfg = WorkerConfig {
+        name: "bob-remote".to_string(),
+        tenant: "bob".to_string(),
+        coordinator_url: coord_url.clone(),
+        token: bob_worker_token.to_string(),
+        bind: "127.0.0.1:0".to_string(),
+        data_dir: tmp.path().join("worker-bob"),
+        job_env: bob_env,
+        ..Default::default()
+    };
+    let (bw_addr, bw_state, _bw_handle) = worker::start_server(bob_w_cfg).await.unwrap();
+    bw_state
+        .send_heartbeat(&format!("http://{bw_addr}"))
+        .await
+        .unwrap();
+
+    // Create a fake build project directory for Alice.
+    let project_dir = tmp.path().join("alice-project");
+    fs::create_dir_all(project_dir.join("src")).unwrap();
+    fs::write(project_dir.join("src/input.txt"), "hello-from-source").unwrap();
+    let build_script = project_dir.join("build.sh");
+    fs::write(
+        &build_script,
+        r#"#!/bin/sh
+set -e
+echo "STDOUT_LINE: marker=${WORKER_MARKER:-local} input=$(cat src/input.txt)"
+echo "STDERR_LINE: building..." >&2
+mkdir -p out
+echo "artifact:${WORKER_MARKER:-local}:$(cat src/input.txt)" > out/result.txt
+if [ "${FAIL_CODE:-0}" != "0" ]; then
+  echo "failing with ${FAIL_CODE}" >&2
+  exit "${FAIL_CODE}"
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&build_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Run Alice's build via `relevo run` -> runs on alice-remote, streams stdout & stderr, fetches out/**.
+    let output = Command::new(relevo_bin())
+        .args([
+            "run",
+            "--dir",
+            project_dir.to_str().unwrap(),
+            "--fetch",
+            "out/**",
+            "--",
+            "./build.sh",
+        ])
+        .env("RELEVO_COORDINATOR_URL", &coord_url)
+        .env("RELEVO_TOKEN", alice_token)
+        .env("RELEVO_CLIENT_WORKER", "alice-laptop")
+        .output()
+        .await
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "expected success; stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("STDOUT_LINE: marker=ran-on-alice-remote input=hello-from-source"));
+    assert!(stderr.contains("[relevo] running on alice-remote"));
+    assert!(stderr.contains("STDERR_LINE: building..."));
+
+    let fetched = fs::read_to_string(project_dir.join("out/result.txt")).unwrap();
+    assert_eq!(
+        fetched.trim(),
+        "artifact:ran-on-alice-remote:hello-from-source"
+    );
+
+    // 2. Verify non-zero exit code propagation AND fetch on failure.
+    let output_fail = Command::new(relevo_bin())
+        .args([
+            "run",
+            "--dir",
+            project_dir.to_str().unwrap(),
+            "--fetch",
+            "out/**",
+            "--",
+            "sh",
+            "-c",
+            "FAIL_CODE=42 ./build.sh",
+        ])
+        .env("RELEVO_COORDINATOR_URL", &coord_url)
+        .env("RELEVO_TOKEN", alice_token)
+        .env("RELEVO_CLIENT_WORKER", "alice-laptop")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        output_fail.status.code(),
+        Some(42),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output_fail.stdout),
+        String::from_utf8_lossy(&output_fail.stderr)
+    );
+
+    // 3. Verify tenant isolation via `relevo status` and `/v1/placements?days=7`.
+    let bob_status_out = Command::new(relevo_bin())
+        .args(["status", "--json"])
+        .env("RELEVO_COORDINATOR_URL", &coord_url)
+        .env("RELEVO_TOKEN", bob_token)
+        .output()
+        .await
+        .unwrap();
+    assert!(bob_status_out.status.success());
+    let bob_status: StatusResponse = serde_json::from_slice(&bob_status_out.stdout).unwrap();
+    assert_eq!(bob_status.tenant, "bob");
+    assert_eq!(bob_status.workers.len(), 1);
+    assert_eq!(bob_status.workers[0].name, "bob-remote");
+    assert!(
+        bob_status.recent_placements.is_empty(),
+        "bob must never see alice's placements"
+    );
+
+    let http = reqwest::Client::new();
+    let alice_hist: PlacementsHistoryResponse = http
+        .get(format!("{coord_url}/v1/placements?days=7"))
+        .bearer_auth(alice_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice_hist.placements.len(), 2);
+    assert_eq!(alice_hist.placements[0].exit_code, Some(42));
+    assert_eq!(alice_hist.placements[1].exit_code, Some(0));
+
+    // 4. Kill Alice's remote worker while coordinator still thinks it is healthy ->
+    //    `relevo run` must fall back to local and still succeed!
+    aw_handle.abort();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let _ = fs::remove_file(project_dir.join("out/result.txt"));
+
+    let fallback_out = Command::new(relevo_bin())
+        .args([
+            "run",
+            "--dir",
+            project_dir.to_str().unwrap(),
+            "--fetch",
+            "out/**",
+            "--",
+            "./build.sh",
+        ])
+        .env("RELEVO_COORDINATOR_URL", &coord_url)
+        .env("RELEVO_TOKEN", alice_token)
+        .env("RELEVO_CLIENT_WORKER", "alice-laptop")
+        .output()
+        .await
+        .unwrap();
+
+    let fb_stdout = String::from_utf8_lossy(&fallback_out.stdout);
+    let fb_stderr = String::from_utf8_lossy(&fallback_out.stderr);
+    assert!(
+        fallback_out.status.success(),
+        "fallback should succeed locally; stdout={fb_stdout} stderr={fb_stderr}"
+    );
+    assert!(fb_stderr.contains("falling back to local"));
+    assert!(fb_stdout.contains("STDOUT_LINE: marker=local input=hello-from-source"));
+    let local_art = fs::read_to_string(project_dir.join("out/result.txt")).unwrap();
+    assert_eq!(local_art.trim(), "artifact:local:hello-from-source");
+}
+
+#[tokio::test]
+async fn admission_hook_rejection_routes_to_next_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tenant_tok = "t-secret";
+    let w1_tok = "w1-secret";
+    let w2_tok = "w2-secret";
+
+    // Hook that rejects all acquisitions.
+    let reject_hook = tmp.path().join("reject.sh");
+    fs::write(&reject_hook, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&reject_hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let coord_cfg = CoordinatorConfig {
+        db_path: tmp.path().join("coord-admit.db"),
+        policy: PlacementPolicy::Priority,
+        tenants: vec![TenantConfig {
+            name: "team".to_string(),
+            token_hash: hash_token(tenant_tok),
+            client_uid: None,
+        }],
+        workers: vec![
+            CoordinatorWorkerConfig {
+                name: "w-prio1".to_string(),
+                tenant: "team".to_string(),
+                token_hash: hash_token(w1_tok),
+                speed: 0.5,
+                max_jobs: 2,
+                priority: 1,
+                last_resort: false,
+                kinds: Vec::new(),
+                max_job_mb: None,
+            },
+            CoordinatorWorkerConfig {
+                name: "w-prio2".to_string(),
+                tenant: "team".to_string(),
+                token_hash: hash_token(w2_tok),
+                speed: 0.8,
+                max_jobs: 2,
+                priority: 2,
+                last_resort: false,
+                kinds: Vec::new(),
+                max_job_mb: None,
+            },
+        ],
+        ..Default::default()
+    };
+
+    let c_state = CoordinatorState::new(coord_cfg, Store::open_in_memory().unwrap()).unwrap();
+    let (c_addr, _) = start_server_with_state(c_state, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let coord_url = format!("http://{c_addr}");
+
+    let w1_cfg = WorkerConfig {
+        name: "w-prio1".to_string(),
+        tenant: "team".to_string(),
+        coordinator_url: coord_url.clone(),
+        token: w1_tok.to_string(),
+        bind: "127.0.0.1:0".to_string(),
+        data_dir: tmp.path().join("w1"),
+        admission_hook: Some(reject_hook.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let (w1_addr, w1_state, _) = worker::start_server(w1_cfg).await.unwrap();
+    w1_state
+        .send_heartbeat(&format!("http://{w1_addr}"))
+        .await
+        .unwrap();
+
+    let w2_cfg = WorkerConfig {
+        name: "w-prio2".to_string(),
+        tenant: "team".to_string(),
+        coordinator_url: coord_url.clone(),
+        token: w2_tok.to_string(),
+        bind: "127.0.0.1:0".to_string(),
+        data_dir: tmp.path().join("w2"),
+        ..Default::default()
+    };
+    let (w2_addr, w2_state, _) = worker::start_server(w2_cfg).await.unwrap();
+    w2_state
+        .send_heartbeat(&format!("http://{w2_addr}"))
+        .await
+        .unwrap();
+
+    let workdir = tmp.path().join("proj");
+    fs::create_dir_all(&workdir).unwrap();
+    let out = Command::new(relevo_bin())
+        .args([
+            "run",
+            "--dir",
+            workdir.to_str().unwrap(),
+            "--",
+            "echo",
+            "ok",
+        ])
+        .env("RELEVO_COORDINATOR_URL", &coord_url)
+        .env("RELEVO_TOKEN", tenant_tok)
+        .env("RELEVO_CLIENT_WORKER", "client")
+        .output()
+        .await
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr={stderr}");
+    assert!(
+        stderr.contains("[relevo] running on w-prio2"),
+        "expected w-prio2 after w-prio1 admission hook rejected; got stderr={stderr}"
+    );
+}

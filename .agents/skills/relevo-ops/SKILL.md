@@ -1,0 +1,50 @@
+---
+name: relevo-ops
+description: >-
+  Configure, operate, and troubleshoot relevo coordinators, per-tenant workers,
+  token hashes, memory sources, admission hooks, and Gradle clients.
+---
+
+# relevo operations runbook
+
+## Token management
+
+Never pass plaintext tokens on a command line or commit them to git.
+
+1. Generate random tokens (32 bytes hex) and hash them via stdin:
+   ```sh
+   printf '%s' "$TOKEN" | relevo hash-token
+   ```
+2. Put only the `blake3:...` hashes in `coordinator.toml` (`[[tenants]]` and `[[workers]]`).
+3. Supply plaintext tokens to workers via `RELEVO_WORKER_TOKEN` and to clients via `RELEVO_TOKEN` or a `0600` `~/.config/relevo/client.toml`.
+
+## Worker isolation and memory limits
+
+- Run one `relevo worker` process per tenant as that tenant's own OS user (never as root).
+- Bind coordinator and workers to loopback or a private tailnet/VPN interface. Set `advertise_url` on each worker to the URL reachable by both clients and coordinator.
+- Combine multiple memory sources in `worker.toml` when running inside a VM, cgroup, or shared host; the lowest reported free MB wins:
+  ```toml
+  memory_sources = [
+    "machine",
+    { kind = "cgroup", path = "/sys/fs/cgroup/user.slice/user-1000.slice" },
+    { kind = "command", command = ["/usr/local/bin/host-free-mb"] },
+  ]
+  ```
+- If the host uses an external memory broker, set `admission_hook` to a script implementing:
+  - `hook acquire <mb> <label>` (prints a lease handle on stdout, exits 0 if granted)
+  - `hook renew <handle>` (called every 20 s)
+  - `hook release <handle>` (called on completion, cancel, or ticket expiry)
+
+## Policy tuning
+
+- Use `policy = "fastest"` to minimize finish time across equivalent workers.
+- Use `policy = "priority"` when cheaper/dedicated build boxes should fill first (`priority = 10`, `20`, ...) and a primary machine should only accept overflow (`last_resort = true`).
+- Use `kinds = ["gradle"]` and `max_job_mb = 4096` on smaller workers to keep heavy builds off them.
+
+## Troubleshooting
+
+- Check coordinator and worker reachability without tokens: `curl http://<host>:<port>/health`.
+- Inspect visible workers, active tickets, and recent placement decisions: `relevo status` (or `relevo status --json`).
+- Inspect full candidate evaluations and rejection reasons over the last N days: `GET /v1/placements?days=7` with the tenant Bearer token.
+- Bypass Gradle offloading temporarily: `RELEVO_DISABLE=1 ./gradlew ...` or `./gradlew ... -Prelevo.where=local`.
+- All coordinator and worker logs are JSON lines on stderr; increase verbosity with `RUST_LOG=relevo=debug`.

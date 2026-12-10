@@ -1,0 +1,285 @@
+# relevo
+
+relevo runs each build on the machine that will finish it first. A client asks a coordinator where a job should run. The coordinator weighs each worker's free memory, load, configured speed, warm workspaces and measured history, then picks one worker: the client's own machine or another one. When a remote worker is chosen, relevo syncs the working tree there, runs the command, streams stdout and stderr back live, fetches the build outputs and exits with the command's exit code.
+
+Gradle works transparently through a small init script in `~/.gradle/init.d/relevo.gradle`, with no changes to project build files. Any other CLI build tool (Kotlin/kotlinc, Amper, Cargo, Bazel, Maven, Make) works through `relevo run`.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Client["Client (relevo run / ./gradlew)"]
+    Coord["Coordinator (HTTP + SQLite)"]
+    WLocal["Local Worker (tenant OS user)"]
+    WRemote1["Remote Worker A (tenant OS user)"]
+    WRemote2["Remote Worker B (tenant OS user)"]
+
+    WLocal -- "Heartbeat every 5 s (free MB, load, warm ws, daemons)" --> Coord
+    WRemote1 -- "Heartbeat every 5 s" --> Coord
+    WRemote2 -- "Heartbeat every 5 s" --> Coord
+
+    Client -- "1. POST /v1/placements (tenant token)" --> Coord
+    Coord -- "2. ticket + worker URL + per-job token" --> Client
+    Client -- "3. BLAKE3 manifest + zstd tar sync + NDJSON stream + fetch" --> WRemote1
+    Client -- "4. Renew every 20 s / DELETE with exit, secs, peak MB" --> Coord
+```
+
+Each tenant has its own token, worker pool, SQLite history and OS-user worker processes. One coordinator serves multiple tenants without sharing workspaces, caches or placement history across them.
+
+## How relevo differs from Mirakle and Mainframer
+
+[Mirakle](https://github.com/skrugly/mirakle) and [Mainframer](https://github.com/buildfoundation/mainframer) have not been maintained since 2023, and both assume one fixed remote build host reached over SSH and rsync:
+
+| Feature | Mirakle / Mainframer | relevo |
+|---|---|---|
+| Target selection | One fixed remote host | Dynamic across all healthy workers, including local |
+| Placement policies | None | `fastest` (lowest expected finish time) or `priority` (ordered tiers + `last_resort`) |
+| Learning | None | SQLite EWMA per job key (warm/cold duration, cold penalty, peak MB, upload time) |
+| Memory accounting | None | Multiple sources per worker (lowest wins), plus optional external admission hook |
+| Transport | SSH + rsync | HTTP service mode with ephemeral per-job tokens, BLAKE3 manifests and zstd tar |
+| Multi-tenancy | Single user | Strict per-tenant tokens, worker pools, SQLite isolation and OS-user workers |
+| Gradle 8 and 9 + CC | Broken in Gradle 9 (`setSettingsFile`/`setBuildFile` removed) | Tested on Gradle 8.14.2 and 9.0.0 with `--configuration-cache` |
+| Failure mode | Fails the build | Falls back to local on any failure before the remote command starts |
+
+## Placement policies
+
+For every healthy candidate worker `w`, the coordinator estimates:
+
+```text
+finish(w) = wait(w) + upload(w) + duration(w) * contention(w)
+```
+
+- `duration(w)`: EWMA of measured durations for `(kind, repo, tasks)` on `w`, tracked separately for warm and cold runs (warm requires the workspace on `w`, plus a live daemon for daemon kinds like Gradle). Without history on `w`, scales the client worker's duration by `speed[w]`, or falls back to the kind default.
+- `wait(w)`: `0` when `expected_peak_mb + memory_margin_mb` fits now and active jobs are below `max_jobs[w]`; otherwise simulated wait until running jobs free enough memory and slots.
+- `upload(w)`: `0` for the client's own worker; otherwise EWMA of earlier syncs of that workspace to `w`, or a first-run size estimate.
+- `contention(w)`: `1 + alpha * running_jobs(w) / cores(w)`.
+
+```mermaid
+flowchart TD
+    Start["POST /v1/placements"] --> CheckLocal{"local_only pattern,<br/>RELEVO_WHERE=local,<br/>or no other healthy worker?"}
+    CheckLocal -- Yes --> Local["Run on client_worker"]
+    CheckLocal -- No --> Filter["Filter by healthy, kinds,<br/>max_job_mb, and total capacity"]
+    Filter --> Policy{"Coordinator policy"}
+
+    Policy -- "fastest" --> Fastest["Pick lowest finish(w)<br/>(honour last_resort if others free;<br/>tie goes to client_worker)"]
+    Policy -- "priority" --> PrioNow{"Any non-last_resort worker<br/>free now?"}
+    PrioNow -- Yes --> Tier0["Lowest priority,<br/>then lowest finish(w)"]
+    PrioNow -- No --> LrNow{"Any last_resort worker<br/>free now?"}
+    LrNow -- Yes --> Tier1["Pick last_resort worker<br/>(lowest priority, then finish)"]
+    LrNow -- No --> Tier2["Wait for shortest wait(w)<br/>(tie: non-last_resort, then priority)"]
+
+    Fastest --> Admit{"Worker has<br/>admission hook?"}
+    Tier0 --> Admit
+    Tier1 --> Admit
+    Tier2 --> Admit
+    Admit -- No --> Done["Issue ticket + job_token"]
+    Admit -- Yes --> Hook["POST /v1/admit -> hook acquire"]
+    Hook -- Admitted --> Done
+    Hook -- Rejected/Timeout --> Next["Try next ranked worker<br/>or fall back to local"]
+```
+
+## Sync, streaming and fetch lifecycle
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as Coordinator
+    participant W as Remote Worker
+
+    C->>S: POST /v1/placements (tenant token)
+    S-->>C: worker, ticket, worker_url, job_token
+    C->>W: POST /v1/workspaces/{hash}/manifest (job_token)
+    W->>S: POST /v1/workers/verify-job-token (cached)
+    W-->>C: needed[], deleted count
+    opt needed is non-empty
+        C->>W: POST /v1/workspaces/{hash}/upload (zstd tar)
+        W-->>C: extracted count
+    end
+    C->>W: POST /v1/jobs (command + env)
+    loop Every 20 s
+        C->>S: POST /v1/tickets/{id}/renew
+    end
+    W-->>C: NDJSON stream (started, stdout, stderr, exit + peak_mb)
+    Note over C,W: On disconnect, client can reattach via GET /v1/jobs/{id}/follow?since=seq<br/>Worker cancels orphaned jobs after 30 s
+    C->>W: POST /v1/workspaces/{hash}/fetch-manifest + fetch-download
+    W-->>C: zstd tar of build outputs / reports / test results
+    C->>S: DELETE /v1/tickets/{id} (exit, seconds, peak_mb)
+```
+
+If any step fails before the `started` event arrives from the worker, the client cancels the ticket and runs the command locally.
+
+## Build
+
+Requires Rust 1.93 or newer:
+
+```sh
+cargo build --release
+```
+
+The single binary is at `target/release/relevo`.
+
+## Quickstart: one coordinator and two workers
+
+This example runs one coordinator and two workers for one tenant (`dev`) on a private network (or localhost for testing). Never pass tokens on the command line; pipe them on stdin to `relevo hash-token` or provide them via environment variables and `0600` config files.
+
+### 1. Generate tokens and hashes
+
+```sh
+TENANT_TOKEN=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+LOCAL_WORKER_TOKEN=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+REMOTE_WORKER_TOKEN=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+
+printf '%s' "$TENANT_TOKEN" | relevo hash-token
+printf '%s' "$LOCAL_WORKER_TOKEN" | relevo hash-token
+printf '%s' "$REMOTE_WORKER_TOKEN" | relevo hash-token
+```
+
+### 2. Configure and start the coordinator
+
+Copy [examples/coordinator.toml](examples/coordinator.toml), fill in the three `blake3:...` hashes, and choose `policy = "fastest"` or `policy = "priority"`:
+
+```sh
+relevo coordinator --config coordinator.toml
+```
+
+Check health (no token required):
+
+```sh
+curl http://127.0.0.1:7420/health
+```
+
+### 3. Configure and start two workers
+
+Run one worker on the remote build machine and one on the client machine (both as the tenant's own OS user, never as root). Copy [examples/worker.toml](examples/worker.toml) for each host:
+
+```sh
+RELEVO_WORKER_TOKEN="$LOCAL_WORKER_TOKEN" relevo worker --config worker-local.toml
+RELEVO_WORKER_TOKEN="$REMOTE_WORKER_TOKEN" relevo worker --config worker-remote.toml
+```
+
+Each worker reports free memory (taking the lowest across one or more configured sources: `machine`, `cgroup`, `container`, or an external command printing megabytes), cores, load, warm workspaces and live build daemons every 5 seconds.
+
+### 4. Configure the client and run a job
+
+Copy [examples/client.toml](examples/client.toml) to `~/.config/relevo/client.toml` (mode `0600`) or pass `--config` / environment variables:
+
+```sh
+export RELEVO_COORDINATOR_URL=http://127.0.0.1:7420
+export RELEVO_TOKEN="$TENANT_TOKEN"
+export RELEVO_CLIENT_WORKER=workstation
+
+relevo status
+relevo run --fetch "out/**" -- ./build.sh
+```
+
+Force a specific target for one run with `RELEVO_WHERE=local` or `RELEVO_WHERE=builder-1`.
+
+## Gradle setup
+
+Install the init script once:
+
+```sh
+mkdir -p ~/.gradle/init.d
+relevo gradle-init > ~/.gradle/init.d/relevo.gradle
+```
+
+Then run `./gradlew` as usual:
+
+```sh
+./gradlew :app:assembleDebug --configuration-cache
+```
+
+relevo prints one line to stderr showing where the build ran (`[relevo] running on builder-1 (...)` or `[relevo] running locally on workstation (...)`), streams the build output and fetches `**/build/outputs/**`, `**/build/reports/**` and `**/build/test-results/**`.
+
+### How `relevo.gradle` works with Gradle 8, Gradle 9 and the configuration cache
+
+```mermaid
+flowchart TD
+    Invoke["./gradlew tasks --configuration-cache"] --> Init["init.d/relevo.gradle<br/>(before settings.gradle, buildSrc, includeBuild)"]
+    Init --> VS["ValueSource: relevo place --kind gradle --prepare"]
+    VS --> Check{"Placement result?"}
+
+    Check -- "Local or fallback<br/>(returns 'local')" --> Service["Register AutoCloseable BuildService<br/>(BuildServiceParameters.None)"]
+    Service --> LocalRun["Gradle runs project locally"]
+    LocalRun --> Close["BuildService.close() finishes ticket<br/>(reuses CC on next local hit)"]
+
+    Check -- "Remote + upload OK<br/>(returns 'remote:ticket')" --> Stub["Create temp stub dir<br/>(settings.gradle + RelevoRemoteRunTask)"]
+    Stub --> Redirect["StartParameter.setCurrentDir/setProjectDir(stubDir)<br/>setTaskNames(['relevoRemoteRun'])<br/>setExcludedTaskNames([])"]
+    Redirect --> RemoteRun["RelevoRemoteRunTask runs<br/>relevo run --ticket ID --skip-upload -- ./gradlew ..."]
+    RemoteRun --> Cleanup["Stream stdout/stderr, fetch outputs,<br/>delete temp stub dir"]
+```
+
+Useful Gradle controls:
+- `-Prelevo.where=local` or `-Prelevo.where=<worker>` overrides placement for one invocation.
+- `RELEVO_DISABLE=1` bypasses `relevo.gradle` completely.
+- `RELEVO_BIN=/path/to/relevo` sets the binary path if `relevo` is not on `PATH`.
+- Tasks matching `local_only` (`install*`, `uninstall*`, `connected*`, `device*`, `run`, `bootRun`) always stay local.
+
+Full lifecycle notes are in [docs/design.md](docs/design.md).
+
+## Running other toolchains (Kotlin, Amper, Cargo, Bazel)
+
+`relevo run` is build-tool-agnostic and avoids any local JVM startup overhead when you do not invoke Gradle:
+
+```sh
+# Direct Kotlin compiler invocation
+relevo run --kind kotlin --fetch "build/**" -- kotlinc src -include-runtime -d build/app.jar
+
+# Amper, Cargo, or custom scripts
+relevo run --kind cargo --fetch "target/release/**" -- cargo build --release
+```
+
+Define custom `[kinds.<name>]` sections in `coordinator.toml` and `client.toml` to configure `default_peak_mb`, `excludes`, `fetch` globs and `local_only` patterns per toolchain.
+
+## Subcommands, configuration and API
+
+### Subcommands
+
+| Subcommand | Purpose |
+|---|---|
+| `relevo coordinator` | Run the HTTP coordinator and SQLite placement store |
+| `relevo worker` | Run a per-tenant worker daemon |
+| `relevo run [--kind K] [--fetch GLOB]... -- <cmd>` | Place, sync, run, stream output, fetch results and exit with the command's code |
+| `relevo place [--kind K] [--dir DIR] [--prepare] [--json] -- <args>` | Request a placement (with `--prepare`, also verifies worker health and uploads files) |
+| `relevo gradle-init` | Print `relevo.gradle` for `~/.gradle/init.d/` |
+| `relevo status [--json]` | Show workers, active tickets and recent placements for the caller's tenant |
+| `relevo ticket renew\|finish` | Renew or close an existing placement ticket |
+| `relevo hash-token` | Read a token from stdin and print its `blake3:` hash |
+
+### Environment overrides
+
+| Variable | Component | Purpose |
+|---|---|---|
+| `RELEVO_COORDINATOR_BIND`, `RELEVO_DB_PATH`, `RELEVO_POLICY` | Coordinator | Bind address, SQLite path, `fastest` or `priority` |
+| `RELEVO_ALPHA`, `RELEVO_EWMA_ALPHA`, `RELEVO_MEMORY_MARGIN_MB` | Coordinator | Contention factor, EWMA weight, memory safety margin |
+| `RELEVO_WORKER_NAME`, `RELEVO_TENANT`, `RELEVO_WORKER_TOKEN` | Worker | Identity and worker authentication token |
+| `RELEVO_WORKER_BIND`, `RELEVO_WORKER_ADVERTISE_URL`, `RELEVO_WORKER_DATA_DIR` | Worker | Listen address, advertised URL, workspace storage root |
+| `RELEVO_MEMORY_SOURCES`, `RELEVO_MEMORY_COMMAND`, `RELEVO_CGROUP_PATH` | Worker | Free memory sources (lowest wins) |
+| `RELEVO_ADMISSION_HOOK`, `RELEVO_MAX_JOBS`, `RELEVO_WORKSPACE_TTL_DAYS`, `RELEVO_MIN_FREE_GB` | Worker | External memory broker hook, concurrency and cleanup limits |
+| `RELEVO_COORDINATOR_URL`, `RELEVO_TOKEN`, `RELEVO_CLIENT_WORKER` | Client | Coordinator URL, tenant token and local worker name |
+| `RELEVO_WHERE`, `RELEVO_CONFIG`, `RELEVO_BIN`, `RELEVO_DISABLE` | Client / Gradle | Placement override, config file path, binary path, disable init script |
+
+### HTTP API
+
+Coordinator:
+- `GET /health` (unauthenticated)
+- `POST /v1/placements`, `GET /v1/placements?days=N` (tenant token)
+- `GET /v1/tickets/{id}`, `POST /v1/tickets/{id}/renew`, `DELETE /v1/tickets/{id}` (tenant token)
+- `GET /v1/status` (tenant token)
+- `POST /v1/workers/heartbeat`, `POST /v1/workers/verify-job-token` (worker token)
+
+Worker:
+- `GET /health` (unauthenticated)
+- `POST /v1/workspaces/{hash}/manifest`, `POST /v1/workspaces/{hash}/upload` (per-job token)
+- `POST /v1/workspaces/{hash}/fetch-manifest`, `POST /v1/workspaces/{hash}/fetch-download` (per-job token)
+- `POST /v1/jobs`, `GET /v1/jobs/{id}/follow?since={seq}`, `DELETE /v1/jobs/{id}` (per-job token)
+- `POST /v1/admit`, `DELETE /v1/admit/{ticket_id}` (ephemeral worker admission token)
+
+## Security model
+
+- **Hashed tokens only:** the coordinator stores only `blake3:` hashes of tenant and worker tokens and verifies them in constant time. Ephemeral per-job tokens are created per placement and validated by workers against the coordinator.
+- **Tenant isolation:** every placement, status query, worker pool, ticket operation and SQLite lookup is scoped strictly to the authenticated tenant.
+- **OS-user isolation on workers:** run one worker process per tenant as that tenant's OS user. Nothing runs as root. Workspaces live under `<data_dir>/<tenant>/<workspace_hash>`.
+- **Directory ownership without following links:** clients and coordinators verify that a job directory is a real directory owned by the tenant's UID (using `lstat`) and reject symlinks and path traversal. Tar extraction rejects absolute paths, `..`, symlinks and non-regular files.
+- **Private network transport:** coordinator and workers bind to `127.0.0.1` by default and are intended to run over loopback, a VPN or a tailnet (TLS is optional in v1; terminate TLS in front if exposed across untrusted links).
+- **Synced secrets:** untracked files inside a workspace that are not excluded (such as a properties file with API keys) are synced to the chosen worker like any other file. Treat every worker configured for a tenant as equally trusted as the client machine for that tenant's files.

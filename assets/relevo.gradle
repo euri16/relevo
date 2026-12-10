@@ -1,0 +1,353 @@
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+import org.gradle.api.GradleException
+import org.gradle.api.configuration.BuildFeatures
+import org.gradle.api.provider.ListProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.provider.ProviderFactory
+import org.gradle.api.provider.ValueSource
+import org.gradle.api.provider.ValueSourceParameters
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
+import org.gradle.build.event.BuildEventsListenerRegistry
+import org.gradle.tooling.events.FailureResult
+import org.gradle.tooling.events.FinishEvent
+import org.gradle.tooling.events.OperationCompletionListener
+
+import java.nio.file.Files
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+// Apply only to the root build and avoid recursion when already inside relevo.
+if (gradle.parent != null) {
+    return
+}
+if (System.getenv('RELEVO_ACTIVE') == '1' || System.getenv('RELEVO_DISABLE') == '1') {
+    return
+}
+
+// Holds ephemeral in-memory state for the active build only (never serialized into
+// BuildServiceParameters or the Gradle configuration cache).
+class RelevoEphemeralState {
+    static final AtomicReference<Map<String, Object>> LAST_PLACEMENT = new AtomicReference<>(null)
+    static final AtomicReference<Map<String, Object>> ACTIVE_LOCAL_LEASE = new AtomicReference<>(null)
+    static final AtomicReference<ScheduledExecutorService> RENEWER = new AtomicReference<>(null)
+
+    static void startLocalLease(String relevoBin, String ticketId, long startNanos) {
+        stopLocalLease(0)
+        ACTIVE_LOCAL_LEASE.set([bin: relevoBin, ticket: ticketId, startNanos: startNanos])
+        ScheduledExecutorService sched = Executors.newSingleThreadScheduledExecutor { Runnable r ->
+            Thread t = new Thread(r, 'relevo-ticket-renew')
+            t.setDaemon(true)
+            return t
+        }
+        RENEWER.set(sched)
+        sched.scheduleAtFixedRate({
+            try {
+                new ProcessBuilder(relevoBin, 'ticket', 'renew', ticketId)
+                    .redirectErrorStream(true)
+                    .start()
+                    .waitFor(10, TimeUnit.SECONDS)
+            } catch (Throwable ignored) {
+                // Best-effort renewal.
+            }
+        }, 20L, 20L, TimeUnit.SECONDS)
+    }
+
+    static void stopLocalLease(int exitCode) {
+        ScheduledExecutorService sched = RENEWER.getAndSet(null)
+        if (sched != null) {
+            sched.shutdownNow()
+        }
+        Map<String, Object> state = ACTIVE_LOCAL_LEASE.getAndSet(null)
+        if (state == null) {
+            return
+        }
+        String bin = state.bin as String
+        String ticket = state.ticket as String
+        long startNanos = state.startNanos as long
+        double seconds = Math.max(0.01d, (System.nanoTime() - startNanos) / 1_000_000_000.0d)
+        Runtime rt = Runtime.getRuntime()
+        long usedMb = Math.max(1L, (long) ((rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)))
+        try {
+            new ProcessBuilder(
+                bin, 'ticket', 'finish', ticket,
+                '--exit', String.valueOf(exitCode),
+                '--seconds', String.format(Locale.US, '%.3f', seconds),
+                '--peak-mb', String.valueOf(usedMb)
+            )
+                .redirectErrorStream(true)
+                .start()
+                .waitFor(10, TimeUnit.SECONDS)
+        } catch (Throwable ignored) {
+            // Never fail a completed build because reporting failed.
+        }
+    }
+}
+
+interface RelevoPlaceParameters extends ValueSourceParameters {
+    Property<String> getRelevoBin()
+    Property<String> getProjectRoot()
+    ListProperty<String> getGradleArgs()
+}
+
+// ValueSource allows calling `relevo place --prepare` during configuration time in
+// Gradle 8 and 9 with --configuration-cache enabled. Returning a stable "local" key for
+// local placements preserves configuration cache reuse; returning "remote:<ticket>"
+// forces configuration so the init script can redirect StartParameter to the stub dir.
+abstract class RelevoPlaceValueSource implements ValueSource<String, RelevoPlaceParameters> {
+    @Override
+    String obtain() {
+        String bin = parameters.relevoBin.get()
+        String root = parameters.projectRoot.get()
+        List<String> args = parameters.gradleArgs.get()
+        long startNanos = System.nanoTime()
+
+        List<String> placeCmd = [
+            bin, 'place',
+            '--kind', 'gradle',
+            '--dir', root,
+            '--prepare',
+            '--json',
+            '--'
+        ]
+        placeCmd.addAll(args)
+
+        Map<String, Object> placement = null
+        try {
+            ProcessBuilder pb = new ProcessBuilder(placeCmd)
+            pb.directory(new File(root))
+            Process proc = pb.start()
+            String stdoutText = proc.inputStream.getText('UTF-8')
+            String stderrText = proc.errorStream.getText('UTF-8')
+            int code = proc.waitFor()
+            if (code == 0 && stdoutText != null && !stdoutText.trim().isEmpty()) {
+                placement = new JsonSlurper().parseText(stdoutText.trim()) as Map<String, Object>
+            } else if (stderrText != null && !stderrText.trim().isEmpty()) {
+                System.err.println("[relevo] placement failed; running locally: ${stderrText.trim()}")
+            }
+        } catch (Throwable t) {
+            System.err.println("[relevo] unable to invoke '${bin}'; running locally (${t.message})")
+        }
+
+        if (placement == null) {
+            RelevoEphemeralState.LAST_PLACEMENT.set(null)
+            return 'local'
+        }
+
+        placement.startNanos = startNanos
+        RelevoEphemeralState.LAST_PLACEMENT.set(placement)
+
+        boolean isLocal = Boolean.TRUE.equals(placement.local) || !Boolean.TRUE.equals(placement.prepared)
+        String workerName = (placement.worker ?: 'local') as String
+        String reason = (placement.reason ?: '') as String
+        String ticketId = placement.ticket as String
+
+        if (isLocal) {
+            System.err.println("[relevo] running locally on ${workerName} (${reason})")
+            if (ticketId != null && !ticketId.isEmpty()) {
+                RelevoEphemeralState.startLocalLease(bin, ticketId, startNanos)
+            }
+            return 'local'
+        }
+
+        return "remote:${ticketId ?: ''}"
+    }
+}
+
+abstract class RelevoLocalLeaseService
+    implements BuildService<BuildServiceParameters.None>, OperationCompletionListener, AutoCloseable {
+
+    private final AtomicBoolean anyFailure = new AtomicBoolean(false)
+
+    @Override
+    void onFinish(FinishEvent event) {
+        if (event.result instanceof FailureResult) {
+            anyFailure.set(true)
+        }
+    }
+
+    @Override
+    void close() {
+        RelevoEphemeralState.stopLocalLease(anyFailure.get() ? 1 : 0)
+    }
+}
+
+def relevoBin = System.getenv('RELEVO_BIN') ?: 'relevo'
+def sp = gradle.startParameter
+File origRoot = sp.projectDir ?: sp.currentDir
+
+// Reconstruct Gradle CLI arguments from StartParameter without calling deprecated getters.
+List<String> gradleArgs = []
+gradleArgs.addAll(sp.taskNames)
+sp.excludedTaskNames.each { String t ->
+    gradleArgs.add('-x')
+    gradleArgs.add(t)
+}
+sp.projectProperties.each { String k, String v ->
+    gradleArgs.add("-P${k}=${v}".toString())
+}
+sp.systemPropertiesArgs.each { String k, String v ->
+    if (v != null && !v.isEmpty()) {
+        gradleArgs.add("-D${k}=${v}".toString())
+    }
+}
+if (sp.isRerunTasks()) gradleArgs.add('--rerun-tasks')
+if (sp.isOffline()) gradleArgs.add('--offline')
+if (sp.isContinueOnFailure()) gradleArgs.add('--continue')
+if (sp.isRefreshDependencies()) gradleArgs.add('--refresh-dependencies')
+if (sp.isBuildCacheEnabled()) gradleArgs.add('--build-cache')
+if (sp.isParallelProjectExecutionEnabled()) gradleArgs.add('--parallel')
+switch (sp.logLevel.toString()) {
+    case 'DEBUG': gradleArgs.add('--debug'); break
+    case 'INFO': gradleArgs.add('--info'); break
+    case 'WARN': gradleArgs.add('--warn'); break
+    case 'QUIET': gradleArgs.add('--quiet'); break
+}
+switch (sp.showStacktrace.toString()) {
+    case 'ALWAYS': gradleArgs.add('--stacktrace'); break
+    case 'ALWAYS_FULL': gradleArgs.add('--full-stacktrace'); break
+}
+// Forward --configuration-cache cleanly via BuildFeatures (Gradle 8.5+ and 9+).
+try {
+    def features = gradle.services.get(BuildFeatures)
+    def ccReq = features.configurationCache.requested.getOrNull()
+    if (ccReq == Boolean.TRUE) {
+        gradleArgs.add('--configuration-cache')
+    } else if (ccReq == Boolean.FALSE) {
+        gradleArgs.add('--no-configuration-cache')
+    }
+} catch (Throwable ignored) {
+}
+
+// Run placement (and remote health check + upload when remote) via ValueSource before
+// touching StartParameter, so any failure falls back locally and CC stays clean.
+String decision
+try {
+    ProviderFactory providers = gradle.services.get(ProviderFactory)
+    decision = providers.of(RelevoPlaceValueSource) { spec ->
+        spec.parameters.relevoBin.set(relevoBin)
+        spec.parameters.projectRoot.set(origRoot.absolutePath)
+        spec.parameters.gradleArgs.set(gradleArgs)
+    }.get()
+} catch (Throwable t) {
+    System.err.println("[relevo] placement failed; running locally (${t.message})")
+    return
+}
+
+Map<String, Object> placement = RelevoEphemeralState.LAST_PLACEMENT.getAndSet(null)
+
+if (decision == 'local' || placement == null) {
+    // Register AutoCloseable BuildService with BuildServiceParameters.None so it closes
+    // cleanly in Gradle 7, 8, and 9 with configuration cache enabled.
+    def provider = gradle.sharedServices.registerIfAbsent(
+        'relevoLocalLease',
+        RelevoLocalLeaseService
+    ) {}
+    try {
+        def events = gradle.services.get(BuildEventsListenerRegistry)
+        events.onTaskCompletion(provider)
+    } catch (Throwable ignored) {
+    }
+    provider.get()
+    return
+}
+
+// Remote placement succeeded and workspace upload is already complete.
+// Redirect StartParameter to a temporary stub project that executes `relevo run --ticket <id>`.
+String workerName = (placement.worker ?: 'remote') as String
+String reason = (placement.reason ?: '') as String
+String ticketId = placement.ticket as String
+System.err.println("[relevo] running on ${workerName} (${reason})")
+
+File stubDir = Files.createTempDirectory('relevo-gradle-stub-').toFile()
+File gradlewFile = new File(origRoot, 'gradlew')
+String gradleExe = (gradlewFile.exists() && gradlewFile.canExecute()) ? './gradlew' : 'gradle'
+
+List<String> remoteCmd = [gradleExe]
+remoteCmd.addAll(gradleArgs)
+
+File specFile = new File(stubDir, 'relevo-job.json')
+specFile.setText(JsonOutput.toJson([
+    bin: relevoBin,
+    dir: origRoot.absolutePath,
+    ticket: ticketId,
+    cmd: remoteCmd
+]), 'UTF-8')
+
+new File(stubDir, 'settings.gradle').setText("rootProject.name = 'relevo-stub'\n", 'UTF-8')
+new File(stubDir, 'build.gradle').setText('''
+import groovy.json.JsonSlurper
+import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.TaskAction
+
+abstract class RelevoRemoteRunTask extends DefaultTask {
+    @Input
+    abstract Property<String> getStubDirPath()
+
+    @TaskAction
+    void executeRemote() {
+        File stubDir = new File(stubDirPath.get())
+        File specFile = new File(stubDir, 'relevo-job.json')
+        Map<String, Object> spec = new JsonSlurper().parseText(specFile.getText('UTF-8')) as Map<String, Object>
+        List<String> fullCmd = [
+            spec.bin as String,
+            'run',
+            '--kind', 'gradle',
+            '--dir', spec.dir as String,
+            '--ticket', spec.ticket as String,
+            '--skip-upload',
+            '--quiet-banner',
+            '--'
+        ]
+        fullCmd.addAll(spec.cmd as List<String>)
+        int exitCode
+        try {
+            Process proc = new ProcessBuilder(fullCmd)
+                .directory(new File(spec.dir as String))
+                .start()
+            Thread outPump = new Thread({
+                byte[] buf = new byte[4096]
+                int n
+                while ((n = proc.inputStream.read(buf)) != -1) {
+                    System.out.write(buf, 0, n)
+                    System.out.flush()
+                }
+            }, 'relevo-stdout-pump')
+            Thread errPump = new Thread({
+                byte[] buf = new byte[4096]
+                int n
+                while ((n = proc.errorStream.read(buf)) != -1) {
+                    System.err.write(buf, 0, n)
+                    System.err.flush()
+                }
+            }, 'relevo-stderr-pump')
+            outPump.start()
+            errPump.start()
+            exitCode = proc.waitFor()
+            outPump.join()
+            errPump.join()
+        } finally {
+            stubDir.deleteDir()
+        }
+        if (exitCode != 0) {
+            throw new GradleException("Remote build failed with exit code ${exitCode}")
+        }
+    }
+}
+
+tasks.register('relevoRemoteRun', RelevoRemoteRunTask) {
+    stubDirPath.set(layout.projectDirectory.asFile.absolutePath)
+}
+''', 'UTF-8')
+
+sp.setCurrentDir(stubDir)
+sp.setProjectDir(stubDir)
+sp.setTaskNames(['relevoRemoteRun'])
+sp.setExcludedTaskNames([])

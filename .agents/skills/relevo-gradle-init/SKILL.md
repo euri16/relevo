@@ -1,0 +1,37 @@
+---
+name: relevo-gradle-init
+description: >-
+  Maintain assets/relevo.gradle and tests/gradle_integration.rs for Gradle 7, 8,
+  and 9 with --configuration-cache and isolated projects enabled.
+---
+
+# relevo Gradle init script guide
+
+## Key files
+
+- `assets/relevo.gradle`: embedded into the binary via `src/gradle.rs` and printed by `relevo gradle-init`.
+- `tests/gradle_integration.rs`: end-to-end test suite against Gradle 8.14.2 and Gradle 9.0.0 with `--configuration-cache`.
+- `tests/fixtures/gradle-sample/`: minimal Gradle wrapper project used by `gradle_integration`.
+- `docs/design.md`: documents the mechanism and configuration cache behavior.
+
+## Hard rules for `assets/relevo.gradle`
+
+1. **Scope and recursion guard:** return immediately if `gradle.parent != null`, `RELEVO_ACTIVE == '1'`, or `RELEVO_DISABLE == '1'`.
+2. **Never mutate projects or tasks:** keep the script compatible with isolated projects and configuration cache.
+3. **External process at configuration time:** always wrap `relevo place --kind gradle --dir <root> --prepare --json -- <args>` inside `ValueSource` (`ProviderFactory.of(...)`). Calling `ProcessBuilder.start()` directly in `init.d` fails Gradle 8 and 9 configuration cache.
+4. **Verify and upload BEFORE touching `StartParameter`:** `--prepare` checks the worker's `/health` endpoint and completes the Up sync. If anything fails, `relevo place` returns local fallback and `StartParameter` remains untouched.
+5. **Gradle 9 compatible redirection:** never call `setSettingsFile` or `setBuildFile` (removed in Gradle 9) and never inspect `StartParameter.getProperties()` (triggers deprecation warnings). Redirect remote runs using a temporary stub directory with `setCurrentDir(stubDir)`, `setProjectDir(stubDir)`, `setTaskNames(['relevoRemoteRun'])`, and `setExcludedTaskNames([])`. Read `--configuration-cache` via `BuildFeatures`.
+6. **Live output through the Gradle daemon:** inside `RelevoRemoteRunTask`, pump `proc.inputStream` to `System.out` and `proc.errorStream` to `System.err`. Do NOT use `ProcessBuilder.inheritIO()`, because a Gradle daemon's OS stdout/stderr is not forwarded to the Gradle CLI client.
+7. **Configuration cache hits and local leases:**
+   - Return constant `"local"` from `ValueSource.obtain()` for local builds so CC entries reuse cleanly (`Reusing configuration cache`).
+   - Return `"remote:<ticket>"` for remote builds so a cached local entry invalidates if a remote worker becomes available.
+   - Keep ephemeral ticket IDs and renewal schedulers in an in-memory static holder (`RelevoEphemeralState`), never in `BuildServiceParameters`.
+   - Use `BuildService<BuildServiceParameters.None>` implementing `OperationCompletionListener` and `AutoCloseable` registered via `BuildEventsListenerRegistry.onTaskCompletion`.
+
+## Verification
+
+Always test against both Gradle 8 and Gradle 9 with `--configuration-cache` and `--warning-mode all` when editing `assets/relevo.gradle`:
+
+```sh
+cargo test --test gradle_integration -- --nocapture
+```

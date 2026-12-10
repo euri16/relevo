@@ -1,0 +1,208 @@
+use std::path::{Component, Path, PathBuf};
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum SecurityError {
+    #[error("path must be absolute: {0}")]
+    NotAbsolute(PathBuf),
+    #[error("path contains disallowed traversal component: {0}")]
+    PathTraversal(PathBuf),
+    #[error("path does not exist or cannot be inspected: {0}")]
+    Unreadable(String),
+    #[error("path or ancestor is a symbolic link: {0}")]
+    SymlinkNotAllowed(PathBuf),
+    #[error("path is not a directory: {0}")]
+    NotADirectory(PathBuf),
+    #[error("path {path} is owned by uid {actual_uid}, expected uid {expected_uid}")]
+    OwnershipMismatch {
+        path: PathBuf,
+        actual_uid: u32,
+        expected_uid: u32,
+    },
+}
+
+/// Hash a bearer token using BLAKE3 formatted as `blake3:<hex>`.
+pub fn hash_token(token: &str) -> String {
+    format!("blake3:{}", blake3::hash(token.as_bytes()).to_hex())
+}
+
+/// Verify a plaintext bearer token against a stored `blake3:<hex>` (or raw hex) hash in constant time.
+pub fn verify_token(token: &str, expected_hash: &str) -> bool {
+    let actual = blake3::hash(token.as_bytes()).to_hex();
+    let expected = expected_hash
+        .strip_prefix("blake3:")
+        .unwrap_or(expected_hash);
+    constant_time_eq(actual.as_bytes(), expected.as_bytes())
+}
+
+/// Constant-time byte slice equality.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Validate that a relative sync path is clean (no root, no prefix, no `..`).
+pub fn validate_relative_path(rel: &str) -> Result<PathBuf, SecurityError> {
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return Err(SecurityError::PathTraversal(p.to_path_buf()));
+    }
+    let mut clean = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(SecurityError::PathTraversal(p.to_path_buf()));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(SecurityError::PathTraversal(p.to_path_buf()));
+    }
+    Ok(clean)
+}
+
+/// Validate that `dir` is an absolute path without `..` components.
+pub fn validate_clean_abs_dir(dir: &Path) -> Result<(), SecurityError> {
+    if !dir.is_absolute() {
+        return Err(SecurityError::NotAbsolute(dir.to_path_buf()));
+    }
+    for comp in dir.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(SecurityError::PathTraversal(dir.to_path_buf()));
+        }
+    }
+    Ok(())
+}
+
+/// Check that `dir` is a real directory (not a symlink, and with no symlink on the target
+/// or non-root symlinked path segments under user control) owned by `expected_uid`, without
+/// following symlinks (`lstat`).
+#[cfg(unix)]
+pub fn verify_dir_ownership(dir: &Path, expected_uid: u32) -> Result<(), SecurityError> {
+    use std::os::unix::fs::MetadataExt;
+
+    validate_clean_abs_dir(dir)?;
+
+    // Inspect the target directory itself with lstat (does not follow symlinks).
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| SecurityError::Unreadable(format!("{}: {}", dir.display(), e)))?;
+    if meta.file_type().is_symlink() {
+        return Err(SecurityError::SymlinkNotAllowed(dir.to_path_buf()));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(SecurityError::NotADirectory(dir.to_path_buf()));
+    }
+    let actual_uid = meta.uid();
+    if actual_uid != expected_uid {
+        return Err(SecurityError::OwnershipMismatch {
+            path: dir.to_path_buf(),
+            actual_uid,
+            expected_uid,
+        });
+    }
+
+    // Also walk every prefix component to ensure no component along the path is a symlink
+    // (on Linux/macOS, note that `/var` or `/tmp` on macOS can be root-owned symlinks;
+    // we reject any symlink not owned by root (uid 0) and always reject the final dir itself
+    // being a symlink, checked above).
+    let mut prefix = PathBuf::new();
+    for comp in dir.components() {
+        prefix.push(comp);
+        if prefix == Path::new("/") {
+            continue;
+        }
+        let pmeta = std::fs::symlink_metadata(&prefix)
+            .map_err(|e| SecurityError::Unreadable(format!("{}: {}", prefix.display(), e)))?;
+        if pmeta.file_type().is_symlink() && pmeta.uid() != 0 {
+            return Err(SecurityError::SymlinkNotAllowed(prefix));
+        }
+    }
+
+    Ok(())
+}
+
+/// Return the effective UID of the current process on Unix.
+#[cfg(unix)]
+pub fn current_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and always succeeds.
+    unsafe { libc::geteuid() }
+}
+
+/// Generate a cryptographically random hex token (32 bytes = 64 hex chars).
+pub fn generate_random_token() -> String {
+    // Combine two UUID v4 values (256 bits of CSPRNG randomness) and hash with BLAKE3.
+    let mut bytes = [0u8; 32];
+    bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    blake3::hash(&bytes).to_hex().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_hashing_and_verification() {
+        let secret = "super-secret-tenant-token";
+        let hashed = hash_token(secret);
+        assert!(hashed.starts_with("blake3:"));
+        assert_ne!(hashed, secret);
+        assert!(verify_token(secret, &hashed));
+        assert!(!verify_token("wrong-token", &hashed));
+        assert!(!verify_token(secret, "blake3:0000"));
+    }
+
+    #[test]
+    fn relative_path_validation_blocks_traversal() {
+        assert!(validate_relative_path("src/main.rs").is_ok());
+        assert!(validate_relative_path("./src/main.rs").is_ok());
+        assert!(validate_relative_path("../etc/passwd").is_err());
+        assert!(validate_relative_path("a/../../b").is_err());
+        assert!(validate_relative_path("/etc/passwd").is_err());
+        assert!(validate_relative_path("").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_ownership_checks_uid_and_rejects_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uid = current_uid();
+
+        // Real directory owned by current user succeeds.
+        verify_dir_ownership(tmp.path(), uid).unwrap();
+
+        // Wrong UID fails.
+        let err = verify_dir_ownership(tmp.path(), uid.wrapping_add(1)).unwrap_err();
+        assert!(matches!(err, SecurityError::OwnershipMismatch { .. }));
+
+        // Symlink to directory fails without following link.
+        let real_sub = tmp.path().join("real");
+        std::fs::create_dir(&real_sub).unwrap();
+        let link_sub = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real_sub, &link_sub).unwrap();
+        let err = verify_dir_ownership(&link_sub, uid).unwrap_err();
+        assert!(matches!(err, SecurityError::SymlinkNotAllowed(_)));
+
+        // File inside a user-owned symlink ancestor fails.
+        let nested = real_sub.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let through_link = link_sub.join("nested");
+        let err = verify_dir_ownership(&through_link, uid).unwrap_err();
+        assert!(matches!(err, SecurityError::SymlinkNotAllowed(_)));
+
+        // Non-directory fails.
+        let file = tmp.path().join("file.txt");
+        std::fs::write(&file, "hi").unwrap();
+        let err = verify_dir_ownership(&file, uid).unwrap_err();
+        assert!(matches!(err, SecurityError::NotADirectory(_)));
+    }
+}
