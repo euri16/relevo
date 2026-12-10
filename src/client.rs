@@ -15,6 +15,7 @@ use tokio::process::Command;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+use crate::agent::{RelevoCliError, append_log_bytes};
 use crate::config::ClientConfig;
 use crate::memory::sample_process_tree_anon_mb;
 use crate::protocol::{
@@ -22,6 +23,10 @@ use crate::protocol::{
     FetchManifestRequest, FetchManifestResponse, JobKey, JobStartRequest, JobStreamEvent,
     ManifestEntry, ManifestRequest, ManifestResponse, PlacementRequest, PlacementResponse,
     StatusResponse, TicketFinishRequest,
+};
+use crate::runs::{
+    RunMeta, RunResultOutput, ensure_run_dir, extract_errors_and_failures, format_summary_text,
+    generate_run_id, load_run_meta, now_epoch, read_log_text, save_run_meta,
 };
 use crate::security::{current_uid, verify_dir_ownership};
 use crate::shard::{ShardBy, TestShardPlan, plan_test_shards, summarize_junit_xml};
@@ -46,6 +51,10 @@ pub struct RunOptions {
     pub ticket: Option<String>,
     pub skip_upload: bool,
     pub quiet_banner: bool,
+    pub summary: bool,
+    pub json_output: bool,
+    pub detached_id: Option<String>,
+    pub where_override: Option<String>,
     pub command: Vec<String>,
 }
 
@@ -56,6 +65,7 @@ pub struct TestOptions {
     pub shards: usize,
     pub by: ShardBy,
     pub extra_fetch: Vec<String>,
+    pub json_output: bool,
     pub command: Vec<String>,
 }
 
@@ -348,19 +358,149 @@ pub async fn place(
     }
 }
 
-/// Run a command through relevo: placement, upload sync, remote streaming, artifact fetch,
-/// ticket reporting, and exit code propagation. Falls back to local on any failure before
-/// the remote command starts.
-pub async fn run(cfg: &ClientConfig, opts: RunOptions) -> Result<i32> {
+/// Run a command through relevo and return structured `RunResultOutput` (used by CLI
+/// `--summary`/`--json`, detached background runners, and the MCP server).
+pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunResultOutput> {
     if opts.command.is_empty() {
         anyhow::bail!("no command provided to relevo run");
     }
 
+    let wall_start = Instant::now();
+    let capture_log = opts.summary || opts.json_output || opts.detached_id.is_some();
+    let suppress_raw_stdio = opts.summary || opts.json_output || opts.detached_id.is_some();
+    let run_id = opts.detached_id.clone().unwrap_or_else(generate_run_id);
+
+    let log_path: Option<PathBuf> = if capture_log {
+        let (_, lp) = ensure_run_dir(&run_id)?;
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&lp);
+        Some(lp)
+    } else {
+        None
+    };
+
     let abs_dir = resolve_abs_dir(&opts.dir)?;
+    let update_meta = |worker: Option<String>,
+                       worker_url: Option<String>,
+                       ticket: Option<String>,
+                       job_id: Option<String>,
+                       local: bool,
+                       reason: Option<String>,
+                       state: &str,
+                       exit: Option<i32>,
+                       dur: Option<f64>| {
+        if !capture_log {
+            return;
+        }
+        let existing = load_run_meta(&run_id).ok().flatten();
+        let meta = RunMeta {
+            id: run_id.clone(),
+            kind: opts.kind.clone(),
+            dir: abs_dir.to_string_lossy().into_owned(),
+            command: opts.command.clone(),
+            ticket: ticket.or_else(|| existing.as_ref().and_then(|m| m.ticket.clone())),
+            job_id: job_id.or_else(|| existing.as_ref().and_then(|m| m.job_id.clone())),
+            worker: worker.or_else(|| existing.as_ref().and_then(|m| m.worker.clone())),
+            worker_url: worker_url.or_else(|| existing.as_ref().and_then(|m| m.worker_url.clone())),
+            local,
+            reason: reason.or_else(|| existing.as_ref().and_then(|m| m.reason.clone())),
+            state: state.to_string(),
+            runner_pid: existing
+                .as_ref()
+                .and_then(|m| m.runner_pid)
+                .or_else(|| Some(std::process::id())),
+            exit_code: exit,
+            started_at: existing
+                .as_ref()
+                .map(|m| m.started_at)
+                .unwrap_or_else(now_epoch),
+            finished_at: if exit.is_some() {
+                Some(now_epoch())
+            } else {
+                None
+            },
+            duration_secs: dur,
+            log_path: log_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        };
+        let _ = save_run_meta(&meta);
+    };
+
+    let finish_output = |worker: String,
+                         local: bool,
+                         ticket: Option<String>,
+                         reason: String,
+                         code: i32|
+     -> RunResultOutput {
+        let secs = wall_start.elapsed().as_secs_f64();
+        let final_state = if code == 130 || code == 143 {
+            "cancelled"
+        } else {
+            "finished"
+        };
+        update_meta(
+            Some(worker.clone()),
+            None,
+            ticket.clone(),
+            None,
+            local,
+            Some(reason.clone()),
+            final_state,
+            Some(code),
+            Some(secs),
+        );
+        let lp_str = log_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let err_sum = log_path
+            .as_deref()
+            .and_then(|p| read_log_text(p, None).ok())
+            .map(|txt| extract_errors_and_failures(&txt))
+            .unwrap_or_default();
+        let out = RunResultOutput {
+            id: run_id.clone(),
+            state: final_state.to_string(),
+            worker,
+            local,
+            ticket,
+            reason,
+            exit_code: code,
+            duration_secs: secs,
+            log_path: lp_str,
+            errors: err_sum.errors,
+            failed_tests: err_sum.failed_tests,
+        };
+        if opts.summary && !opts.json_output && opts.detached_id.is_none() {
+            print!("{}", format_summary_text(&out));
+        }
+        out
+    };
+
     #[cfg(unix)]
     if let Err(err) = verify_dir_ownership(&abs_dir, current_uid()) {
-        eprintln!("[relevo] directory ownership check failed ({err}); running locally");
-        return run_local_plain(&abs_dir, &opts.command).await;
+        let reason = format!("directory ownership check failed ({err}); running locally");
+        if !suppress_raw_stdio {
+            eprintln!("[relevo] {reason}");
+        }
+        let code = run_local_capture(
+            &abs_dir,
+            &opts.command,
+            log_path.as_deref(),
+            suppress_raw_stdio,
+        )
+        .await?;
+        return Ok(finish_output(
+            cfg.client_worker.clone(),
+            true,
+            None,
+            reason,
+            code,
+        ));
     }
 
     let http = build_http_client(cfg)?;
@@ -369,13 +509,28 @@ pub async fn run(cfg: &ClientConfig, opts: RunOptions) -> Result<i32> {
     let mut fetch_globs = kind_cfg.fetch.clone();
     fetch_globs.extend(opts.extra_fetch.iter().cloned());
 
-    // Either attach to an existing ticket or request a fresh placement.
     let (placement, prebuilt_manifest) = if let Some(ticket_id) = &opts.ticket {
         match fetch_existing_ticket(&http, cfg, ticket_id).await {
             Ok(p) => (Some(p), None),
             Err(err) => {
-                eprintln!("[relevo] ticket lookup failed ({err}); running locally");
-                return run_local_plain(&abs_dir, &opts.command).await;
+                let reason = format!("ticket lookup failed ({err}); running locally");
+                if !suppress_raw_stdio {
+                    eprintln!("[relevo] {reason}");
+                }
+                let code = run_local_capture(
+                    &abs_dir,
+                    &opts.command,
+                    log_path.as_deref(),
+                    suppress_raw_stdio,
+                )
+                .await?;
+                return Ok(finish_output(
+                    cfg.client_worker.clone(),
+                    true,
+                    None,
+                    reason,
+                    code,
+                ));
             }
         }
     } else {
@@ -388,20 +543,54 @@ pub async fn run(cfg: &ClientConfig, opts: RunOptions) -> Result<i32> {
         {
             Ok(Ok(res)) => res,
             Ok(Err(err)) => {
-                eprintln!("[relevo] workspace scan failed ({err}); running locally");
-                return run_local_plain(&abs_dir, &opts.command).await;
+                let reason = format!("workspace scan failed ({err}); running locally");
+                if !suppress_raw_stdio {
+                    eprintln!("[relevo] {reason}");
+                }
+                let code = run_local_capture(
+                    &abs_dir,
+                    &opts.command,
+                    log_path.as_deref(),
+                    suppress_raw_stdio,
+                )
+                .await?;
+                return Ok(finish_output(
+                    cfg.client_worker.clone(),
+                    true,
+                    None,
+                    reason,
+                    code,
+                ));
             }
             Err(_) => {
-                eprintln!("[relevo] workspace scan failed; running locally");
-                return run_local_plain(&abs_dir, &opts.command).await;
+                let reason = "workspace scan failed; running locally".to_string();
+                if !suppress_raw_stdio {
+                    eprintln!("[relevo] {reason}");
+                }
+                let code = run_local_capture(
+                    &abs_dir,
+                    &opts.command,
+                    log_path.as_deref(),
+                    suppress_raw_stdio,
+                )
+                .await?;
+                return Ok(finish_output(
+                    cfg.client_worker.clone(),
+                    true,
+                    None,
+                    reason,
+                    code,
+                ));
             }
         };
 
         let repo = detect_repo_name(&abs_dir);
         let tasks = extract_tasks(&opts.kind, &opts.command);
-        let where_override = std::env::var("RELEVO_WHERE")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
+        let where_override = opts.where_override.clone().or_else(|| {
+            std::env::var("RELEVO_WHERE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
 
         let req = PlacementRequest {
             kind: opts.kind.clone(),
@@ -416,19 +605,51 @@ pub async fn run(cfg: &ClientConfig, opts: RunOptions) -> Result<i32> {
         match request_placement(&http, cfg, &req).await {
             Ok(p) => (Some(p), Some(manifest)),
             Err(err) => {
-                eprintln!("[relevo] coordinator unavailable ({err}); running locally");
-                return run_local_plain(&abs_dir, &opts.command).await;
+                let reason = format!("coordinator unavailable ({err}); running locally");
+                if !suppress_raw_stdio {
+                    eprintln!("[relevo] {reason}");
+                }
+                let code = run_local_capture(
+                    &abs_dir,
+                    &opts.command,
+                    log_path.as_deref(),
+                    suppress_raw_stdio,
+                )
+                .await?;
+                return Ok(finish_output(
+                    cfg.client_worker.clone(),
+                    true,
+                    None,
+                    reason,
+                    code,
+                ));
             }
         }
     };
 
     let placement = placement.unwrap();
+    update_meta(
+        Some(placement.worker.clone()),
+        placement.worker_url.clone(),
+        Some(placement.ticket.clone()),
+        None,
+        placement.local,
+        Some(placement.reason.clone()),
+        "running",
+        None,
+        None,
+    );
 
-    if !opts.quiet_banner {
+    if !opts.quiet_banner && !opts.json_output && opts.detached_id.is_none() {
         if placement.local {
             eprintln!(
                 "[relevo] running locally on {} ({})",
                 placement.worker, placement.reason
+            );
+        } else if placement.wait_secs > 0.5 {
+            eprintln!(
+                "[relevo] waiting for {} (~{:.0}s estimated wait; {})",
+                placement.worker, placement.wait_secs, placement.reason
             );
         } else {
             eprintln!(
@@ -447,7 +668,13 @@ pub async fn run(cfg: &ClientConfig, opts: RunOptions) -> Result<i32> {
     );
 
     if placement.local {
-        let (code, seconds, peak_mb) = run_local_measured(&abs_dir, &opts.command).await?;
+        let (code, seconds, peak_mb) = run_local_measured_capture(
+            &abs_dir,
+            &opts.command,
+            log_path.as_deref(),
+            suppress_raw_stdio,
+        )
+        .await?;
         renewer.abort();
         let _ = finish_ticket(
             &http,
@@ -461,24 +688,93 @@ pub async fn run(cfg: &ClientConfig, opts: RunOptions) -> Result<i32> {
             },
         )
         .await;
-        return Ok(code);
+        return Ok(finish_output(
+            placement.worker,
+            true,
+            Some(placement.ticket),
+            placement.reason,
+            code,
+        ));
     }
 
-    // Remote execution path.
     let Some(worker_url) = placement.worker_url.clone() else {
         renewer.abort();
         cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
-        eprintln!("[relevo] remote worker missing URL; falling back to local");
-        return run_local_plain(&abs_dir, &opts.command).await;
+        let reason = "remote worker missing URL; falling back to local".to_string();
+        if !suppress_raw_stdio {
+            eprintln!("[relevo] {reason}");
+        }
+        let code = run_local_capture(
+            &abs_dir,
+            &opts.command,
+            log_path.as_deref(),
+            suppress_raw_stdio,
+        )
+        .await?;
+        return Ok(finish_output(
+            cfg.client_worker.clone(),
+            true,
+            None,
+            reason,
+            code,
+        ));
     };
     let Some(job_token) = placement.job_token.clone() else {
         renewer.abort();
         cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
-        eprintln!("[relevo] remote placement missing job token; falling back to local");
-        return run_local_plain(&abs_dir, &opts.command).await;
+        let reason = "remote placement missing job token; falling back to local".to_string();
+        if !suppress_raw_stdio {
+            eprintln!("[relevo] {reason}");
+        }
+        let code = run_local_capture(
+            &abs_dir,
+            &opts.command,
+            log_path.as_deref(),
+            suppress_raw_stdio,
+        )
+        .await?;
+        return Ok(finish_output(
+            cfg.client_worker.clone(),
+            true,
+            None,
+            reason,
+            code,
+        ));
     };
 
-    // 1. Up sync (unless already prepared by `relevo place --prepare`).
+    // Emit periodic lifeline while waiting for sync lock or busy worker slot so agents know it is alive.
+    let lifeline_worker = placement.worker.clone();
+    let lifeline_reason = placement.reason.clone();
+    let lifeline_est = placement.wait_secs;
+    let lifeline_silent = opts.json_output || opts.detached_id.is_some();
+    let lifeline_task = tokio::spawn(async move {
+        if lifeline_silent {
+            return;
+        }
+        let lifeline_secs = std::env::var("RELEVO_LIFELINE_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(10)
+            .max(1);
+        let mut interval = tokio::time::interval(Duration::from_secs(lifeline_secs));
+        interval.tick().await;
+        let t0 = Instant::now();
+        loop {
+            interval.tick().await;
+            let elapsed = t0.elapsed().as_secs();
+            let rem = (lifeline_est - elapsed as f64).max(0.0);
+            if rem > 0.0 {
+                eprintln!(
+                    "[relevo] waiting for slot on {lifeline_worker} (~{rem:.0}s remaining; {lifeline_reason})"
+                );
+            } else {
+                eprintln!(
+                    "[relevo] waiting for slot on {lifeline_worker} ({elapsed}s elapsed; {lifeline_reason})"
+                );
+            }
+        }
+    });
+
     let upload_seconds = if opts.skip_upload {
         None
     } else {
@@ -510,18 +806,34 @@ pub async fn run(cfg: &ClientConfig, opts: RunOptions) -> Result<i32> {
         {
             Ok(secs) => Some(secs),
             Err(err) => {
+                lifeline_task.abort();
                 renewer.abort();
                 cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
-                eprintln!(
-                    "[relevo] sync to {} failed before start ({err}); falling back to local",
+                let reason = format!(
+                    "sync to {} failed before start ({err}); falling back to local",
                     placement.worker
                 );
-                return run_local_plain(&abs_dir, &opts.command).await;
+                if !suppress_raw_stdio {
+                    eprintln!("[relevo] {reason}");
+                }
+                let code = run_local_capture(
+                    &abs_dir,
+                    &opts.command,
+                    log_path.as_deref(),
+                    suppress_raw_stdio,
+                )
+                .await?;
+                return Ok(finish_output(
+                    cfg.client_worker.clone(),
+                    true,
+                    None,
+                    reason,
+                    code,
+                ));
             }
         }
     };
 
-    // 2. Start remote job and stream output.
     let mut forwarded_env = HashMap::new();
     for var in &cfg.forward_env {
         if let Ok(val) = std::env::var(var) {
@@ -544,32 +856,66 @@ pub async fn run(cfg: &ClientConfig, opts: RunOptions) -> Result<i32> {
         env: forwarded_env,
     };
 
-    let start_resp = match http
+    let start_res = http
         .post(format!("{}/v1/jobs", worker_url.trim_end_matches('/')))
         .bearer_auth(&job_token)
         .json(&start_req)
         .send()
-        .await
-    {
+        .await;
+    lifeline_task.abort();
+
+    let start_resp = match start_res {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             let status = r.status();
             renewer.abort();
             cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
-            eprintln!(
-                "[relevo] worker {} rejected job start (HTTP {}); falling back to local",
+            let reason = format!(
+                "worker {} rejected job start (HTTP {}); falling back to local",
                 placement.worker, status
             );
-            return run_local_plain(&abs_dir, &opts.command).await;
+            if !suppress_raw_stdio {
+                eprintln!("[relevo] {reason}");
+            }
+            let code = run_local_capture(
+                &abs_dir,
+                &opts.command,
+                log_path.as_deref(),
+                suppress_raw_stdio,
+            )
+            .await?;
+            return Ok(finish_output(
+                cfg.client_worker.clone(),
+                true,
+                None,
+                reason,
+                code,
+            ));
         }
         Err(err) => {
             renewer.abort();
             cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
-            eprintln!(
-                "[relevo] worker {} failed before start ({err}); falling back to local",
+            let reason = format!(
+                "worker {} failed before start ({err}); falling back to local",
                 placement.worker
             );
-            return run_local_plain(&abs_dir, &opts.command).await;
+            if !suppress_raw_stdio {
+                eprintln!("[relevo] {reason}");
+            }
+            let code = run_local_capture(
+                &abs_dir,
+                &opts.command,
+                log_path.as_deref(),
+                suppress_raw_stdio,
+            )
+            .await?;
+            return Ok(finish_output(
+                cfg.client_worker.clone(),
+                true,
+                None,
+                reason,
+                code,
+            ));
         }
     };
 
@@ -586,13 +932,13 @@ pub async fn run(cfg: &ClientConfig, opts: RunOptions) -> Result<i32> {
         &worker_url,
         &job_token,
         Duration::from_secs(cfg.stream_idle_timeout_secs.max(5)),
+        log_path.as_deref(),
+        suppress_raw_stdio,
     )
     .await;
 
     if let Err(err) = stream_outcome {
         if started_job_id.is_none() {
-            // Never received Started -> ensure worker cancels anything it may have started
-            // for this ticket so the build never double-runs, then fall back to local.
             let _ = http
                 .delete(format!(
                     "{}/v1/jobs/by-ticket/{}",
@@ -605,13 +951,28 @@ pub async fn run(cfg: &ClientConfig, opts: RunOptions) -> Result<i32> {
                 .await;
             renewer.abort();
             cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
-            eprintln!(
-                "[relevo] worker {} disconnected before start ({err}); falling back to local",
+            let reason = format!(
+                "worker {} disconnected before start ({err}); falling back to local",
                 placement.worker
             );
-            return run_local_plain(&abs_dir, &opts.command).await;
+            if !suppress_raw_stdio {
+                eprintln!("[relevo] {reason}");
+            }
+            let code = run_local_capture(
+                &abs_dir,
+                &opts.command,
+                log_path.as_deref(),
+                suppress_raw_stdio,
+            )
+            .await?;
+            return Ok(finish_output(
+                cfg.client_worker.clone(),
+                true,
+                None,
+                reason,
+                code,
+            ));
         }
-        // Reattach across ~25 s (matching the worker's 30 s disconnect grace period).
         if let Some(job_id) = started_job_id.clone() {
             for delay_ms in [500u64, 1000, 2000, 3000, 4000, 5000, 5000, 5000] {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -632,6 +993,8 @@ pub async fn run(cfg: &ClientConfig, opts: RunOptions) -> Result<i32> {
                         &worker_url,
                         &job_token,
                         Duration::from_secs(cfg.stream_idle_timeout_secs.max(5)),
+                        log_path.as_deref(),
+                        suppress_raw_stdio,
                     )
                     .await
                     .is_ok()
@@ -643,7 +1006,20 @@ pub async fn run(cfg: &ClientConfig, opts: RunOptions) -> Result<i32> {
         }
     }
 
-    // 3. Down sync (fetch build outputs / reports / test results without deleting local files).
+    if let Some(jid) = &started_job_id {
+        update_meta(
+            Some(placement.worker.clone()),
+            Some(worker_url.clone()),
+            Some(placement.ticket.clone()),
+            Some(jid.clone()),
+            false,
+            Some(placement.reason.clone()),
+            "running",
+            None,
+            None,
+        );
+    }
+
     if !fetch_globs.is_empty()
         && let Err(err) = sync_down(
             &http,
@@ -657,7 +1033,9 @@ pub async fn run(cfg: &ClientConfig, opts: RunOptions) -> Result<i32> {
         .await
     {
         warn!(error = %err, "artifact fetch failed");
-        eprintln!("[relevo] warning: failed to fetch artifacts: {err}");
+        if !suppress_raw_stdio {
+            eprintln!("[relevo] warning: failed to fetch artifacts: {err}");
+        }
     }
 
     renewer.abort();
@@ -676,7 +1054,19 @@ pub async fn run(cfg: &ClientConfig, opts: RunOptions) -> Result<i32> {
     )
     .await;
 
-    Ok(code)
+    Ok(finish_output(
+        placement.worker,
+        false,
+        Some(placement.ticket),
+        placement.reason,
+        code,
+    ))
+}
+
+/// Run a command through relevo and return its exit code.
+pub async fn run(cfg: &ClientConfig, opts: RunOptions) -> Result<i32> {
+    let out = run_detailed(cfg, opts).await?;
+    Ok(out.exit_code)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -689,6 +1079,8 @@ async fn consume_job_stream(
     worker_url: &str,
     job_token: &str,
     idle_timeout: Duration,
+    log_path: Option<&Path>,
+    suppress_raw_stdio: bool,
 ) -> Result<()> {
     let mut stream = resp.bytes_stream();
     let mut pending = Vec::new();
@@ -739,7 +1131,14 @@ async fn consume_job_stream(
                                 continue;
                             }
                             if let Ok(ev) = serde_json::from_str::<JobStreamEvent>(trimmed) {
-                                handle_stream_event(ev, job_id_out, last_seq, exit_info)?;
+                                handle_stream_event(
+                                    ev,
+                                    job_id_out,
+                                    last_seq,
+                                    exit_info,
+                                    log_path,
+                                    suppress_raw_stdio,
+                                )?;
                             }
                         }
                     }
@@ -756,7 +1155,14 @@ async fn consume_job_stream(
         if !trimmed.is_empty()
             && let Ok(ev) = serde_json::from_str::<JobStreamEvent>(trimmed)
         {
-            handle_stream_event(ev, job_id_out, last_seq, exit_info)?;
+            handle_stream_event(
+                ev,
+                job_id_out,
+                last_seq,
+                exit_info,
+                log_path,
+                suppress_raw_stdio,
+            )?;
         }
     }
 
@@ -771,22 +1177,31 @@ fn handle_stream_event(
     job_id_out: &mut Option<String>,
     last_seq: &mut u64,
     exit_info: &mut Option<(i32, f64, u64)>,
+    log_path: Option<&Path>,
+    suppress_raw_stdio: bool,
 ) -> Result<()> {
     match ev {
         JobStreamEvent::Started { job_id } => {
             *job_id_out = Some(job_id);
         }
         JobStreamEvent::Waiting { message, .. } => {
-            eprintln!("[relevo] {message}");
+            if !suppress_raw_stdio {
+                eprintln!("[relevo] {message}");
+            }
         }
         JobStreamEvent::Keepalive => {}
         JobStreamEvent::Stdout { seq, b64 } => {
             if seq > *last_seq {
                 *last_seq = seq;
                 if let Ok(bytes) = B64.decode(&b64) {
-                    let mut out = std::io::stdout().lock();
-                    let _ = out.write_all(&bytes);
-                    let _ = out.flush();
+                    if let Some(lp) = log_path {
+                        append_log_bytes(lp, &bytes);
+                    }
+                    if !suppress_raw_stdio {
+                        let mut out = std::io::stdout().lock();
+                        let _ = out.write_all(&bytes);
+                        let _ = out.flush();
+                    }
                 }
             }
         }
@@ -794,9 +1209,14 @@ fn handle_stream_event(
             if seq > *last_seq {
                 *last_seq = seq;
                 if let Ok(bytes) = B64.decode(&b64) {
-                    let mut err = std::io::stderr().lock();
-                    let _ = err.write_all(&bytes);
-                    let _ = err.flush();
+                    if let Some(lp) = log_path {
+                        append_log_bytes(lp, &bytes);
+                    }
+                    if !suppress_raw_stdio {
+                        let mut err = std::io::stderr().lock();
+                        let _ = err.write_all(&bytes);
+                        let _ = err.flush();
+                    }
                 }
             }
         }
@@ -810,7 +1230,12 @@ fn handle_stream_event(
             *exit_info = Some((code, seconds, peak_mb));
         }
         JobStreamEvent::Error { message } => {
-            eprintln!("[relevo] remote error: {message}");
+            if let Some(lp) = log_path {
+                append_log_bytes(lp, format!("[relevo] remote error: {message}\n").as_bytes());
+            }
+            if !suppress_raw_stdio {
+                eprintln!("[relevo] remote error: {message}");
+            }
         }
     }
     Ok(())
@@ -953,7 +1378,7 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
 
     let plans = plan_test_shards(&opts.kind, &abs_dir, &opts.command, opts.shards, opts.by);
     if plans.len() <= 1 {
-        return run(
+        let out = run_detailed(
             cfg,
             RunOptions {
                 kind: opts.kind,
@@ -962,10 +1387,18 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
                 ticket: None,
                 skip_upload: false,
                 quiet_banner: false,
+                summary: false,
+                json_output: opts.json_output,
+                detached_id: None,
+                where_override: None,
                 command: opts.command,
             },
         )
-        .await;
+        .await?;
+        if opts.json_output {
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        return Ok(out.exit_code);
     }
 
     let http = build_http_client(cfg)?;
@@ -1125,7 +1558,32 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
     }
 
     let summary = summarize_junit_xml(&abs_dir);
-    if summary.files > 0 {
+    if opts.json_output {
+        let shards_json: Vec<_> = shard_results
+            .iter()
+            .map(|(sid, worker, code)| {
+                serde_json::json!({
+                    "shard_id": sid,
+                    "worker": worker,
+                    "exit_code": code,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "exit_code": exit_code,
+                "shards": shards_json,
+                "junit": {
+                    "files": summary.files,
+                    "tests": summary.tests,
+                    "failures": summary.failures,
+                    "errors": summary.errors,
+                    "skipped": summary.skipped,
+                }
+            }))?
+        );
+    } else if summary.files > 0 {
         eprintln!(
             "[relevo] test summary: {} tests, {} failures, {} errors, {} skipped across {} shards",
             summary.tests,
@@ -1516,9 +1974,18 @@ pub async fn ticket_renew_once(cfg: &ClientConfig, ticket_id: &str) -> Result<()
         .bearer_auth(&cfg.token)
         .timeout(Duration::from_secs(cfg.request_timeout_secs.max(1)))
         .send()
-        .await?;
+        .await
+        .map_err(|e| RelevoCliError::Unavailable(format!("coordinator unreachable: {e}")))?;
     if !resp.status().is_success() {
-        anyhow::bail!("ticket renew returned HTTP {}", resp.status());
+        return Err(match resp.status() {
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+                RelevoCliError::Auth(format!("ticket renew returned HTTP {}", resp.status())).into()
+            }
+            reqwest::StatusCode::NOT_FOUND => {
+                RelevoCliError::NotFound(format!("ticket '{ticket_id}' not found")).into()
+            }
+            s => RelevoCliError::Unavailable(format!("ticket renew returned HTTP {s}")).into(),
+        });
     }
     Ok(())
 }
@@ -1532,18 +1999,37 @@ pub async fn ticket_finish_once(
     peak_mb: u64,
 ) -> Result<()> {
     let http = build_http_client(cfg)?;
-    finish_ticket(
-        &http,
-        cfg,
-        ticket_id,
-        TicketFinishRequest {
+    let url = format!(
+        "{}/v1/tickets/{}",
+        cfg.coordinator_url.trim_end_matches('/'),
+        ticket_id
+    );
+    let resp = http
+        .delete(url)
+        .bearer_auth(&cfg.token)
+        .timeout(Duration::from_secs(cfg.request_timeout_secs.max(1)))
+        .json(&TicketFinishRequest {
             exit,
             seconds,
             peak_mb,
             upload_seconds: Some(0.0),
-        },
-    )
-    .await
+        })
+        .send()
+        .await
+        .map_err(|e| RelevoCliError::Unavailable(format!("coordinator unreachable: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(match resp.status() {
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+                RelevoCliError::Auth(format!("finish ticket returned HTTP {}", resp.status()))
+                    .into()
+            }
+            reqwest::StatusCode::NOT_FOUND => {
+                RelevoCliError::NotFound(format!("ticket '{ticket_id}' not found")).into()
+            }
+            s => RelevoCliError::Unavailable(format!("finish ticket returned HTTP {s}")).into(),
+        });
+    }
+    Ok(())
 }
 
 /// Fetch status from coordinator.
@@ -1555,13 +2041,140 @@ pub async fn fetch_status(cfg: &ClientConfig) -> Result<StatusResponse> {
         .bearer_auth(&cfg.token)
         .timeout(Duration::from_secs(cfg.request_timeout_secs.max(1)))
         .send()
-        .await?;
+        .await
+        .map_err(|e| RelevoCliError::Unavailable(format!("coordinator unreachable: {e}")))?;
     if !resp.status().is_success() {
-        anyhow::bail!("status returned HTTP {}", resp.status());
+        return Err(match resp.status() {
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+                RelevoCliError::Auth(format!("status returned HTTP {}", resp.status())).into()
+            }
+            s => RelevoCliError::Unavailable(format!("status returned HTTP {s}")).into(),
+        });
     }
     resp.json::<StatusResponse>()
         .await
         .context("invalid status response")
+}
+
+/// Run a command locally, optionally capturing combined stdout/stderr into `log_path`.
+async fn run_local_capture(
+    dir: &Path,
+    command: &[String],
+    log_path: Option<&Path>,
+    suppress_raw_stdio: bool,
+) -> Result<i32> {
+    if log_path.is_none() && !suppress_raw_stdio {
+        return run_local_plain(dir, command).await;
+    }
+    let (code, _, _) =
+        run_local_measured_capture(dir, command, log_path, suppress_raw_stdio).await?;
+    Ok(code)
+}
+
+/// Run a command locally while sampling peak memory and optionally capturing output to `log_path`.
+async fn run_local_measured_capture(
+    dir: &Path,
+    command: &[String],
+    log_path: Option<&Path>,
+    suppress_raw_stdio: bool,
+) -> Result<(i32, f64, u64)> {
+    let start = Instant::now();
+    let mut cmd = Command::new(&command[0]);
+    if command.len() > 1 {
+        cmd.args(&command[1..]);
+    }
+    cmd.current_dir(dir)
+        .env("RELEVO_ACTIVE", "1")
+        .stdin(if suppress_raw_stdio {
+            Stdio::null()
+        } else {
+            Stdio::inherit()
+        });
+
+    let pipe_output = log_path.is_some() || suppress_raw_stdio;
+    if pipe_output {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    } else {
+        cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    }
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn local command '{}'", command[0]))?;
+
+    let out_task = if let Some(mut stdout) = child.stdout.take() {
+        let lp = log_path.map(PathBuf::from);
+        Some(tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = stdout.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if let Some(p) = &lp {
+                    append_log_bytes(p, &buf[..n]);
+                }
+                if !suppress_raw_stdio {
+                    let mut out = std::io::stdout().lock();
+                    let _ = out.write_all(&buf[..n]);
+                    let _ = out.flush();
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let err_task = if let Some(mut stderr) = child.stderr.take() {
+        let lp = log_path.map(PathBuf::from);
+        Some(tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = stderr.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if let Some(p) = &lp {
+                    append_log_bytes(p, &buf[..n]);
+                }
+                if !suppress_raw_stdio {
+                    let mut err = std::io::stderr().lock();
+                    let _ = err.write_all(&buf[..n]);
+                    let _ = err.flush();
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let pid = child.id().unwrap_or(0);
+    let peak = Arc::new(AtomicU64::new(0));
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    let status = loop {
+        tokio::select! {
+            res = child.wait() => break res?,
+            _ = ticker.tick() => {
+                if pid > 0 {
+                    let mb = sample_process_tree_anon_mb(pid);
+                    peak.fetch_max(mb, Ordering::Relaxed);
+                }
+            }
+        }
+    };
+
+    if let Some(t) = out_task {
+        let _ = t.await;
+    }
+    if let Some(t) = err_task {
+        let _ = t.await;
+    }
+
+    Ok((
+        status.code().unwrap_or(1),
+        start.elapsed().as_secs_f64(),
+        peak.load(Ordering::Relaxed),
+    ))
 }
 
 /// Run a command directly in `dir` with inherited stdio (fallback path).
@@ -1580,44 +2193,6 @@ async fn run_local_plain(dir: &Path, command: &[String]) -> Result<i32> {
         .await
         .with_context(|| format!("failed to run local command '{}'", command[0]))?;
     Ok(status.code().unwrap_or(1))
-}
-
-/// Run a command locally while sampling process-tree peak memory and wall time.
-async fn run_local_measured(dir: &Path, command: &[String]) -> Result<(i32, f64, u64)> {
-    let start = Instant::now();
-    let mut cmd = Command::new(&command[0]);
-    if command.len() > 1 {
-        cmd.args(&command[1..]);
-    }
-    let mut child = cmd
-        .current_dir(dir)
-        .env("RELEVO_ACTIVE", "1")
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .with_context(|| format!("failed to spawn local command '{}'", command[0]))?;
-
-    let pid = child.id().unwrap_or(0);
-    let peak = Arc::new(AtomicU64::new(0));
-    let mut ticker = tokio::time::interval(Duration::from_secs(1));
-    let status = loop {
-        tokio::select! {
-            res = child.wait() => break res?,
-            _ = ticker.tick() => {
-                if pid > 0 {
-                    let mb = sample_process_tree_anon_mb(pid);
-                    peak.fetch_max(mb, Ordering::Relaxed);
-                }
-            }
-        }
-    };
-
-    Ok((
-        status.code().unwrap_or(1),
-        start.elapsed().as_secs_f64(),
-        peak.load(Ordering::Relaxed),
-    ))
 }
 
 /// Format a human-readable table for `relevo status`.
