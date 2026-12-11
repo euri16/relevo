@@ -30,6 +30,11 @@ if (gradle.parent != null) {
 if (System.getenv('RELEVO_DISABLE') == '1') {
     return
 }
+// IDE syncs (Android Studio, IntelliJ) build the project model through the Tooling API
+// and must run locally: redirecting them to the remote stub would break the IDE model.
+if (System.getProperty('idea.sync.active') == 'true' || gradle.startParameter.systemPropertiesArgs['idea.sync.active'] == 'true') {
+    return
+}
 
 // Configure Gradle's HTTP Remote Build Cache in settingsEvaluated (safe under
 // --configuration-cache and isolated projects, and runs on both local and remote builds).

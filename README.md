@@ -31,7 +31,7 @@ Each tenant has its own token, worker pool, SQLite history and OS-user worker pr
 
 ## How relevo differs from Mirakle and Mainframer
 
-[Mirakle](https://github.com/skrugly/mirakle) and [Mainframer](https://github.com/buildfoundation/mainframer) have not been maintained since 2023, and both assume one fixed remote build host reached over SSH and rsync:
+[Mirakle](https://github.com/skrugly/mirakle) and [Mainframer](https://github.com/buildfoundation/mainframer) have had no commits since 2022, and both assume one fixed remote build host reached over SSH and rsync:
 
 | Feature | Mirakle / Mainframer | relevo |
 |---|---|---|
@@ -41,7 +41,7 @@ Each tenant has its own token, worker pool, SQLite history and OS-user worker pr
 | Memory accounting | None | Multiple sources per worker (lowest wins), plus optional external admission hook |
 | Transport | SSH + rsync | HTTP service mode with ephemeral per-job tokens, BLAKE3 manifests and zstd tar |
 | Multi-tenancy | Single user | Strict per-tenant tokens, worker pools, SQLite isolation and OS-user workers |
-| Gradle 8 and 9 + CC | Broken in Gradle 9 (`setSettingsFile`/`setBuildFile` removed) | Tested on Gradle 8.14.2 and 9.0.0 with `--configuration-cache` |
+| Gradle 8 and 9 + CC | No release since 2022, untested on Gradle 9; Mirakle uses `buildFinished` listeners, which the configuration cache does not support | Tested on Gradle 8.14.2 and 9.0.0 with `--configuration-cache` |
 | Failure mode | Fails the build | Falls back to local on any failure before the remote command starts |
 
 ## Placement policies
