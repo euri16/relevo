@@ -206,10 +206,10 @@ flowchart TD
     Service --> LocalRun["Gradle runs project locally"]
     LocalRun --> Close["BuildService.close() finishes ticket<br/>(reuses CC on next local hit)"]
 
-    Check -- "Remote + upload OK<br/>(returns 'remote:ticket')" --> Stub["Create temp stub dir<br/>(settings.gradle + RelevoRemoteRunTask)"]
+    Check -- "Remote + upload OK<br/>(returns 'remote:worker')" --> Stub["Write job spec into the stable stub dir<br/>(settings.gradle + RelevoRemoteRunTask)"]
     Stub --> Redirect["StartParameter.setCurrentDir/setProjectDir(stubDir)<br/>setTaskNames(['relevoRemoteRun'])<br/>setExcludedTaskNames([])"]
     Redirect --> RemoteRun["RelevoRemoteRunTask runs<br/>relevo run --ticket ID --skip-upload -- ./gradlew ..."]
-    RemoteRun --> Cleanup["Stream stdout/stderr, fetch outputs,<br/>delete temp stub dir"]
+    RemoteRun --> Cleanup["Stream stdout/stderr, fetch outputs,<br/>delete the used job spec"]
 ```
 
 Useful Gradle controls:

@@ -181,6 +181,8 @@ interface RelevoPlaceParameters extends ValueSourceParameters {
     Property<String> getRelevoBin()
     Property<String> getBuildRoot()
     ListProperty<String> getGradleArgs()
+    Property<String> getStubDir()
+    ListProperty<String> getRemoteCmd()
 }
 
 // ValueSource allows calling `relevo place --prepare` during configuration time in
@@ -289,7 +291,19 @@ abstract class RelevoPlaceValueSource implements ValueSource<String, RelevoPlace
             return 'local'
         }
 
-        String decision = "remote:${ticketId ?: ''}"
+        // The decision names the worker, never the ticket, so repeated remote builds on the
+        // same worker keep the configuration cache entry of the stub build. The ticket travels
+        // in the job spec, rewritten here on every placement and read by the stub task.
+        File stubDir = new File(parameters.stubDir.get())
+        stubDir.mkdirs()
+        new File(stubDir, 'relevo-job.json').setText(JsonOutput.toJson([
+            bin: bin,
+            dir: root,
+            ticket: ticketId,
+            cmd: parameters.remoteCmd.get()
+        ]), 'UTF-8')
+        System.err.println("[relevo] running on ${workerName} (${reason})")
+        String decision = "remote:${workerName}"
         RelevoEphemeralState.PENDING_DECISION.set([
             invKey: invKey,
             decision: decision,
@@ -405,6 +419,24 @@ try {
 } catch (Throwable ignored) {
 }
 
+// The stub project that runs a remote build lives at a stable path per build root and
+// arguments, so its configuration cache entry can be reused by the next remote build.
+File gradlewFile = new File(buildRoot, 'gradlew')
+String gradleExe = (gradlewFile.exists() && gradlewFile.canExecute()) ? './gradlew' : 'gradle'
+List<String> remoteCmd = [gradleExe]
+if (relSubDir != null && !relSubDir.isEmpty()) {
+    remoteCmd.add('-p')
+    remoteCmd.add(relSubDir)
+}
+remoteCmd.addAll(gradleArgs)
+String stubKey = java.security.MessageDigest.getInstance('SHA-256')
+    .digest("${buildRoot.absolutePath}\u0000${remoteCmd.join('\u0000')}".toString().getBytes('UTF-8'))
+    .encodeHex().toString().substring(0, 16)
+File stubDir = new File(
+    System.getProperty('java.io.tmpdir'),
+    "relevo-gradle-stub-${System.getProperty('user.name')}-${stubKey}"
+)
+
 // Run placement (and remote health check + upload when remote) via ValueSource before
 // touching StartParameter, so any failure falls back locally and CC stays clean.
 String decision
@@ -414,6 +446,8 @@ try {
         spec.parameters.relevoBin.set(relevoBin)
         spec.parameters.buildRoot.set(buildRoot.absolutePath)
         spec.parameters.gradleArgs.set(gradleArgs)
+        spec.parameters.stubDir.set(stubDir.absolutePath)
+        spec.parameters.remoteCmd.set(remoteCmd)
     }.get()
 } catch (Throwable t) {
     System.err.println("[relevo] placement failed; running locally (${t.message})")
@@ -439,34 +473,17 @@ if (decision == 'local' || placement == null) {
     return
 }
 
-// Remote placement succeeded and workspace upload is already complete.
-// Redirect StartParameter to a temporary stub project that executes `relevo run --ticket <id>`.
-String workerName = (placement.worker ?: 'remote') as String
-String reason = (placement.reason ?: '') as String
-String ticketId = placement.ticket as String
-System.err.println("[relevo] running on ${workerName} (${reason})")
-
-File stubDir = Files.createTempDirectory('relevo-gradle-stub-').toFile()
-File gradlewFile = new File(buildRoot, 'gradlew')
-String gradleExe = (gradlewFile.exists() && gradlewFile.canExecute()) ? './gradlew' : 'gradle'
-
-List<String> remoteCmd = [gradleExe]
-if (relSubDir != null && !relSubDir.isEmpty()) {
-    remoteCmd.add('-p')
-    remoteCmd.add(relSubDir)
+// Remote placement succeeded, the workspace upload is complete and the ValueSource wrote
+// the job spec into the stub directory. Redirect StartParameter to the stub project, whose
+// single task executes `relevo run --ticket <id>`. Its build files are only rewritten when
+// their content changes, so the configuration cache sees the same inputs every time.
+def writeIfChanged = { File f, String text ->
+    if (!f.isFile() || f.getText('UTF-8') != text) {
+        f.setText(text, 'UTF-8')
+    }
 }
-remoteCmd.addAll(gradleArgs)
-
-File specFile = new File(stubDir, 'relevo-job.json')
-specFile.setText(JsonOutput.toJson([
-    bin: relevoBin,
-    dir: buildRoot.absolutePath,
-    ticket: ticketId,
-    cmd: remoteCmd
-]), 'UTF-8')
-
-new File(stubDir, 'settings.gradle').setText("rootProject.name = 'relevo-stub'\n", 'UTF-8')
-new File(stubDir, 'build.gradle').setText('''
+writeIfChanged(new File(stubDir, 'settings.gradle'), "rootProject.name = 'relevo-stub'\n")
+writeIfChanged(new File(stubDir, 'build.gradle'), '''
 import groovy.json.JsonSlurper
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
@@ -484,7 +501,12 @@ abstract class RelevoRemoteRunTask extends DefaultTask {
     void executeRemote() {
         File stubDir = new File(stubDirPath.get())
         File specFile = new File(stubDir, 'relevo-job.json')
+        if (!specFile.isFile()) {
+            throw new GradleException('relevo: no remote job spec for this build; run it again')
+        }
         Map<String, Object> spec = new JsonSlurper().parseText(specFile.getText('UTF-8')) as Map<String, Object>
+        // One spec per placement: never reuse a ticket that already ran.
+        specFile.delete()
         List<String> fullCmd = [
             spec.bin as String,
             'run',
@@ -555,7 +577,6 @@ abstract class RelevoRemoteRunTask extends DefaultTask {
                 } catch (IllegalStateException ignored) {
                 }
             }
-            stubDir.deleteDir()
         }
         if (exitCode != 0) {
             throw new GradleException("Remote build failed with exit code ${exitCode}")
@@ -565,8 +586,10 @@ abstract class RelevoRemoteRunTask extends DefaultTask {
 
 tasks.register('relevoRemoteRun', RelevoRemoteRunTask) {
     stubDirPath.set(layout.projectDirectory.asFile.absolutePath)
+    // The remote build decides up-to-dateness; this task always runs.
+    outputs.upToDateWhen { false }
 }
-''', 'UTF-8')
+''')
 
 sp.setCurrentDir(stubDir)
 sp.setProjectDir(stubDir)
