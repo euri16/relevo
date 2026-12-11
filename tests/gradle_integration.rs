@@ -184,6 +184,69 @@ async fn run_gradle_suite(gradle_version: &str) {
         "marker=remote-gradle-worker;src=hello-gradle"
     );
 
+    // 1a. A second remote build on the same worker reuses the configuration cache entry of the
+    //     stub build: the placement decision names the worker, not the ticket.
+    let remote_again = Command::new("./gradlew")
+        .args(["produceArtifact", "--configuration-cache", "--no-daemon"])
+        .current_dir(&project_dir)
+        .env("GRADLE_USER_HOME", &gradle_home)
+        .env("RELEVO_BIN", relevo_bin())
+        .env("RELEVO_COORDINATOR_URL", &coord_url)
+        .env("RELEVO_TOKEN", tenant_tok)
+        .env("RELEVO_CLIENT_WORKER", "dev-laptop")
+        .output()
+        .await
+        .unwrap();
+    let ra_stdout = String::from_utf8_lossy(&remote_again.stdout);
+    let ra_stderr = String::from_utf8_lossy(&remote_again.stderr);
+    assert!(
+        remote_again.status.success(),
+        "second remote gradle build failed!\nstdout:\n{ra_stdout}\nstderr:\n{ra_stderr}"
+    );
+    assert!(
+        ra_stderr.contains("[relevo] running on remote-gradle"),
+        "expected remote banner on the second run; stderr:\n{ra_stderr}"
+    );
+    assert!(
+        ra_stdout.contains("Reusing configuration cache"),
+        "expected the stub build to reuse the configuration cache; stdout:\n{ra_stdout}"
+    );
+    assert!(
+        ra_stdout.contains(":produceArtifact"),
+        "expected the remote build output streamed on the second run; stdout:\n{ra_stdout}"
+    );
+
+    // 1b. An IDE sync (Android Studio / IntelliJ pass -Didea.sync.active=true) must stay local
+    //     and skip placement entirely, even though the remote worker would win.
+    let sync_out = Command::new("./gradlew")
+        .args([
+            "produceArtifact",
+            "-Didea.sync.active=true",
+            "--configuration-cache",
+            "--no-daemon",
+        ])
+        .current_dir(&project_dir)
+        .env("GRADLE_USER_HOME", &gradle_home)
+        .env("RELEVO_BIN", relevo_bin())
+        .env("RELEVO_COORDINATOR_URL", &coord_url)
+        .env("RELEVO_TOKEN", tenant_tok)
+        .env("RELEVO_CLIENT_WORKER", "dev-laptop")
+        .output()
+        .await
+        .unwrap();
+    let s_stdout = String::from_utf8_lossy(&sync_out.stdout);
+    let s_stderr = String::from_utf8_lossy(&sync_out.stderr);
+    assert!(
+        sync_out.status.success(),
+        "IDE sync build failed!\nstdout:\n{s_stdout}\nstderr:\n{s_stderr}"
+    );
+    assert!(
+        !s_stderr.contains("[relevo] running"),
+        "IDE sync must skip relevo placement; stderr:\n{s_stderr}"
+    );
+    let sync_art = fs::read_to_string(project_dir.join("build/outputs/artifact.txt")).unwrap();
+    assert_eq!(sync_art.trim(), "marker=local;src=hello-gradle");
+
     // 2. Local Gradle build with --configuration-cache (forced local via -Prelevo.where=local):
     //    First run is CC miss (runs init.d, records placement, finishes ticket via AutoCloseable BuildService).
     let local1 = Command::new("./gradlew")

@@ -114,6 +114,9 @@ impl Default for KindConfig {
 
 pub fn default_generic_excludes() -> Vec<String> {
     vec![
+        // .git/config can hold credentials in remote URLs; builds that read
+        // HEAD or refs do not need it.
+        ".git/config".to_string(),
         ".git/objects/**".to_string(),
         ".git/logs/**".to_string(),
         ".git/hooks/**".to_string(),
@@ -143,6 +146,7 @@ pub fn default_gradle_kind() -> KindConfig {
             "**/.gradle/**".to_string(),
             ".idea/**".to_string(),
             "local.properties".to_string(),
+            ".git/config".to_string(),
             ".git/objects/**".to_string(),
             ".git/logs/**".to_string(),
             ".git/hooks/**".to_string(),
@@ -982,6 +986,16 @@ pub fn hostname_or_default() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_excludes_keep_git_config_home() {
+        assert!(default_generic_excludes().contains(&".git/config".to_string()));
+        assert!(
+            default_gradle_kind()
+                .excludes
+                .contains(&".git/config".to_string())
+        );
+    }
 
     #[test]
     fn example_configs_parse_cleanly() {

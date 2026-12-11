@@ -191,15 +191,19 @@ pub fn diff_workspace_manifest(
     }
 
     // Walk existing workspace files and delete stale non-excluded files.
+    // Skip what the client's manifest never sends (gitignored or `.relevoignore`d
+    // paths), so outputs a build generates outside `build/` (for example
+    // `src/*/generated/`) survive between jobs and keep remote builds incremental.
     let mut deleted = 0usize;
     let mut walker = WalkBuilder::new(workspace_dir);
     walker
         .hidden(false)
         .follow_links(false)
-        .git_ignore(false)
+        .git_ignore(true)
         .git_exclude(false)
         .git_global(false)
-        .parents(false);
+        .parents(false)
+        .add_custom_ignore_filename(".relevoignore");
 
     let mut dirs_to_check = Vec::new();
     for dent in walker.build() {
@@ -609,6 +613,43 @@ mod tests {
         assert!(!worker_dir.path().join("src/b.txt").exists());
         // Excluded build output on worker must still exist!
         assert!(worker_dir.path().join("build/classes/warm.class").exists());
+    }
+
+    #[test]
+    fn manifest_diff_keeps_gitignored_files_generated_on_worker() {
+        let client_dir = tempfile::tempdir().unwrap();
+        let worker_dir = tempfile::tempdir().unwrap();
+
+        for dir in [client_dir.path(), worker_dir.path()] {
+            fs::create_dir_all(dir.join(".git")).unwrap();
+            fs::write(dir.join(".gitignore"), "generated/\n").unwrap();
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(dir.join("src/a.txt"), "hello").unwrap();
+        }
+        // A build on the worker generated files in a gitignored folder outside build/.
+        fs::create_dir_all(worker_dir.path().join("app/src/release/generated/profiles")).unwrap();
+        fs::write(
+            worker_dir
+                .path()
+                .join("app/src/release/generated/profiles/baseline-prof.txt"),
+            "profile",
+        )
+        .unwrap();
+        // A tracked file removed on the client must still be deleted on the worker.
+        fs::write(worker_dir.path().join("src/stale.txt"), "stale").unwrap();
+
+        let excludes = vec![".git/**".to_string()];
+        let (manifest, _) = build_manifest(client_dir.path(), &excludes, true).unwrap();
+        let diff = diff_workspace_manifest(worker_dir.path(), &manifest, &excludes, 100).unwrap();
+
+        assert_eq!(diff.deleted, 1);
+        assert!(!worker_dir.path().join("src/stale.txt").exists());
+        assert!(
+            worker_dir
+                .path()
+                .join("app/src/release/generated/profiles/baseline-prof.txt")
+                .exists()
+        );
     }
 
     #[test]

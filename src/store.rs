@@ -578,7 +578,31 @@ impl Store {
     }
 
     /// Fetch a single placement record by ticket ID (scoped strictly to `tenant`).
+    /// Also accepts an unambiguous prefix of at least 8 characters, such as the
+    /// short ID that `relevo status` prints.
     pub fn get_placement(&self, tenant: &str, id: &str) -> Result<Option<PlacementRecord>> {
+        if let Some(rec) = self.get_placement_exact(tenant, id)? {
+            return Ok(Some(rec));
+        }
+        let is_prefix =
+            id.len() >= 8 && id.len() < 36 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+        if !is_prefix {
+            return Ok(None);
+        }
+        let matches: Vec<String> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt =
+                conn.prepare("SELECT id FROM placements WHERE tenant = ?1 AND id LIKE ?2 LIMIT 2")?;
+            let rows = stmt.query_map(params![tenant, format!("{id}%")], |row| row.get(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        match matches.as_slice() {
+            [only] => self.get_placement_exact(tenant, only),
+            _ => Ok(None),
+        }
+    }
+
+    fn get_placement_exact(&self, tenant: &str, id: &str) -> Result<Option<PlacementRecord>> {
         let conn = self.conn.lock().unwrap();
         let rec = conn
             .query_row(
@@ -741,6 +765,49 @@ impl Store {
 mod tests {
     use super::*;
     use crate::protocol::JobKey;
+
+    #[test]
+    fn get_placement_accepts_unambiguous_short_ids_within_tenant() {
+        let store = Store::open_in_memory().unwrap();
+        let tasks = vec!["assemble".to_string()];
+        for (id, tenant) in [
+            ("142c0b7d-c142-443e-91cd-7d5a509fea1e", "alice"),
+            ("142c0b7d-ffff-443e-91cd-7d5a509fea1e", "bob"),
+            ("9e1f0000-0000-4000-8000-000000000001", "alice"),
+            ("9e1f0000-0000-4000-8000-000000000002", "alice"),
+        ] {
+            store
+                .insert_placement(&NewPlacement {
+                    id,
+                    tenant,
+                    kind: "gradle",
+                    key_hash: "k",
+                    repo: "demo",
+                    tasks: &tasks,
+                    dir: "/home/demo",
+                    workspace_hash: "ws",
+                    client_worker: "laptop",
+                    chosen_worker: "builder",
+                    local: false,
+                    policy: PlacementPolicy::Fastest,
+                    reason: "fastest",
+                    warm: false,
+                    expected_peak_mb: 2048,
+                    expected_duration_secs: 60.0,
+                    candidates: &[],
+                    created_at: 1000,
+                })
+                .unwrap();
+        }
+        // The short ID printed by `relevo status` resolves within the caller's tenant only.
+        let rec = store.get_placement("alice", "142c0b7d").unwrap().unwrap();
+        assert_eq!(rec.id, "142c0b7d-c142-443e-91cd-7d5a509fea1e");
+        // Ambiguous, too short or wildcard prefixes resolve to nothing.
+        assert!(store.get_placement("alice", "9e1f0000").unwrap().is_none());
+        assert!(store.get_placement("alice", "142c").unwrap().is_none());
+        assert!(store.get_placement("alice", "%%%%%%%%").unwrap().is_none());
+        assert!(store.get_placement("carol", "142c0b7d").unwrap().is_none());
+    }
 
     #[test]
     fn ewma_learns_warm_cold_penalty_peak_and_upload() {
