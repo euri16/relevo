@@ -848,6 +848,26 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
                 .collect::<String>()
             }),
         );
+    // Its killed run leaves a partial output, which it offers to a fetch.
+    let killed_out = tmp.path().join("killed-run");
+    fs::create_dir_all(killed_out.join("out")).unwrap();
+    fs::write(killed_out.join("out/partial.bin"), "cut short").unwrap();
+    let archive =
+        relevo::sync::pack_zstd_tar(&killed_out, &["out/partial.bin".to_string()]).unwrap();
+    let fake = fake
+        .route(
+            "/v1/workspaces/{hash}/fetch-manifest",
+            axum::routing::post(|| async {
+                axum::Json(serde_json::json!({"needed": ["out/partial.bin"], "deleted": []}))
+            }),
+        )
+        .route(
+            "/v1/workspaces/{hash}/fetch-download",
+            axum::routing::post(move || {
+                let archive = archive.clone();
+                async move { archive }
+            }),
+        );
     let fake_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fake_url = format!("http://{}", fake_listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(fake_listener, fake).await });
@@ -870,7 +890,7 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
     let client_toml = tmp.path().join("client.toml");
     fs::write(
         &client_toml,
-        "[kinds.capped]\nrerun_after_cap_kill = true\n",
+        "[kinds.capped]\nrerun_after_cap_kill = true\nfetch = [\"out/**\"]\n",
     )
     .unwrap();
     let client = |args: &[&str]| {
@@ -1065,6 +1085,10 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
         "{stderr}"
     );
     assert_eq!(acquires(), 3, "no rerun took a turn");
+    // A run that does not run again here is fetched as usual.
+    let partial = workdir.join("out/partial.bin");
+    assert!(partial.exists(), "{stderr}");
+    fs::remove_file(&partial).unwrap();
 
     // Without a held turn (the hook refuses it), there is no rerun either.
     fs::write(tmp.path().join("reject"), "").unwrap();
@@ -1092,6 +1116,15 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
         "{stderr}"
     );
     assert_eq!(stdout.trim(), "4", "the rerun must run after its turn");
+    // The killed run's outputs stay on the worker: the rerun starts from the workspace.
+    assert!(
+        stderr.contains("not fetching the outputs of the run killed on tight"),
+        "{stderr}"
+    );
+    assert!(
+        !partial.exists(),
+        "the rerun found the killed run's outputs"
+    );
     let out = client(&["status", "--json"]).output().await.unwrap();
     let status: StatusResponse = serde_json::from_slice(&out.stdout).unwrap();
     let capped: Vec<_> = status

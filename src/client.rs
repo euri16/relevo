@@ -160,6 +160,19 @@ fn no_rerun_reason(cfg: &ClientConfig, req: &PlacementRequest) -> Option<String>
     forced.map(|worker| format!("the run was forced onto {worker}"))
 }
 
+/// Say that a run killed at its memory cap, which may run again here, is not fetched.
+fn note_outputs_left(worker: &str, prefix: &str, log_path: Option<&Path>, quiet: bool) {
+    let note = format!(
+        "{prefix}[relevo] not fetching the outputs of the run killed on {worker}: they are cut short, and it may run again here\n"
+    );
+    if let Some(lp) = log_path {
+        append_log_bytes(lp, note.as_bytes());
+    }
+    if !quiet {
+        eprint!("{note}");
+    }
+}
+
 /// Say why a job killed at its memory cap does not run again here.
 fn report_no_rerun(why: &str, prefix: &str, log_path: Option<&Path>, quiet: bool) -> String {
     let note = format!("not running it again locally: {why}");
@@ -1486,7 +1499,19 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
     let mut code = exit.code;
     let mut reason = placement.reason.clone();
     let mut interrupted = false;
+    // A run that will run again here leaves its outputs on the worker: a kill at the cap
+    // cut them short, and fetched they would come first, newer than the workspace.
+    let may_rerun = exit.rerun_after_cap_kill() && no_rerun_reason(cfg, &job_req).is_none();
+    if may_rerun {
+        note_outputs_left(
+            &placement.worker,
+            "",
+            log_path.as_deref(),
+            suppress_raw_stdio,
+        );
+    }
     if !fetch_globs.is_empty()
+        && !may_rerun
         && let Err(err) = sync_down(
             &http,
             cfg,
@@ -2617,8 +2642,14 @@ async fn execute_one_shard(
     let exit = exit_info.unwrap_or(JobExit::interrupted(1));
     let mut code = exit.code;
     let mut interrupted = false;
+    // A shard that will run again here leaves its outputs on the worker (see run_detailed).
+    let may_rerun = exit.rerun_after_cap_kill() && no_rerun_reason(&cfg, &req).is_none();
+    if may_rerun {
+        note_outputs_left(&placement.worker, &prefix, None, false);
+    }
     // Fetch test results without deleting sibling shards' or local files.
     if !fetch_globs.is_empty()
+        && !may_rerun
         && let Err(err) = sync_down(
             &http,
             &cfg,
