@@ -20,6 +20,7 @@
 //! is recorded or found.
 
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 use std::time::Duration;
 
 /// A turn a process holds, as its record says.
@@ -47,9 +48,71 @@ pub fn key_fingerprint(coordinator_url: &str, token: &str) -> String {
     h.finalize().to_hex()[..32].to_string()
 }
 
-/// `<state dir>/turns`.
+/// `<state dir>/turns`, created private, or `None` (said once) when it cannot be used.
 fn turns_dir() -> Option<PathBuf> {
-    Some(crate::runs::state_dir().join("turns"))
+    static WARNED: Once = Once::new();
+    let dir = match crate::runs::state_dir() {
+        Ok(d) => d.join("turns"),
+        Err(err) => {
+            WARNED.call_once(|| eprintln!("[relevo] warning: no memory turn records: {err:#}"));
+            return None;
+        }
+    };
+    match private_dir(&dir) {
+        Ok(false) => Some(dir),
+        Ok(true) => {
+            eprintln!(
+                "[relevo] made {} private: other users could write to it",
+                dir.display()
+            );
+            Some(dir)
+        }
+        Err(why) => {
+            WARNED.call_once(|| {
+                eprintln!(
+                    "[relevo] warning: not using {} for memory turn records: {why}",
+                    dir.display()
+                )
+            });
+            None
+        }
+    }
+}
+
+/// Create `dir` and its parents (mode 0700), or check the one there: it must be a
+/// directory, not a link, owned by this user. One that others can write to is made
+/// private, and the answer is `true`. An error says why `dir` cannot be used.
+#[cfg(unix)]
+pub fn private_dir(dir: &Path) -> Result<bool, String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("cannot create it ({e})"))?;
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("cannot read it ({e})"))?;
+    if !meta.file_type().is_dir() {
+        return Err("it is not a directory".to_string());
+    }
+    let uid = crate::security::current_uid();
+    if meta.uid() != uid {
+        return Err(format!(
+            "it belongs to uid {}, not to you (uid {uid})",
+            meta.uid()
+        ));
+    }
+    if meta.mode() & 0o022 == 0 {
+        return Ok(false);
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("other users can write to it, and it cannot be made private ({e})"))?;
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+pub fn private_dir(dir: &Path) -> Result<bool, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create it ({e})"))?;
+    Ok(false)
 }
 
 /// Ticket ids name files: only plain ids are recorded.
@@ -121,7 +184,7 @@ mod imp {
     use std::collections::HashMap;
     use std::fs;
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -170,10 +233,6 @@ mod imp {
         let (Some(ns), Some((_, start))) = (pid_namespace(), stat_of(holder)) else {
             return Ok(());
         };
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
         let tmp = dir.join(format!(".{ticket}.tmp"));
         let mut f = fs::OpenOptions::new()
             .write(true)
@@ -401,9 +460,31 @@ mod imp {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The records' directory is created private; one others can write to is made private,
+    /// and one that is not this user's is refused.
+    #[test]
+    fn the_records_directory_is_private_and_this_users() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state/turns");
+        assert_eq!(private_dir(&dir), Ok(false));
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(private_dir(&dir), Ok(true));
+        assert_eq!(mode(&dir), 0o700);
+        if crate::security::current_uid() != 0 {
+            let refused = private_dir(Path::new("/")).unwrap_err();
+            assert!(refused.contains("belongs to uid 0"), "{refused}");
+        }
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert_eq!(private_dir(&link), Err("it is not a directory".to_string()));
+    }
 
     /// Fingerprints differ by key and by coordinator, and do not contain the key.
     #[test]

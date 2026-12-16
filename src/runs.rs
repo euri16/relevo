@@ -84,24 +84,31 @@ pub struct RunResultOutput {
     pub failed_tests: Vec<String>,
 }
 
-/// Return the base state directory for local run logs and detached run metadata.
-pub fn state_dir() -> PathBuf {
-    if let Ok(v) = std::env::var("RELEVO_STATE_DIR")
-        && !v.trim().is_empty()
-    {
-        return PathBuf::from(v);
+/// Return the base state directory for local run logs, detached run metadata and memory
+/// turn records: `RELEVO_STATE_DIR`, else `$XDG_STATE_HOME/relevo`, else
+/// `~/.cache/relevo`, else `$XDG_RUNTIME_DIR/relevo`. Never a shared directory such as
+/// `/tmp`, where another user could create it first.
+pub fn state_dir() -> Result<PathBuf> {
+    state_dir_from(|name| std::env::var(name).ok())
+}
+
+fn state_dir_from(var: impl Fn(&str) -> Option<String>) -> Result<PathBuf> {
+    let set = |name: &str| var(name).filter(|v| !v.trim().is_empty());
+    if let Some(v) = set("RELEVO_STATE_DIR") {
+        return Ok(PathBuf::from(v));
     }
-    if let Ok(v) = std::env::var("XDG_STATE_HOME")
-        && !v.trim().is_empty()
-    {
-        return PathBuf::from(v).join("relevo");
+    if let Some(v) = set("XDG_STATE_HOME") {
+        return Ok(PathBuf::from(v).join("relevo"));
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(".cache/relevo");
+    if let Some(home) = set("HOME") {
+        return Ok(PathBuf::from(home).join(".cache/relevo"));
     }
-    PathBuf::from("/tmp/relevo-state")
+    if let Some(v) = set("XDG_RUNTIME_DIR") {
+        return Ok(PathBuf::from(v).join("relevo"));
+    }
+    anyhow::bail!(
+        "no directory for relevo's state: set RELEVO_STATE_DIR, XDG_STATE_HOME, HOME or XDG_RUNTIME_DIR"
+    )
 }
 
 pub fn run_dir(run_id: &str) -> Result<PathBuf> {
@@ -113,7 +120,7 @@ pub fn run_dir(run_id: &str) -> Result<PathBuf> {
     {
         anyhow::bail!("invalid run id '{run_id}'");
     }
-    Ok(state_dir().join("runs").join(run_id))
+    Ok(state_dir()?.join("runs").join(run_id))
 }
 
 pub fn ensure_run_dir(run_id: &str) -> Result<(PathBuf, PathBuf)> {
@@ -304,6 +311,34 @@ pub fn read_log_text(path: &Path, tail: Option<usize>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The state directory never falls back to a shared directory another user could
+    /// create first: without `HOME` it is the user's runtime directory, or there is none.
+    #[test]
+    fn the_state_directory_is_never_a_shared_one() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert_eq!(
+            state_dir_from(env(&[
+                ("HOME", "/home/u"),
+                ("XDG_RUNTIME_DIR", "/run/user/1")
+            ]))
+            .unwrap(),
+            PathBuf::from("/home/u/.cache/relevo")
+        );
+        assert_eq!(
+            state_dir_from(env(&[("HOME", " "), ("XDG_RUNTIME_DIR", "/run/user/1")])).unwrap(),
+            PathBuf::from("/run/user/1/relevo")
+        );
+        let err = state_dir_from(env(&[])).unwrap_err().to_string();
+        assert!(err.contains("set RELEVO_STATE_DIR"), "{err}");
+    }
 
     #[test]
     fn extracts_kotlin_java_rust_gradle_errors_and_failed_tests() {
