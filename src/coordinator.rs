@@ -21,7 +21,9 @@ use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
 use crate::cache::CacheStore;
-use crate::config::{CoordinatorConfig, CoordinatorWorkerConfig, TenantConfig};
+use crate::config::{
+    ClientKeyMatch, CoordinatorConfig, CoordinatorWorkerConfig, TenantClientKey, TenantConfig,
+};
 use crate::placement::{ActiveTicketInfo, PlacementParams, WorkerSnapshot, evaluate_placement};
 use crate::protocol::{
     AdminConfigResponse, AdminTenantKeyRequest, AdminTenantSummary, AdminWorkerSummary,
@@ -220,12 +222,19 @@ impl CoordinatorState {
     }
 
     async fn authenticate_tenant(&self, headers: &HeaderMap) -> Option<TenantConfig> {
+        self.authenticate_client(headers).await.map(|(t, _)| t)
+    }
+
+    /// Authenticate a tenant client key and return what the key is bound to.
+    async fn authenticate_client(
+        &self,
+        headers: &HeaderMap,
+    ) -> Option<(TenantConfig, ClientKeyMatch)> {
         let token = bearer_token(headers)?;
         let tenants = self.tenants.read().await;
         tenants
             .iter()
-            .find(|t| t.matches_client_token(token))
-            .cloned()
+            .find_map(|t| t.match_client_token(token).map(|m| (t.clone(), m)))
     }
 
     async fn authenticate_worker(&self, headers: &HeaderMap) -> Option<CoordinatorWorkerConfig> {
@@ -956,11 +965,12 @@ async fn verify_job_token(
 async fn create_placement(
     State(state): State<Arc<CoordinatorState>>,
     headers: HeaderMap,
-    Json(req): Json<PlacementRequest>,
+    Json(mut req): Json<PlacementRequest>,
 ) -> Result<Json<PlacementResponse>, (StatusCode, String)> {
-    let Some(tenant_cfg) = state.authenticate_tenant(&headers).await else {
+    let Some((tenant_cfg, key_match)) = state.authenticate_client(&headers).await else {
         return Err((StatusCode::UNAUTHORIZED, "invalid tenant token".to_string()));
     };
+    req.client_worker = enforce_client_worker(&key_match, &req.client_worker)?;
 
     let dir_path = Path::new(&req.dir);
     validate_clean_abs_dir(dir_path).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -975,6 +985,25 @@ async fn create_placement(
 
     let resp = state.place_one(&tenant_cfg, &req, now).await?;
     Ok(Json(resp))
+}
+
+/// Resolve the `client_worker` a placement may use. A key bound to a client worker
+/// may omit the name (the bound one is used) but may not declare another one.
+fn enforce_client_worker(
+    key_match: &ClientKeyMatch,
+    declared: &str,
+) -> Result<String, (StatusCode, String)> {
+    let declared = declared.trim();
+    match &key_match.client_worker {
+        None => Ok(declared.to_string()),
+        Some(bound) if declared.is_empty() || declared == bound => Ok(bound.clone()),
+        Some(bound) => Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "this client key is bound to client_worker {bound:?}; it cannot place jobs as {declared:?}"
+            ),
+        )),
+    }
 }
 
 fn derive_machine_key(wcfg: &CoordinatorWorkerConfig, url: Option<&str>) -> Option<String> {
@@ -1005,11 +1034,12 @@ fn derive_machine_key(wcfg: &CoordinatorWorkerConfig, url: Option<&str>) -> Opti
 async fn create_batch_placement(
     State(state): State<Arc<CoordinatorState>>,
     headers: HeaderMap,
-    Json(req): Json<BatchPlacementRequest>,
+    Json(mut req): Json<BatchPlacementRequest>,
 ) -> Result<Json<BatchPlacementResponse>, (StatusCode, String)> {
-    let Some(tenant_cfg) = state.authenticate_tenant(&headers).await else {
+    let Some((tenant_cfg, key_match)) = state.authenticate_client(&headers).await else {
         return Err((StatusCode::UNAUTHORIZED, "invalid tenant token".to_string()));
     };
+    req.client_worker = enforce_client_worker(&key_match, &req.client_worker)?;
     if req.shards.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1347,6 +1377,11 @@ async fn admin_get_config(
             name: t.name.clone(),
             client_key_count: t.key_count(),
             client_uid: t.client_uid,
+            bound_client_workers: t
+                .clients
+                .iter()
+                .filter_map(|c| c.client_worker.clone())
+                .collect(),
         })
         .collect();
     let workers = state
@@ -1439,13 +1474,31 @@ async fn admin_add_tenant_key(
     let Some(tenant) = tenants.iter_mut().find(|t| t.name == name) else {
         return Err(StatusCode::NOT_FOUND);
     };
-    if tenant.token_hash != req.token_hash
-        && !tenant
-            .client_token_hashes
-            .iter()
-            .any(|h| h == &req.token_hash)
-    {
-        tenant.client_token_hashes.push(req.token_hash);
+    let bound = req
+        .client_worker
+        .as_deref()
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .map(str::to_string);
+    match bound {
+        // A binding replaces any earlier entry of the same key, bound or not.
+        Some(worker) => {
+            if tenant.token_hash == req.token_hash {
+                tenant.token_hash.clear();
+            }
+            tenant.client_token_hashes.retain(|h| h != &req.token_hash);
+            tenant.clients.retain(|c| c.token_hash != req.token_hash);
+            tenant.clients.push(TenantClientKey {
+                token_hash: req.token_hash,
+                client_worker: Some(worker),
+            });
+        }
+        // Without a binding, an existing key is left as it is (never silently unbound).
+        None => {
+            if !tenant.has_key_hash(&req.token_hash) {
+                tenant.client_token_hashes.push(req.token_hash);
+            }
+        }
     }
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -1469,9 +1522,10 @@ async fn admin_revoke_tenant_key(
         tenant.token_hash.clear();
         removed = true;
     }
-    let before = tenant.client_token_hashes.len();
+    let before = tenant.client_token_hashes.len() + tenant.clients.len();
     tenant.client_token_hashes.retain(|h| h != &req.token_hash);
-    if tenant.client_token_hashes.len() < before {
+    tenant.clients.retain(|c| c.token_hash != req.token_hash);
+    if tenant.client_token_hashes.len() + tenant.clients.len() < before {
         removed = true;
     }
     if !removed {
@@ -1497,12 +1551,14 @@ mod tests {
                     name: "alice".to_string(),
                     token_hash: hash_token("alice-secret"),
                     client_token_hashes: Vec::new(),
+                    clients: Vec::new(),
                     client_uid: None,
                 },
                 TenantConfig {
                     name: "bob".to_string(),
                     token_hash: hash_token("bob-secret"),
                     client_token_hashes: Vec::new(),
+                    clients: Vec::new(),
                     client_uid: None,
                 },
             ],
@@ -1659,6 +1715,147 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bound_client_key_fixes_its_client_worker() {
+        let mut cfg = test_config();
+        cfg.admin_token_hashes = vec![hash_token("admin-secret")];
+        cfg.tenants[0].clients = vec![TenantClientKey {
+            token_hash: hash_token("alice-laptop-key"),
+            client_worker: Some("laptop".to_string()),
+        }];
+        let state = CoordinatorState::new(cfg, Store::open_in_memory().unwrap()).unwrap();
+        let (addr, _h) = start_server_with_state(Arc::clone(&state), "127.0.0.1:0")
+            .await
+            .unwrap();
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+        http.post(format!("{base}/v1/workers/heartbeat"))
+            .bearer_auth("w-alice")
+            .json(&test_heartbeat(
+                "alice-box",
+                "alice",
+                "http://127.0.0.1:9999",
+            ))
+            .send()
+            .await
+            .unwrap();
+
+        let place = |key: &'static str, client_worker: &'static str| {
+            let http = http.clone();
+            let base = base.clone();
+            async move {
+                http.post(format!("{base}/v1/placements"))
+                    .bearer_auth(key)
+                    .json(&test_placement_request(client_worker))
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // The bound key places as its own client worker, or with no name at all.
+        let ok = place("alice-laptop-key", "laptop").await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        let ok: PlacementResponse = ok.json().await.unwrap();
+        assert_eq!(
+            ok.workspace_hash,
+            crate::protocol::workspace_hash("laptop", "/tmp/demo")
+        );
+        let unnamed: PlacementResponse = place("alice-laptop-key", "").await.json().await.unwrap();
+        assert_eq!(unnamed.workspace_hash, ok.workspace_hash);
+
+        // Declaring another client worker is refused, for single and batch placements.
+        let r = place("alice-laptop-key", "alice-box").await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let batch = http
+            .post(format!("{base}/v1/placements/batch"))
+            .bearer_auth("alice-laptop-key")
+            .json(&BatchPlacementRequest {
+                kind: "default".to_string(),
+                dir: "/tmp/demo".to_string(),
+                client_worker: "alice-box".to_string(),
+                dir_size_bytes: Some(10),
+                where_override: None,
+                shards: vec![BatchShardSpec {
+                    shard_id: "s1".to_string(),
+                    key: JobKey {
+                        repo: "demo".to_string(),
+                        tasks: vec!["test".to_string()],
+                    },
+                    args: vec!["test".to_string()],
+                }],
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(batch.status(), StatusCode::FORBIDDEN);
+
+        // Unbound keys keep declaring any name.
+        let r = place("alice-secret", "alice-box").await;
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // The admin API binds an existing unbound key, and revoke removes bound keys.
+        let r = http
+            .post(format!("{base}/v1/admin/tenants/alice/keys"))
+            .bearer_auth("admin-secret")
+            .json(&AdminTenantKeyRequest {
+                token_hash: hash_token("alice-secret"),
+                client_worker: Some("desk".to_string()),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+        assert_eq!(
+            place("alice-secret", "alice-box").await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(place("alice-secret", "desk").await.status(), StatusCode::OK);
+        let view: AdminConfigResponse = http
+            .get(format!("{base}/v1/admin/config"))
+            .bearer_auth("admin-secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let alice = view.tenants.iter().find(|t| t.name == "alice").unwrap();
+        assert_eq!(alice.client_key_count, 2);
+        assert_eq!(alice.bound_client_workers, vec!["laptop", "desk"]);
+
+        // Adding the same key again without a binding does not unbind it.
+        http.post(format!("{base}/v1/admin/tenants/alice/keys"))
+            .bearer_auth("admin-secret")
+            .json(&AdminTenantKeyRequest {
+                token_hash: hash_token("alice-secret"),
+                client_worker: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            place("alice-secret", "alice-box").await.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let r = http
+            .delete(format!("{base}/v1/admin/tenants/alice/keys"))
+            .bearer_auth("admin-secret")
+            .json(&AdminTenantKeyRequest {
+                token_hash: hash_token("alice-laptop-key"),
+                client_worker: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+        assert_eq!(
+            place("alice-laptop-key", "laptop").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
     async fn tenant_isolation_and_ticket_expiry() {
         let cfg = test_config();
         let store = Store::open_in_memory().unwrap();
@@ -1777,12 +1974,14 @@ mod tests {
                     name: "alice".to_string(),
                     token_hash: hash_token("alice-secret"),
                     client_token_hashes: Vec::new(),
+                    clients: Vec::new(),
                     client_uid: None,
                 },
                 TenantConfig {
                     name: "bob".to_string(),
                     token_hash: hash_token("bob-secret"),
                     client_token_hashes: Vec::new(),
+                    clients: Vec::new(),
                     client_uid: None,
                 },
             ],

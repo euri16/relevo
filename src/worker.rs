@@ -1312,6 +1312,7 @@ mod tests {
             name: "t1".to_string(),
             token_hash: hash_token("tenant-tok"),
             client_token_hashes: Vec::new(),
+            clients: Vec::new(),
             client_uid: None,
         });
         coord_cfg.workers.push(CoordinatorWorkerConfig {

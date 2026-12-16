@@ -365,6 +365,9 @@ pub struct AdminTenantSummary {
     pub name: String,
     pub client_key_count: usize,
     pub client_uid: Option<u32>,
+    /// Client worker names that bound client keys are fixed to (no hashes).
+    #[serde(default)]
+    pub bound_client_workers: Vec<String>,
 }
 
 /// Sanitized worker summary returned by `GET /v1/admin/config`.
@@ -397,6 +400,9 @@ pub struct AdminConfigResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminTenantKeyRequest {
     pub token_hash: String,
+    /// On add: bind the key to this client worker name. Ignored on revoke.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_worker: Option<String>,
 }
 
 /// Compute the deterministic workspace directory hash for `(client_worker, dir)`.

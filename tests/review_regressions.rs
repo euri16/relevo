@@ -161,12 +161,14 @@ async fn finding_2_concurrent_placements_and_cross_tenant_machine_capacity() {
                 name: "alice".to_string(),
                 token_hash: hash_token("alice-tok"),
                 client_token_hashes: Vec::new(),
+                clients: Vec::new(),
                 client_uid: None,
             },
             TenantConfig {
                 name: "bob".to_string(),
                 token_hash: hash_token("bob-tok"),
                 client_token_hashes: Vec::new(),
+                clients: Vec::new(),
                 client_uid: None,
             },
         ],
@@ -358,6 +360,7 @@ async fn findings_7_8_10_11_security_fetch_fallback_and_token_expiry() {
             name: "t1".to_string(),
             token_hash: hash_token(tenant_tok),
             client_token_hashes: Vec::new(),
+            clients: Vec::new(),
             client_uid: None,
         }],
         workers: vec![CoordinatorWorkerConfig {
@@ -597,6 +600,7 @@ async fn findings_4_and_5_gradle_subproject_and_valuesource_dedupe() {
             name: "dev".to_string(),
             token_hash: hash_token(tenant_tok),
             client_token_hashes: Vec::new(),
+            clients: Vec::new(),
             client_uid: None,
         }],
         workers: vec![CoordinatorWorkerConfig {

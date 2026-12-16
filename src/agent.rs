@@ -533,6 +533,7 @@ pub async fn admin_mutate_tenant_key(
     cfg: &ClientConfig,
     tenant: &str,
     token_hash: &str,
+    client_worker: Option<&str>,
     revoke: bool,
 ) -> Result<serde_json::Value> {
     let tok = require_admin_token(cfg)?;
@@ -552,6 +553,7 @@ pub async fn admin_mutate_tenant_key(
         .timeout(Duration::from_secs(cfg.request_timeout_secs.max(1)))
         .json(&AdminTenantKeyRequest {
             token_hash: token_hash.to_string(),
+            client_worker: client_worker.map(str::to_string),
         })
         .send()
         .await

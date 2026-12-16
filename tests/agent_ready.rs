@@ -76,6 +76,7 @@ async fn agent_cli_summary_json_explain_lifeline_and_exit_codes() {
             name: "eng".to_string(),
             token_hash: String::new(),
             client_token_hashes: vec![hash_token(client_tok)],
+            clients: Vec::new(),
             client_uid: None,
         }],
         workers: vec![CoordinatorWorkerConfig {
@@ -311,6 +312,7 @@ async fn agent_detach_wait_timeout_logs_and_cancel() {
             name: "eng".to_string(),
             token_hash: hash_token(client_tok),
             client_token_hashes: Vec::new(),
+            clients: Vec::new(),
             client_uid: None,
         }],
         workers: vec![CoordinatorWorkerConfig {
@@ -513,6 +515,7 @@ async fn client_key_vs_admin_key_isolation_and_live_key_rotation() {
             name: "agents".to_string(),
             token_hash: String::new(),
             client_token_hashes: vec![hash_token(client_tok_1)],
+            clients: Vec::new(),
             client_uid: None,
         }],
         workers: Vec::new(),
@@ -711,6 +714,7 @@ async fn mcp_stdio_server_lists_and_executes_tools() {
             name: "mcp".to_string(),
             token_hash: String::new(),
             client_token_hashes: vec![hash_token(client_tok)],
+            clients: Vec::new(),
             client_uid: None,
         }],
         workers: vec![CoordinatorWorkerConfig {

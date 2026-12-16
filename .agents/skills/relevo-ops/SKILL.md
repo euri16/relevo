@@ -17,6 +17,7 @@ Never pass plaintext tokens on a command line or commit them to git.
    ```
 2. Put only the `blake3:...` hashes in `coordinator.toml` (`[[tenants]]` and `[[workers]]`).
 3. Supply plaintext tokens to workers via `RELEVO_WORKER_TOKEN` and to clients via `RELEVO_TOKEN` or a `0600` `~/.config/relevo/client.toml`.
+4. Bind each client key used on one machine to that machine's client worker with a `[[tenants.clients]]` entry (`token_hash` plus `client_worker`), or at runtime with `relevo admin add-key --tenant <t> --client-worker <name>` (hash on stdin). A bound key gets `403` when it declares another `client_worker`. Keys in `client_token_hashes` stay unbound.
 
 ## Worker isolation and memory limits
 

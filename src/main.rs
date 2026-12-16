@@ -321,6 +321,10 @@ enum AdminAction {
         /// Client token hash (`blake3:...`). If omitted, read from stdin.
         #[arg(long)]
         token_hash: Option<String>,
+        /// Bind the key to this client worker: placements made with it can only come
+        /// from that worker name.
+        #[arg(long)]
+        client_worker: Option<String>,
         /// Output JSON
         #[arg(long)]
         json: bool,
@@ -759,12 +763,24 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 AdminAction::AddKey {
                     tenant,
                     token_hash,
+                    client_worker,
                     json,
                 } => {
                     let hash = read_hash_arg_or_stdin(token_hash)?;
-                    let resp = agent::admin_mutate_tenant_key(&cfg, &tenant, &hash, false).await?;
+                    let resp = agent::admin_mutate_tenant_key(
+                        &cfg,
+                        &tenant,
+                        &hash,
+                        client_worker.as_deref(),
+                        false,
+                    )
+                    .await?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&resp)?);
+                    } else if let Some(w) = client_worker {
+                        println!(
+                            "added client key for tenant {tenant}, bound to client worker {w}"
+                        );
                     } else {
                         println!("added client key for tenant {tenant}");
                     }
@@ -775,7 +791,8 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                     json,
                 } => {
                     let hash = read_hash_arg_or_stdin(token_hash)?;
-                    let resp = agent::admin_mutate_tenant_key(&cfg, &tenant, &hash, true).await?;
+                    let resp =
+                        agent::admin_mutate_tenant_key(&cfg, &tenant, &hash, None, true).await?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&resp)?);
                     } else {

@@ -233,24 +233,72 @@ pub struct TenantConfig {
     pub name: String,
     #[serde(default)]
     pub token_hash: String,
+    /// Client keys that may declare any `client_worker` name.
     #[serde(default)]
     pub client_token_hashes: Vec<String>,
+    /// Client keys with their own settings (`[[tenants.clients]]`), such as a fixed
+    /// `client_worker`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clients: Vec<TenantClientKey>,
     #[serde(default)]
     pub client_uid: Option<u32>,
 }
 
+/// One tenant client key declared under `[[tenants.clients]]`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TenantClientKey {
+    pub token_hash: String,
+    /// When set, placements made with this key always come from this client worker: a
+    /// request that declares another `client_worker` is refused with `403`.
+    #[serde(default)]
+    pub client_worker: Option<String>,
+}
+
+/// What a client token is allowed to do within its tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientKeyMatch {
+    /// The client worker this key is bound to, if any.
+    pub client_worker: Option<String>,
+}
+
 impl TenantConfig {
-    pub fn matches_client_token(&self, token: &str) -> bool {
-        if !self.token_hash.is_empty() && crate::security::verify_token(token, &self.token_hash) {
-            return true;
+    /// Match `token` against this tenant's client keys. A key listed both bound and
+    /// unbound counts as bound, so a binding can never be bypassed.
+    pub fn match_client_token(&self, token: &str) -> Option<ClientKeyMatch> {
+        let verify = |h: &str| !h.is_empty() && crate::security::verify_token(token, h);
+        if let Some(c) = self.clients.iter().find(|c| verify(&c.token_hash)) {
+            return Some(ClientKeyMatch {
+                client_worker: c
+                    .client_worker
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_string),
+            });
         }
-        self.client_token_hashes
-            .iter()
-            .any(|h| !h.is_empty() && crate::security::verify_token(token, h))
+        if verify(&self.token_hash) || self.client_token_hashes.iter().any(|h| verify(h)) {
+            return Some(ClientKeyMatch {
+                client_worker: None,
+            });
+        }
+        None
+    }
+
+    pub fn matches_client_token(&self, token: &str) -> bool {
+        self.match_client_token(token).is_some()
     }
 
     pub fn key_count(&self) -> usize {
-        usize::from(!self.token_hash.is_empty()) + self.client_token_hashes.len()
+        usize::from(!self.token_hash.is_empty())
+            + self.client_token_hashes.len()
+            + self.clients.len()
+    }
+
+    /// Whether `hash` is already one of this tenant's client keys, bound or not.
+    pub fn has_key_hash(&self, hash: &str) -> bool {
+        self.token_hash == hash
+            || self.client_token_hashes.iter().any(|h| h == hash)
+            || self.clients.iter().any(|c| c.token_hash == hash)
     }
 }
 
@@ -1047,6 +1095,11 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
         let coord = CoordinatorConfig::load(Some(&root.join("coordinator.toml"))).unwrap();
         assert_eq!(coord.tenants.len(), 1);
+        assert_eq!(coord.tenants[0].clients.len(), 1);
+        assert_eq!(
+            coord.tenants[0].clients[0].client_worker.as_deref(),
+            Some("workstation")
+        );
         assert_eq!(coord.workers.len(), 2);
         assert!(coord.workers.iter().any(|w| w.last_resort));
 
@@ -1073,6 +1126,46 @@ memory_sources = [
 
         let client = ClientConfig::load(Some(&root.join("client.toml"))).unwrap();
         assert_eq!(client.client_worker, "workstation");
+    }
+
+    #[test]
+    fn tenant_clients_bind_keys_and_keep_unbound_keys_working() {
+        let raw = r#"
+[[tenants]]
+name = "ua"
+client_token_hashes = ["HASH_FREE"]
+
+[[tenants.clients]]
+token_hash = "HASH_BOUND"
+client_worker = "sanson-ua"
+"#
+        .replace("HASH_FREE", &crate::security::hash_token("free-key"))
+        .replace("HASH_BOUND", &crate::security::hash_token("bound-key"));
+        let cfg: CoordinatorConfig = toml::from_str(&raw).unwrap();
+        let t = &cfg.tenants[0];
+        assert_eq!(t.key_count(), 2);
+        assert_eq!(
+            t.match_client_token("bound-key"),
+            Some(ClientKeyMatch {
+                client_worker: Some("sanson-ua".to_string())
+            })
+        );
+        assert_eq!(
+            t.match_client_token("free-key"),
+            Some(ClientKeyMatch {
+                client_worker: None
+            })
+        );
+        assert_eq!(t.match_client_token("other"), None);
+
+        // A key listed both bound and unbound counts as bound.
+        let mut both = t.clone();
+        both.client_token_hashes
+            .push(crate::security::hash_token("bound-key"));
+        assert_eq!(
+            both.match_client_token("bound-key").unwrap().client_worker,
+            Some("sanson-ua".to_string())
+        );
     }
 
     #[test]

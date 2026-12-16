@@ -45,6 +45,12 @@ client_token_hashes = [
 # Optional: enforce local directory UID match when coordinator shares filesystem with client
 # client_uid = 1000
 
+# Client keys bound to one client worker: placements made with them always come from
+# that worker name (a request declaring another client_worker gets 403).
+[[tenants.clients]]
+token_hash = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+client_worker = "workstation"
+
 [[workers]]
 name = "builder-1"
 tenant = "dev"
