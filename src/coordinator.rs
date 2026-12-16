@@ -81,13 +81,22 @@ struct ActiveTicketRecord {
     expected_duration_secs: f64,
     warm: bool,
     wait_secs: f64,
-    /// A lease may exist on the worker's admission hook (granted or still being asked
-    /// for), so ending the ticket must release it.
+    /// The ticket holds a lease from its worker's admission hook: a remote placement's
+    /// granted short check, or a local job's turn the worker said it holds.
     admitted: bool,
     /// A local job's wait for its turn, started by `POST /v1/tickets/{id}/admit`.
     local_admission: Option<Arc<LocalAdmission>>,
     created_at: i64,
     expires_at: i64,
+}
+
+impl ActiveTicketRecord {
+    /// Whether ending the ticket must tell its worker: it holds a lease, or a local
+    /// admission was asked for (the release then withdraws a request still waiting, or
+    /// wins over one that has not reached the worker yet).
+    fn needs_release(&self) -> bool {
+        self.admitted || self.local_admission.is_some()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -178,7 +187,7 @@ impl CoordinatorState {
             let _ = self
                 .store
                 .mark_placement_status(&t.ticket_id, "expired", now);
-            if t.admitted {
+            if t.needs_release() {
                 // Reaping runs under the placement lock; the release must not hold it.
                 self.spawn_release_worker_admission(&t.tenant, &t.worker, &t.ticket_id)
                     .await;
@@ -1070,7 +1079,8 @@ async fn worker_heartbeat(
     live.insert(key, record);
     drop(live);
 
-    // The worker releases admission leases of tickets missing from this list.
+    // The worker releases admission leases, and withdraws requests still waiting, of
+    // tickets missing from this list.
     let tickets: Vec<String> = state
         .active_tickets
         .read()
@@ -1427,9 +1437,7 @@ async fn admit_ticket(
                     true,
                 ),
                 Some((url, Some(admit_token), true)) => {
-                    // From here a lease may exist, so ending the ticket releases it (or
-                    // withdraws the request while the hook still waits).
-                    t.admitted = true;
+                    // From here ending the ticket tells the worker (`needs_release`).
                     let pending = LocalAdmission::start(
                         Arc::clone(&state),
                         AdmissionCall {
@@ -1511,6 +1519,9 @@ impl LocalAdmission {
         let started = Instant::now();
         tokio::spawn(async move {
             let answer = call_worker_admission(&state, &call).await;
+            if let Some(t) = state.active_tickets.write().await.get_mut(&call.ticket_id) {
+                t.admitted = answer.outcome == AdmissionOutcome::Admitted;
+            }
             info!(
                 ticket = %call.ticket_id,
                 tenant = %call.tenant,
@@ -1574,7 +1585,16 @@ async fn call_worker_admission(state: &CoordinatorState, call: &AdmissionCall) -
                 } else {
                     AdmissionOutcome::Rejected
                 });
-                (outcome, a.reason)
+                // A worker that does not say it holds the lease ran a short check: its
+                // lease lapses on its own, so the job has no held turn.
+                if outcome == AdmissionOutcome::Admitted && !a.held {
+                    (
+                        AdmissionOutcome::NotHeld,
+                        Some("the worker does not hold leases for local jobs".to_string()),
+                    )
+                } else {
+                    (outcome, a.reason)
+                }
             }
             Err(e) => (
                 AdmissionOutcome::Unavailable,
@@ -1637,7 +1657,7 @@ async fn finish_ticket(
 
     let now = now_epoch();
     if let Some(rec) = &removed
-        && rec.admitted
+        && rec.needs_release()
     {
         state
             .release_worker_admission(&rec.tenant, &rec.worker, &rec.ticket_id)
@@ -2105,6 +2125,7 @@ mod tests {
                             admitted: true,
                             reason: None,
                             outcome: None,
+                            held: false,
                         })
                     }
                 }),
@@ -2260,6 +2281,8 @@ mod tests {
         admits: std::sync::Mutex<Vec<AdmitRequest>>,
         releases: std::sync::Mutex<Vec<String>>,
         reject: std::sync::atomic::AtomicBool,
+        /// Answer like a worker that predates held leases (no `held`).
+        old_worker: std::sync::atomic::AtomicBool,
     }
 
     /// A stand-in worker admission endpoint that answers after `delay`.
@@ -2273,9 +2296,10 @@ mod tests {
                 post(move |Json(req): Json<AdmitRequest>| {
                     let fake = Arc::clone(&for_admit);
                     async move {
-                        fake.admits.lock().unwrap().push(req);
+                        fake.admits.lock().unwrap().push(req.clone());
                         tokio::time::sleep(delay).await;
                         let reject = fake.reject.load(Ordering::SeqCst);
+                        let held = !reject && req.hold && !fake.old_worker.load(Ordering::SeqCst);
                         Json(AdmitResponse {
                             admitted: !reject,
                             reason: reject.then(|| "admission hook rejected".to_string()),
@@ -2284,6 +2308,7 @@ mod tests {
                             } else {
                                 AdmissionOutcome::Admitted
                             }),
+                            held,
                         })
                     }
                 }),
@@ -2495,6 +2520,36 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(rec.admission.as_deref().unwrap().starts_with("rejected"));
+
+        // A worker that does not say it holds the lease degrades to a short check: the
+        // ticket is not marked as holding a lease and the outcome says so.
+        laptop.reject.store(false, Ordering::SeqCst);
+        laptop.old_worker.store(true, Ordering::SeqCst);
+        let unheld: PlacementResponse = http
+            .post(format!("{base}/v1/placements"))
+            .bearer_auth("alice-secret")
+            .json(&req)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let answer: TicketAdmitResponse = http
+            .post(format!("{base}/v1/tickets/{}/admit", unheld.ticket))
+            .bearer_auth("alice-secret")
+            .json(&TicketAdmitRequest {
+                wait_secs: Some(5),
+                answer_within_secs: Some(5),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(answer.outcome, AdmissionOutcome::NotHeld);
+        assert!(!state.active_tickets.read().await[&unheld.ticket].admitted);
 
         // Another tenant's key cannot see or admit the ticket.
         let r = http

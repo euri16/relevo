@@ -2306,6 +2306,9 @@ async fn take_local_turn(
         AdmissionOutcome::TimedOut => note(format!(
             "no memory turn on {worker} after {waited:.0}s; running locally anyway"
         )),
+        AdmissionOutcome::NotHeld => note(format!(
+            "{worker} cannot hold a memory turn for local jobs (an older worker); running locally without one"
+        )),
         AdmissionOutcome::Cancelled | AdmissionOutcome::Unavailable => note(format!(
             "could not take a memory turn on {worker} ({}{why}); running locally anyway",
             answer.outcome.as_str()

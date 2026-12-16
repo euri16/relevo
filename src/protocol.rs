@@ -192,6 +192,10 @@ pub enum AdmissionOutcome {
     Unavailable,
     /// The turn has not come yet; ask again.
     Waiting,
+    /// The hook admitted the job, but the worker did not keep the lease for it (a worker
+    /// that predates held leases treats every admit as a short check), so the job runs
+    /// without a held turn.
+    NotHeld,
 }
 
 impl AdmissionOutcome {
@@ -204,12 +208,13 @@ impl AdmissionOutcome {
             Self::NoHook => "no_hook",
             Self::Unavailable => "unavailable",
             Self::Waiting => "waiting",
+            Self::NotHeld => "not_held",
         }
     }
 
     /// Whether the job may run with the memory it reserved.
     pub fn grants(self) -> bool {
-        matches!(self, Self::Admitted | Self::NoHook)
+        matches!(self, Self::Admitted | Self::NoHook | Self::NotHeld)
     }
 }
 
@@ -221,6 +226,10 @@ pub struct AdmitResponse {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<AdmissionOutcome>,
+    /// The worker keeps the lease until it is released (the request asked to `hold` and
+    /// was admitted). Absent from older workers, which only ever run a short check.
+    #[serde(default)]
+    pub held: bool,
 }
 
 /// Request to `POST /v1/tickets/{id}/admit`: take the job's memory turn on the worker it

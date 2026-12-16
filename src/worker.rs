@@ -681,6 +681,7 @@ async fn admit_job(
         admitted: outcome.grants(),
         reason,
         outcome: Some(outcome),
+        held: opts.hold && outcome == AdmissionOutcome::Admitted,
     }))
 }
 
