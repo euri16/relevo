@@ -291,6 +291,35 @@ pub async fn place(
         .with_context(|| format!("directory ownership check failed for {}", abs_dir.display()))?;
 
     let http = build_http_client(cfg)?;
+
+    // A build started from inside a build that holds a memory turn here (a task that runs
+    // gradlew) is part of it: it runs locally under that turn instead of asking for its
+    // own, which would wait for the outer build while the outer build waits for it. Only a
+    // prepared placement takes a turn, so only it looks.
+    // A record whose ticket the coordinator no longer has (its build could not say it
+    // ended) is dropped, and the next one up is looked for.
+    for _ in 0..if prepare { 8 } else { 0 } {
+        let Some(turn) = crate::turns::held_by_ancestor() else {
+            break;
+        };
+        if ticket_is_active(&http, cfg, &turn.ticket).await == Some(false) {
+            crate::turns::forget(&turn.ticket);
+        } else {
+            return Ok(PlaceOutput {
+                worker: turn.worker.clone(),
+                ticket: None,
+                local: true,
+                reason: format!(
+                    "inside a build that holds a memory turn on {}; using its turn",
+                    turn.worker
+                ),
+                prepared: false,
+                upload_seconds: None,
+                admission: Some(INHERITED_TURN.to_string()),
+            });
+        }
+    }
+
     let kind_cfg = cfg.kind_config(kind);
     let repo = detect_repo_name(&abs_dir);
     let tasks = extract_tasks(kind, args);
@@ -376,6 +405,7 @@ pub async fn place(
         let admission =
             take_local_turn(&http, cfg, &placement.ticket, &placement.worker, true).await;
         renewer.abort();
+        record_held_turn(&placement.ticket, &placement.worker, admission.as_deref());
         return Ok(PlaceOutput {
             worker: placement.worker,
             ticket: Some(placement.ticket),
@@ -649,6 +679,11 @@ async fn place_local_fallback(
     let (worker, ticket, admission) = match turn {
         Some(t) => {
             t.renewer.abort();
+            record_held_turn(
+                &t.placement.ticket,
+                &t.placement.worker,
+                t.admission.as_deref(),
+            );
             (t.placement.worker, Some(t.placement.ticket), t.admission)
         }
         None => (cfg.client_worker.clone(), None, None),
@@ -661,6 +696,42 @@ async fn place_local_fallback(
         prepared: false,
         upload_seconds: None,
         admission,
+    }
+}
+
+/// The `admission` `relevo place` answers for a build inside another build that holds a
+/// memory turn here, whose turn it uses.
+pub const INHERITED_TURN: &str = "inherited";
+
+/// Record a turn `relevo place` took for the build that called it, when the worker holds
+/// it, so builds started from inside that build find it (see [`crate::turns`]).
+fn record_held_turn(ticket: &str, worker: &str, admission: Option<&str>) {
+    if admission == Some(AdmissionOutcome::Admitted.as_str()) {
+        crate::turns::record(ticket, worker);
+    }
+}
+
+/// Whether the coordinator still has `ticket`: `None` when it cannot say.
+async fn ticket_is_active(
+    http: &reqwest::Client,
+    cfg: &ClientConfig,
+    ticket: &str,
+) -> Option<bool> {
+    let resp = http
+        .get(format!(
+            "{}/v1/tickets/{}",
+            cfg.coordinator_url.trim_end_matches('/'),
+            ticket
+        ))
+        .bearer_auth(&cfg.token)
+        .timeout(Duration::from_secs(cfg.request_timeout_secs.max(1)))
+        .send()
+        .await
+        .ok()?;
+    match resp.status() {
+        s if s.is_success() => Some(true),
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE => Some(false),
+        _ => None,
     }
 }
 
@@ -2906,6 +2977,8 @@ pub async fn ticket_finish_once(
     seconds: f64,
     peak_mb: u64,
 ) -> Result<()> {
+    // The build that held this ticket's turn has ended, so no later build is inside it.
+    crate::turns::forget(ticket_id);
     let http = build_http_client(cfg)?;
     let url = format!(
         "{}/v1/tickets/{}",

@@ -46,6 +46,10 @@ Inspect available workers and their current free memory, active jobs, priority, 
 relevo status --json
 ```
 
+## Gradle builds inside builds
+
+- A Gradle task that runs `gradlew` (an `Exec` task, or a plain child process) builds under the outer build's memory turn: relevo does not make it wait for a second turn, which would only come once the outer build ended. The inner build's line reads `[relevo] running locally on <worker> (inside a build that holds a memory turn on <worker>; using its turn)`, or there is no line when it stepped aside through `RELEVO_ACTIVE=1`.
+
 ## Reading errors without flooding context
 
 1. Run with `--summary` (human-readable) or `--summary --json` (structured):

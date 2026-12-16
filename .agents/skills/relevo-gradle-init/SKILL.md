@@ -17,7 +17,7 @@ description: >-
 ## Hard rules for `assets/relevo.gradle`
 
 1. **Scope and recursion guard:** return immediately if `gradle.parent != null`, `RELEVO_ACTIVE == '1'`, or `RELEVO_DISABLE == '1'`.
-2. **Never mutate projects or tasks:** keep the script compatible with isolated projects and configuration cache.
+2. **Never mutate projects:** keep the script compatible with isolated projects and configuration cache. The one task setting is `RELEVO_ACTIVE=1` on `Exec` tasks of a local build, applied lazily with `withType(Exec).configureEach` through `gradle.lifecycle.beforeProject` (falling back to `gradle.allprojects` before Gradle 8.8), so a build such a task starts runs under this build's memory turn.
 3. **External process at configuration time:** always wrap `relevo place --kind gradle --dir <root> --prepare --json -- <args>` inside `ValueSource` (`ProviderFactory.of(...)`). Calling `ProcessBuilder.start()` directly in `init.d` fails Gradle 8 and 9 configuration cache.
 4. **Verify and upload BEFORE touching `StartParameter`:** `--prepare` checks the worker's `/health` endpoint and completes the Up sync. If anything fails, `relevo place` returns local fallback and `StartParameter` remains untouched.
 5. **Gradle 9 compatible redirection:** never call `setSettingsFile` or `setBuildFile` (removed in Gradle 9) and never inspect `StartParameter.getProperties()` (triggers deprecation warnings). Redirect remote runs using a stub directory at a stable path per build root and arguments, whose build files are only rewritten when their content changes, with `setCurrentDir(stubDir)`, `setProjectDir(stubDir)`, `setTaskNames(['relevoRemoteRun'])`, and `setExcludedTaskNames([])`. Read `--configuration-cache` via `BuildFeatures`.

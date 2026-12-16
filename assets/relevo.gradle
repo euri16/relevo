@@ -481,6 +481,20 @@ Map<String, Object> pending = RelevoEphemeralState.PENDING_DECISION.getAndSet(nu
 Map<String, Object> placement = (pending != null) ? (pending.placement as Map<String, Object>) : null
 
 if (decision == 'local' || placement == null) {
+    // A task of this build that runs Gradle again (an Exec task running gradlew) builds
+    // inside this build, under its turn: RELEVO_ACTIVE keeps it from placing itself or
+    // waiting for a turn of its own, which it would wait for until this build ends. Builds
+    // started otherwise (a plain child process) are recognised by `relevo place`.
+    // Lazily, through the isolated projects safe hook where Gradle has it (8.8 and later).
+    try {
+        gradle.lifecycle.beforeProject {
+            tasks.withType(org.gradle.api.tasks.Exec).configureEach { it.environment('RELEVO_ACTIVE', '1') }
+        }
+    } catch (Throwable ignored) {
+        gradle.allprojects { p ->
+            p.tasks.withType(org.gradle.api.tasks.Exec).configureEach { it.environment('RELEVO_ACTIVE', '1') }
+        }
+    }
     // Register AutoCloseable BuildService with BuildServiceParameters.None so it closes
     // cleanly in Gradle 7, 8, and 9 with configuration cache enabled.
     def provider = gradle.sharedServices.registerIfAbsent(
