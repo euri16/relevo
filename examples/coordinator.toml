@@ -55,6 +55,9 @@ priority = 10
 last_resort = false
 kinds = ["gradle", "default"]
 max_job_mb = 12288
+# Pin the URL clients and the coordinator use for this worker; heartbeats cannot change it.
+# Set it whenever jobs run as the worker's own OS user.
+# url = "http://100.64.0.2:7421"
 
 [[workers]]
 name = "workstation"

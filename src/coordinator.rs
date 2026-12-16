@@ -39,7 +39,11 @@ use crate::tls;
 
 #[derive(Debug, Clone)]
 struct LiveWorkerRecord {
+    /// URL the coordinator and clients use: the pinned `url` when configured, otherwise
+    /// the URL from the last heartbeat.
     url: String,
+    /// URL the worker reported in its last heartbeat.
+    reported_url: String,
     free_mb: u64,
     total_mb: u64,
     cores: usize,
@@ -94,6 +98,9 @@ pub struct CoordinatorState {
 
 impl CoordinatorState {
     pub fn new(config: CoordinatorConfig, store: Store) -> Result<Arc<Self>> {
+        for w in &config.workers {
+            w.validate()?;
+        }
         let store = Arc::new(store);
         let cache = match &config.cache_dir {
             Some(dir) => Some(Arc::new(CacheStore::new(
@@ -844,8 +851,32 @@ async fn worker_heartbeat(
         wcfg.max_jobs.max(hb.max_jobs)
     };
 
+    let reported_url = hb.url.trim_end_matches('/').to_string();
+    let mut live = state.live_workers.write().await;
+    let key = (wcfg.tenant.clone(), wcfg.name.clone());
+    let url = match wcfg.pinned_url() {
+        Some(pinned) => {
+            // Log once per change of the reported URL, not on every heartbeat.
+            let changed = live
+                .get(&key)
+                .is_none_or(|p| p.reported_url != reported_url);
+            if changed && pinned != reported_url {
+                warn!(
+                    tenant = %wcfg.tenant,
+                    worker = %wcfg.name,
+                    pinned = %pinned,
+                    reported = %reported_url,
+                    "ignoring heartbeat URL; worker URL is pinned in the coordinator config"
+                );
+            }
+            pinned
+        }
+        None => reported_url.clone(),
+    };
+
     let record = LiveWorkerRecord {
-        url: hb.url.trim_end_matches('/').to_string(),
+        url,
+        reported_url,
         free_mb: hb.free_mb,
         total_mb: hb.total_mb,
         cores: hb.cores.max(1),
@@ -858,9 +889,7 @@ async fn worker_heartbeat(
         live_daemons: hb.live_daemons,
         last_seen: now,
     };
-
-    let mut live = state.live_workers.write().await;
-    live.insert((wcfg.tenant.clone(), wcfg.name.clone()), record);
+    live.insert(key, record);
 
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -1335,6 +1364,7 @@ async fn admin_get_config(
             kinds: w.kinds.clone(),
             max_job_mb: w.max_job_mb,
             machine: w.machine.clone(),
+            url: w.pinned_url(),
         })
         .collect();
     Ok(Json(AdminConfigResponse {
@@ -1354,8 +1384,18 @@ async fn admin_upsert_worker(
     if worker_cfg.name.is_empty()
         || worker_cfg.tenant.is_empty()
         || !worker_cfg.token_hash.starts_with("blake3:")
+        || worker_cfg.validate().is_err()
     {
         return Err(StatusCode::BAD_REQUEST);
+    }
+    {
+        // Apply a new pinned URL (or its removal) right away instead of at the next heartbeat.
+        let mut live = state.live_workers.write().await;
+        if let Some(rec) = live.get_mut(&(worker_cfg.tenant.clone(), worker_cfg.name.clone())) {
+            rec.url = worker_cfg
+                .pinned_url()
+                .unwrap_or_else(|| rec.reported_url.clone());
+        }
     }
     let mut workers = state.workers.write().await;
     if let Some(existing) = workers
@@ -1478,6 +1518,7 @@ mod tests {
                     kinds: Vec::new(),
                     max_job_mb: None,
                     machine: None,
+                    url: None,
                 },
                 CoordinatorWorkerConfig {
                     name: "bob-box".to_string(),
@@ -1490,10 +1531,131 @@ mod tests {
                     kinds: Vec::new(),
                     max_job_mb: None,
                     machine: None,
+                    url: None,
                 },
             ],
             ..Default::default()
         }
+    }
+
+    fn test_heartbeat(name: &str, tenant: &str, url: &str) -> WorkerHeartbeat {
+        WorkerHeartbeat {
+            name: name.to_string(),
+            tenant: tenant.to_string(),
+            url: url.to_string(),
+            free_mb: 8192,
+            total_mb: 16384,
+            cores: 8,
+            load_1m: 0.1,
+            max_jobs: 2,
+            has_admission_hook: false,
+            admit_token: None,
+            running_jobs: Vec::new(),
+            warm_workspaces: Vec::new(),
+            live_daemons: Vec::new(),
+            user_uid: None,
+        }
+    }
+
+    fn test_placement_request(client_worker: &str) -> PlacementRequest {
+        PlacementRequest {
+            kind: "default".to_string(),
+            key: JobKey {
+                repo: "demo".to_string(),
+                tasks: vec!["build".to_string()],
+            },
+            dir: "/tmp/demo".to_string(),
+            client_worker: client_worker.to_string(),
+            args: vec!["build".to_string()],
+            dir_size_bytes: Some(1024),
+            where_override: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_worker_url_ignores_heartbeat_url() {
+        let mut cfg = test_config();
+        cfg.admin_token_hashes = vec![hash_token("admin-secret")];
+        cfg.workers[0].url = Some("http://127.0.0.1:7501/".to_string());
+        let state = CoordinatorState::new(cfg, Store::open_in_memory().unwrap()).unwrap();
+        let (addr, _h) = start_server_with_state(Arc::clone(&state), "127.0.0.1:0")
+            .await
+            .unwrap();
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        // A job running as the worker's OS user could heartbeat a URL it controls.
+        let r = http
+            .post(format!("{base}/v1/workers/heartbeat"))
+            .bearer_auth("w-alice")
+            .json(&test_heartbeat(
+                "alice-box",
+                "alice",
+                "http://127.0.0.1:6666",
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+
+        let place: PlacementResponse = http
+            .post(format!("{base}/v1/placements"))
+            .bearer_auth("alice-secret")
+            .json(&test_placement_request("laptop"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(place.worker, "alice-box");
+        assert_eq!(place.worker_url.as_deref(), Some("http://127.0.0.1:7501"));
+
+        // The admin view shows the pin; unpinning through the admin API applies at once.
+        let cfg_view: AdminConfigResponse = http
+            .get(format!("{base}/v1/admin/config"))
+            .bearer_auth("admin-secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let w = cfg_view
+            .workers
+            .iter()
+            .find(|w| w.name == "alice-box")
+            .unwrap();
+        assert_eq!(w.url.as_deref(), Some("http://127.0.0.1:7501"));
+
+        let mut unpinned = state.workers.read().await[0].clone();
+        unpinned.url = None;
+        let r = http
+            .post(format!("{base}/v1/admin/workers"))
+            .bearer_auth("admin-secret")
+            .json(&unpinned)
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+        let live = state.live_workers.read().await;
+        let rec = live
+            .get(&("alice".to_string(), "alice-box".to_string()))
+            .unwrap();
+        assert_eq!(rec.url, "http://127.0.0.1:6666");
+        drop(live);
+
+        // A pin that is not an http(s) URL is refused.
+        let mut bad = unpinned.clone();
+        bad.url = Some("file:///etc/passwd".to_string());
+        let r = http
+            .post(format!("{base}/v1/admin/workers"))
+            .bearer_auth("admin-secret")
+            .json(&bad)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -1636,6 +1798,7 @@ mod tests {
                     kinds: Vec::new(),
                     max_job_mb: None,
                     machine: None,
+                    url: None,
                 },
                 CoordinatorWorkerConfig {
                     name: "w2".to_string(),
@@ -1648,6 +1811,7 @@ mod tests {
                     kinds: Vec::new(),
                     max_job_mb: None,
                     machine: None,
+                    url: None,
                 },
                 // Configured but never heartbeats: counted in workers_total only.
                 CoordinatorWorkerConfig {
@@ -1661,6 +1825,7 @@ mod tests {
                     kinds: Vec::new(),
                     max_job_mb: None,
                     machine: None,
+                    url: None,
                 },
             ],
             ..Default::default()

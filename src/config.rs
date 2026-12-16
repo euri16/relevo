@@ -273,9 +273,44 @@ pub struct CoordinatorWorkerConfig {
     #[serde(default)]
     pub max_job_mb: Option<u64>,
     /// Optional physical machine identifier shared across tenants running on the same host.
-    /// Defaults to the host extracted from the worker's heartbeat URL.
+    /// Defaults to the host extracted from the worker's URL.
     #[serde(default)]
     pub machine: Option<String>,
+    /// Pinned worker URL (`url` or `advertise_url`). When set, the coordinator sends
+    /// admission calls and clients to this URL and ignores the URL in heartbeats. Set it
+    /// whenever jobs run as the worker's OS user, since a job could read the worker token
+    /// and heartbeat a URL it controls.
+    #[serde(
+        default,
+        alias = "advertise_url",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub url: Option<String>,
+}
+
+impl CoordinatorWorkerConfig {
+    /// Check fields an operator can get wrong in a way that would only show at runtime.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(url) = &self.url {
+            let u = url.trim();
+            if !(u.starts_with("http://") || u.starts_with("https://")) || u.len() <= 8 {
+                anyhow::bail!(
+                    "worker {}/{}: url must be an http:// or https:// URL, got {url:?}",
+                    self.tenant,
+                    self.name
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The pinned URL without a trailing slash, if one is configured.
+    pub fn pinned_url(&self) -> Option<String> {
+        self.url
+            .as_deref()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+    }
 }
 
 fn default_speed() -> f64 {
@@ -1038,5 +1073,42 @@ memory_sources = [
 
         let client = ClientConfig::load(Some(&root.join("client.toml"))).unwrap();
         assert_eq!(client.client_worker, "workstation");
+    }
+
+    #[test]
+    fn worker_url_pin_accepts_url_and_advertise_url_and_rejects_non_http() {
+        let toml_url = r#"
+[[workers]]
+name = "a"
+tenant = "dev"
+token_hash = "blake3:00"
+url = "http://10.0.0.2:7421/"
+
+[[workers]]
+name = "b"
+tenant = "dev"
+token_hash = "blake3:00"
+advertise_url = "https://b.example:7421"
+
+[[workers]]
+name = "c"
+tenant = "dev"
+token_hash = "blake3:00"
+"#;
+        let cfg: CoordinatorConfig = toml::from_str(toml_url).unwrap();
+        assert_eq!(
+            cfg.workers[0].pinned_url().as_deref(),
+            Some("http://10.0.0.2:7421")
+        );
+        assert_eq!(
+            cfg.workers[1].pinned_url().as_deref(),
+            Some("https://b.example:7421")
+        );
+        assert_eq!(cfg.workers[2].pinned_url(), None);
+        assert!(cfg.workers.iter().all(|w| w.validate().is_ok()));
+
+        let mut bad = cfg.workers[0].clone();
+        bad.url = Some("10.0.0.2:7421".to_string());
+        assert!(bad.validate().is_err());
     }
 }

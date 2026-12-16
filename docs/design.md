@@ -79,7 +79,10 @@ A worker reports every 5 s:
 - free memory;
 - cores and load;
 - running jobs and their live memory;
-- warm workspaces and live build daemons per workspace.
+- warm workspaces and live build daemons per workspace;
+- the URL where clients and the coordinator reach it.
+
+The coordinator sends admission calls (with the worker's admission token) and clients (with their job tokens) to that URL. A `[[workers]]` entry can pin it with `url` (or `advertise_url`); the coordinator then uses the pinned URL and ignores, with a log line, any other URL a heartbeat reports. Operators should pin it whenever jobs run as the worker's own OS user: such a job can read the worker's token, and without a pin it could heartbeat a URL it controls and receive the admission token and the next clients' job tokens. `relevo admin upsert-worker --url` sets the pin at runtime.
 
 Free memory comes from one or more configured sources, and the lowest wins: the machine (`MemAvailable`), a cgroup's `memory.max`/`memory.high` minus `memory.current`, a container's limits, or a command that prints megabytes (for a VM or container whose host can run short, or memory another service has reserved there).
 

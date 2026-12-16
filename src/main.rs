@@ -294,6 +294,10 @@ enum AdminAction {
         kinds: Vec<String>,
         #[arg(long)]
         machine: Option<String>,
+        /// Pin the worker's URL: the coordinator then ignores the URL in its heartbeats.
+        /// Set it whenever jobs run as the worker's OS user.
+        #[arg(long)]
+        url: Option<String>,
         /// Output JSON
         #[arg(long)]
         json: bool,
@@ -703,6 +707,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                     max_job_mb,
                     kinds,
                     machine,
+                    url,
                     json,
                 } => {
                     let hash = read_hash_arg_or_stdin(token_hash)?;
@@ -717,7 +722,11 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                         kinds,
                         max_job_mb,
                         machine,
+                        url,
                     };
+                    worker_cfg
+                        .validate()
+                        .map_err(|e| RelevoCliError::Usage(e.to_string()))?;
                     agent::admin_upsert_worker(&cfg, &worker_cfg).await?;
                     if json {
                         println!(

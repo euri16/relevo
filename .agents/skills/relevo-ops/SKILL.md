@@ -21,7 +21,7 @@ Never pass plaintext tokens on a command line or commit them to git.
 ## Worker isolation and memory limits
 
 - Run one `relevo worker` process per tenant as that tenant's own OS user (never as root).
-- Bind coordinator and workers to loopback or a private tailnet/VPN interface. Set `advertise_url` on each worker to the URL reachable by both clients and coordinator.
+- Bind coordinator and workers to loopback or a private tailnet/VPN interface. Set `advertise_url` on each worker to the URL reachable by both clients and coordinator, and pin the same URL in the worker's `[[workers]]` entry in `coordinator.toml` (`url = "..."`). The pin is required whenever jobs run as the worker's own OS user: such a job can read the worker token, and the coordinator would otherwise trust whatever URL a heartbeat reports.
 - Combine multiple memory sources in `worker.toml` when running inside a VM, cgroup, or shared host; the lowest reported free MB wins:
   ```toml
   memory_sources = [

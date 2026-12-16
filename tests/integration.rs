@@ -55,6 +55,7 @@ async fn end_to_end_two_tenants_streaming_fetch_exit_code_and_fallback() {
                 kinds: Vec::new(),
                 max_job_mb: None,
                 machine: None,
+                url: None,
             },
             CoordinatorWorkerConfig {
                 name: "bob-remote".to_string(),
@@ -67,6 +68,7 @@ async fn end_to_end_two_tenants_streaming_fetch_exit_code_and_fallback() {
                 kinds: Vec::new(),
                 max_job_mb: None,
                 machine: None,
+                url: None,
             },
         ],
         ..Default::default()
@@ -303,6 +305,7 @@ async fn admission_hook_rejection_routes_to_next_worker() {
                 kinds: Vec::new(),
                 max_job_mb: None,
                 machine: None,
+                url: None,
             },
             CoordinatorWorkerConfig {
                 name: "w-prio2".to_string(),
@@ -315,6 +318,7 @@ async fn admission_hook_rejection_routes_to_next_worker() {
                 kinds: Vec::new(),
                 max_job_mb: None,
                 machine: None,
+                url: None,
             },
         ],
         ..Default::default()
@@ -411,6 +415,7 @@ async fn distributed_relevo_test_runs_shards_across_two_workers_and_aggregates_j
                 kinds: Vec::new(),
                 max_job_mb: None,
                 machine: None,
+                url: None,
             },
             CoordinatorWorkerConfig {
                 name: "w2".to_string(),
@@ -423,6 +428,7 @@ async fn distributed_relevo_test_runs_shards_across_two_workers_and_aggregates_j
                 kinds: Vec::new(),
                 max_job_mb: None,
                 machine: None,
+                url: None,
             },
         ],
         ..Default::default()
