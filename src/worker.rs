@@ -964,7 +964,9 @@ async fn start_job(
 
     // A worker that keeps no daemons kills what a job leaves behind, so the job's daemons
     // must serve that job alone: each job gets a Gradle daemon registry of its own, and no
-    // other job or build of this user connects to a daemon that dies with the job.
+    // other job or build of this user connects to a daemon that dies with the job. The job
+    // id in the environment marks what the job started, daemons that left its process
+    // group included.
     let job_daemon_dir =
         (!state.config.keep_daemons).then(|| job_daemon_dir(&state.config, &job_id));
     if let Some(dir) = &job_daemon_dir {
@@ -984,6 +986,7 @@ async fn start_job(
                 "the data directory has a space or quote in its path; jobs share Gradle daemons"
             ),
         }
+        cmd.env(JOB_ID_ENV, &job_id);
     }
 
     #[cfg(unix)]
@@ -1094,20 +1097,33 @@ async fn start_job(
         let mut keepalive_ticker = tokio::time::interval(Duration::from_secs(15));
         keepalive_ticker.tick().await;
 
-        let exit_status = loop {
-            tokio::select! {
-                status = child.wait() => {
-                    break status;
+        // The job's process is reaped only after what is left of its group is killed: until
+        // then its number stays taken, so the kill cannot reach a group that reused it.
+        let early_status = {
+            let leader_exited = async {
+                #[cfg(target_os = "linux")]
+                if pid != 0 {
+                    let _ = tokio::task::spawn_blocking(move || wait_exit_unreaped(pid)).await;
+                    return None;
                 }
-                _ = mem_ticker.tick() => {
-                    let cg_mb = cgroup_current_mb().unwrap_or(0);
-                    let sampled_mb = sample_job_and_daemons_anon_mb(pid, uid, &kind_owned);
-                    let mb = cg_mb.max(sampled_mb);
-                    run_handle.live_mb.store(mb, Ordering::Relaxed);
-                    run_handle.peak_mb.fetch_max(mb, Ordering::Relaxed);
-                }
-                _ = keepalive_ticker.tick() => {
-                    run_handle.push_event(JobStreamEvent::Keepalive).await;
+                Some(child.wait().await)
+            };
+            tokio::pin!(leader_exited);
+            loop {
+                tokio::select! {
+                    status = &mut leader_exited => {
+                        break status;
+                    }
+                    _ = mem_ticker.tick() => {
+                        let cg_mb = cgroup_current_mb().unwrap_or(0);
+                        let sampled_mb = sample_job_and_daemons_anon_mb(pid, uid, &kind_owned);
+                        let mb = cg_mb.max(sampled_mb);
+                        run_handle.live_mb.store(mb, Ordering::Relaxed);
+                        run_handle.peak_mb.fetch_max(mb, Ordering::Relaxed);
+                    }
+                    _ = keepalive_ticker.tick() => {
+                        run_handle.push_event(JobStreamEvent::Keepalive).await;
+                    }
                 }
             }
         };
@@ -1152,10 +1168,18 @@ async fn start_job(
         .await;
         if !keep_daemons && !had_job_cgroup {
             kill_leftover_group(pid).await;
+            // Gradle and Kotlin daemons start their own session, so they leave the
+            // process group; they still carry the job's id in their environment.
+            let job_id = run_handle.job_id.clone();
+            let _ = tokio::task::spawn_blocking(move || kill_tagged_processes(&job_id, uid)).await;
         }
         if let Some(dir) = &job_daemon_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
+        let exit_status = match early_status {
+            Some(status) => status,
+            None => child.wait().await,
+        };
         let seconds = start.elapsed().as_secs_f64();
         let code = match exit_status {
             Ok(s) => s.code().unwrap_or(137),
@@ -1517,6 +1541,31 @@ pub async fn kill_process_group(pgid: u32) {
 #[cfg(not(unix))]
 pub async fn kill_process_group(_pgid: u32) {}
 
+/// Wait until the child `pid` exits, leaving it unreaped (a zombie), so its number cannot
+/// be reused until the caller reaps it.
+#[cfg(target_os = "linux")]
+fn wait_exit_unreaped(pid: u32) {
+    // SAFETY: siginfo_t is plain data; waitid fills it in.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: waitid on our own child with WNOWAIT only waits; it reaps nothing.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return;
+        }
+    }
+}
+
+/// The environment variable that carries a job's id on a worker that keeps no daemons.
+pub const JOB_ID_ENV: &str = "RELEVO_JOB_ID";
+
 /// Where a job's Gradle daemons register on a worker that keeps no daemons: inside the
 /// tenant's private data directory, removed when the job ends.
 fn job_daemon_dir(config: &WorkerConfig, job_id: &str) -> PathBuf {
@@ -1541,6 +1590,66 @@ fn gradle_opts_with_registry(base: Option<&str>, dir: &Path) -> Option<String> {
         None => opt,
     })
 }
+
+/// Kill this user's processes whose environment carries the job's id (see
+/// [`JOB_ID_ENV`]): what a job started, daemons in their own session included. Each is
+/// opened as a pidfd before its environment is read, so a number reused in between is
+/// never signalled. A process that cleared its environment is not found.
+#[cfg(target_os = "linux")]
+fn kill_tagged_processes(job_id: &str, uid: u32) {
+    use std::os::unix::fs::MetadataExt;
+    let needle = format!("{JOB_ID_ENV}={job_id}");
+    let me = std::process::id();
+    // A process may start another while the first is being killed: look again until
+    // nothing is found.
+    for _ in 0..5 {
+        let mut killed = 0;
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return;
+        };
+        for ent in entries.flatten() {
+            let Some(pid) = ent.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+                continue;
+            };
+            if pid as u32 == me || ent.metadata().map(|m| m.uid()).ok() != Some(uid) {
+                continue;
+            }
+            // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
+            let tagged = std::fs::read(format!("/proc/{pid}/environ"))
+                .is_ok_and(|env| env.split(|b| *b == 0).any(|v| v == needle.as_bytes()));
+            if tagged {
+                if fd >= 0 {
+                    // SAFETY: the descriptor names the process whose environment was read.
+                    unsafe {
+                        libc::syscall(
+                            libc::SYS_pidfd_send_signal,
+                            fd,
+                            libc::SIGKILL,
+                            std::ptr::null::<libc::siginfo_t>(),
+                            0,
+                        )
+                    };
+                } else {
+                    // SAFETY: plain kill(2); only without pidfds (Linux before 5.3).
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+                killed += 1;
+            }
+            if fd >= 0 {
+                // SAFETY: closing the descriptor pidfd_open returned.
+                unsafe { libc::close(fd) };
+            }
+        }
+        if killed == 0 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kill_tagged_processes(_job_id: &str, _uid: u32) {}
 
 /// Kill what is left of a finished job's process group, if anything is.
 #[cfg(unix)]
@@ -1856,6 +1965,164 @@ mod tests {
             unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
             w_handle.abort();
         }
+    }
+
+    /// A Gradle or Kotlin daemon calls setsid(), so it leaves the job's process group.
+    /// Without job cgroups (and with no measuring cgroup), a worker that keeps no daemons
+    /// still kills it when the job ends, through the job id in its environment.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn keep_daemons_false_kills_a_setsid_daemon_without_cgroups() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut coord_cfg = CoordinatorConfig::default();
+        coord_cfg.tenants.push(TenantConfig {
+            name: "t1".to_string(),
+            token_hash: hash_token("tenant-tok"),
+            client_token_hashes: Vec::new(),
+            clients: Vec::new(),
+            client_uid: None,
+        });
+        coord_cfg.workers.push(CoordinatorWorkerConfig {
+            name: "w1".to_string(),
+            tenant: "t1".to_string(),
+            token_hash: hash_token("worker-tok"),
+            speed: 1.0,
+            max_jobs: 2,
+            priority: 10,
+            last_resort: false,
+            kinds: Vec::new(),
+            max_job_mb: None,
+            machine: None,
+            url: None,
+            client_url: None,
+        });
+        let c_state = CoordinatorState::new(coord_cfg, Store::open_in_memory().unwrap()).unwrap();
+        let (c_addr, _) = start_server_with_state(c_state, "127.0.0.1:0")
+            .await
+            .unwrap();
+        let coord = format!("http://{c_addr}");
+        let http = reqwest::Client::new();
+        let pid_file = tmp.path().join("daemon.pid");
+        // Like a Gradle daemon: a new session, so a new process group.
+        let script = format!(
+            "setsid sleep 60 > /dev/null 2>&1 < /dev/null & echo $! > {}",
+            pid_file.display()
+        );
+        let (w_addr, w_state, w_handle) = start_server(WorkerConfig {
+            name: "w1".to_string(),
+            tenant: "t1".to_string(),
+            coordinator_url: coord.clone(),
+            token: "worker-tok".to_string(),
+            bind: "127.0.0.1:0".to_string(),
+            data_dir: tmp.path().join("wdata"),
+            keep_daemons: false,
+            // No measuring cgroup either.
+            cgroup_path: Some(tmp.path().join("no-such-cgroup")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let worker = format!("http://{w_addr}");
+        w_state.send_heartbeat(&worker).await.unwrap();
+        let (_, events) = run_remote_job(&http, &coord, &worker, "leave", &script).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, JobStreamEvent::Exit { code: 0, .. })),
+            "{events:?}"
+        );
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        let gone = process_gone(pid);
+        // SAFETY: plain kill(2) on the test's own leftover.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        w_handle.abort();
+        assert!(
+            gone,
+            "the setsid daemon {pid} outlived its job on a keep_daemons = false worker"
+        );
+    }
+
+    /// A worker that keeps no daemons kills what is left of a job's process group while the
+    /// job's own process is still unreaped, so the group's number cannot have been reused
+    /// by then. The leftover here looks at the job's process when the kill reaches it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_leftover_group_is_killed_before_its_leader_is_reaped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut coord_cfg = CoordinatorConfig::default();
+        coord_cfg.tenants.push(TenantConfig {
+            name: "t1".to_string(),
+            token_hash: hash_token("tenant-tok"),
+            client_token_hashes: Vec::new(),
+            clients: Vec::new(),
+            client_uid: None,
+        });
+        coord_cfg.workers.push(CoordinatorWorkerConfig {
+            name: "w1".to_string(),
+            tenant: "t1".to_string(),
+            token_hash: hash_token("worker-tok"),
+            speed: 1.0,
+            max_jobs: 2,
+            priority: 10,
+            last_resort: false,
+            kinds: Vec::new(),
+            max_job_mb: None,
+            machine: None,
+            url: None,
+            client_url: None,
+        });
+        let c_state = CoordinatorState::new(coord_cfg, Store::open_in_memory().unwrap()).unwrap();
+        let (c_addr, _) = start_server_with_state(c_state, "127.0.0.1:0")
+            .await
+            .unwrap();
+        let coord = format!("http://{c_addr}");
+        let http = reqwest::Client::new();
+        let seen = tmp.path().join("seen");
+        // A leftover in the job's group that, when the kill reaches it, says whether the
+        // job's process (its group leader) is a zombie or already gone.
+        let script = format!(
+            "leader=$$; (trap 'if grep -q \") Z \" /proc/$leader/stat; then echo zombie; else echo reaped; fi > {seen}; exit' TERM; sleep 30 & wait) > /dev/null 2>&1 < /dev/null & sleep 0.3; exit 0",
+            seen = seen.display()
+        );
+        let (w_addr, w_state, w_handle) = start_server(WorkerConfig {
+            name: "w1".to_string(),
+            tenant: "t1".to_string(),
+            coordinator_url: coord.clone(),
+            token: "worker-tok".to_string(),
+            bind: "127.0.0.1:0".to_string(),
+            data_dir: tmp.path().join("wdata"),
+            keep_daemons: false,
+            cgroup_path: Some(tmp.path().join("no-such-cgroup")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let worker = format!("http://{w_addr}");
+        w_state.send_heartbeat(&worker).await.unwrap();
+        let (_, events) = run_remote_job(&http, &coord, &worker, "leader", &script).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, JobStreamEvent::Exit { code: 0, .. })),
+            "{events:?}"
+        );
+        for _ in 0..50 {
+            if seen.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        w_handle.abort();
+        assert_eq!(
+            std::fs::read_to_string(&seen).unwrap_or_default().trim(),
+            "zombie",
+            "the job's process was reaped before its leftover group was killed"
+        );
     }
 
     /// On a worker with job cgroups that keeps no daemons, job B's Gradle client never picks

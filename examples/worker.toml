@@ -49,8 +49,9 @@ job_memory_floor_mb = { default = 2048, lint = 3000 }
 
 # Whether processes a job leaves behind (warm Gradle or Kotlin daemons) may outlive it. Set
 # false on a machine that shares its memory with other work: each job gets Gradle daemons of
-# its own, and everything left in the job's cgroup (without job cgroups, its process group)
-# is killed when the job ends, so every build starts cold. With max_jobs above 1, Kotlin builds then need
+# its own, and everything left in the job's cgroup (without job cgroups, its process group
+# and the processes carrying its id) is killed when the job ends, so every build starts
+# cold. With max_jobs above 1, Kotlin builds then need
 # kotlin.compiler.execution.strategy=in-process.
 # keep_daemons = false
 
