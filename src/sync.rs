@@ -144,6 +144,7 @@ fn file_mode_and_mtime(meta: &fs::Metadata) -> (u32, i64) {
 }
 
 /// Scan `root` for syncable files, applying `excludes` and optional `.gitignore` filtering.
+/// Temporary files of writes are never listed, and stale ones are removed on the way.
 /// Returns `(entries, total_bytes)`.
 pub fn build_manifest(
     root: &Path,
@@ -189,7 +190,7 @@ pub fn build_manifest_with(
             Err(_) => continue,
         };
         let rel_str = to_posix_rel(rel);
-        if exclude_set.is_match(&rel_str) {
+        if exclude_set.is_match(&rel_str) || skip_part_file(path) {
             continue;
         }
         let Some(meta) = synced_file_meta(path, dent.path_is_symlink(), links) else {
@@ -290,7 +291,8 @@ pub fn diff_workspace_manifest(
         client_set.insert(entry.path.as_str());
     }
 
-    // Walk existing workspace files and delete stale non-excluded files.
+    // Walk existing workspace files and delete stale non-excluded files. Temporary files of
+    // writes are left to `skip_part_file`, which removes only the ones left over.
     // Skip what the client's manifest never sends (gitignored or `.relevoignore`d
     // paths), so outputs a build generates outside `build/` (for example
     // `src/*/generated/`) survive between jobs and keep remote builds incremental.
@@ -320,7 +322,7 @@ pub fn diff_workspace_manifest(
             Err(_) => continue,
         };
         let rel_str = to_posix_rel(rel);
-        if exclude_set.is_match(&rel_str) {
+        if exclude_set.is_match(&rel_str) || skip_part_file(path) {
             continue;
         }
         let meta = match fs::symlink_metadata(path) {
@@ -426,7 +428,7 @@ pub fn pack_zstd_tar_writer_with<W: Write>(
         tar_builder.follow_symlinks(false);
         for rel_str in paths {
             let rel = validate_relative_path(rel_str)?;
-            if !crosses_only_allowed_links(links, root, &rel) {
+            if is_part_file(&rel) || !crosses_only_allowed_links(links, root, &rel) {
                 continue;
             }
             let full = root.join(&rel);
@@ -518,11 +520,13 @@ pub struct FetchFilter {
 
 impl FetchFilter {
     /// Split the paths a worker offers into the ones to ask for (safe relative paths that
-    /// match `globs`) and the ones refused.
+    /// match `globs` and are not temporary files of a write) and the ones refused.
     pub fn new(globs: &[String], offered: Vec<String>) -> Result<(Self, Vec<String>)> {
         let set = build_globset(globs)?;
         let (accepted, refused): (Vec<String>, Vec<String>) = offered.into_iter().partition(|p| {
-            validate_relative_path(p).is_ok_and(|rel| to_posix_rel(&rel) == *p) && set.is_match(p)
+            validate_relative_path(p)
+                .is_ok_and(|rel| to_posix_rel(&rel) == *p && !is_part_file(&rel))
+                && set.is_match(p)
         });
         Ok((
             Self {
@@ -557,7 +561,7 @@ pub struct UnpackReport {
 }
 
 /// [`unpack_zstd_tar_reader_with`] that, given `only`, writes just the entries it allows
-/// and reports the others as skipped. Each file is written to a temporary file in its
+/// and reports the others as skipped, as it does any entry named like a temporary file. Each file is written to a temporary file in its
 /// directory and renamed into place once complete, so an interrupted stream leaves every
 /// path either as it was or fully written, and a symlink the policy does not allow is
 /// replaced by the file, never written through. The mode is set on the open file, masked
@@ -587,12 +591,9 @@ pub fn unpack_zstd_tar_reader_filtered<R: Read>(
             .to_string_lossy()
             .into_owned();
         let rel = validate_relative_path(&raw_path)?;
-        if let Some(filter) = only {
-            let rel_str = to_posix_rel(&rel);
-            if !filter.allows(&rel_str) {
-                report.skipped.push(rel_str);
-                continue;
-            }
+        if is_part_file(&rel) || only.is_some_and(|f| !f.allows(&to_posix_rel(&rel))) {
+            report.skipped.push(to_posix_rel(&rel));
+            continue;
         }
         let out_path = dest.join(&rel);
 
@@ -635,6 +636,36 @@ fn replaced_path(out_path: &Path, links: Option<&LinkPolicy>) -> PathBuf {
 
 /// The name prefix of the temporary files a write creates next to its target.
 pub const PART_PREFIX: &str = ".relevo-part-";
+
+/// How old a temporary file must be before a walk removes it as left over: no write of
+/// one file takes that long.
+const STALE_PART: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Whether the last component of `path` names a temporary file of a write.
+pub fn is_part_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(PART_PREFIX))
+}
+
+/// Whether a walk must skip `path` as a temporary file of a write. One older than an hour
+/// is left over from a write that was killed, and is removed on the way.
+fn skip_part_file(path: &Path) -> bool {
+    if !is_part_file(path) {
+        return false;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.is_file()
+        && meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age > STALE_PART)
+    {
+        let _ = fs::remove_file(path);
+    }
+    true
+}
 
 /// A new temporary file next to `path` with a random name, created only if that name is
 /// free (`O_EXCL`, which never opens an existing path, a symlink included). A taken name,
@@ -742,6 +773,7 @@ impl Read for ChannelReader {
 }
 
 /// Scan `root` for files matching any of `globs` (ignoring `.gitignore` so build outputs match).
+/// Like [`build_manifest`], it never lists temporary files of writes and removes stale ones.
 pub fn build_fetch_manifest(root: &Path, globs: &[String]) -> Result<Vec<ManifestEntry>> {
     build_fetch_manifest_with(root, globs, None)
 }
@@ -780,7 +812,7 @@ pub fn build_fetch_manifest_with(
             Err(_) => continue,
         };
         let rel_str = to_posix_rel(rel);
-        if !set.is_match(&rel_str) {
+        if skip_part_file(path) || !set.is_match(&rel_str) {
             continue;
         }
         let Some(meta) = synced_file_meta(path, dent.path_is_symlink(), links) else {
@@ -1102,6 +1134,77 @@ mod tests {
             fs::read_to_string(outside.join("target.apk")).unwrap(),
             "untouched"
         );
+    }
+
+    /// Temporary files of writes are never listed, sent, asked for or written, and the
+    /// walks remove the ones left over from a killed write, but not one being written.
+    #[test]
+    fn temporary_files_are_never_synced_and_stale_ones_are_swept() {
+        let ws = tempfile::tempdir().unwrap();
+        let out = ws.path().join("build/outputs");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("app.apk"), "apk").unwrap();
+        let stale = out.join(format!("{PART_PREFIX}stale"));
+        let fresh = out.join(format!("{PART_PREFIX}fresh"));
+        fs::write(&stale, "half").unwrap();
+        fs::write(&fresh, "half").unwrap();
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+
+        let listed = build_fetch_manifest(ws.path(), &["build/**".to_string()]).unwrap();
+        let paths: Vec<&str> = listed.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["build/outputs/app.apk"]);
+        assert!(!stale.exists(), "a stale temporary file is swept");
+        assert!(fresh.exists(), "a write in progress is left alone");
+
+        fs::write(&stale, "half").unwrap();
+        File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+        let (listed, _) = build_manifest(ws.path(), &[], false).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!stale.exists() && fresh.exists());
+
+        // Even when asked for one, a worker does not send it and a client does not ask
+        // for it or write it.
+        let fresh_rel = format!("build/outputs/{PART_PREFIX}fresh");
+        let archive = pack_zstd_tar(
+            ws.path(),
+            &["build/outputs/app.apk".to_string(), fresh_rel.clone()],
+        )
+        .unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        assert_eq!(unpack_zstd_tar(dest.path(), &archive).unwrap(), 1);
+        let (filter, refused) = FetchFilter::new(
+            &["build/**".to_string()],
+            vec!["build/outputs/app.apk".to_string(), fresh_rel.clone()],
+        )
+        .unwrap();
+        assert_eq!(refused, vec![fresh_rel.clone()]);
+        assert_eq!(filter.paths(), vec!["build/outputs/app.apk"]);
+        let mut enc = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+        {
+            let mut b = tar::Builder::new(&mut enc);
+            let mut h = tar::Header::new_gnu();
+            h.set_size(4);
+            h.set_mode(0o644);
+            h.set_entry_type(tar::EntryType::Regular);
+            b.append_data(&mut h, &fresh_rel, &b"evil"[..]).unwrap();
+            b.finish().unwrap();
+        }
+        let planted = enc.finish().unwrap();
+        let report =
+            unpack_zstd_tar_reader_filtered(dest.path(), planted.as_slice(), None, None).unwrap();
+        assert_eq!(report.written, 0);
+        assert_eq!(report.skipped, vec![fresh_rel]);
     }
 
     #[test]

@@ -1363,7 +1363,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             eprintln!("[relevo] error: {failure}");
         }
         reason = format!("{reason}; {failure}");
-        code = fetch_failed_code(exit.code);
+        code = fetch_failed_code(exit.code, &err);
     }
 
     renewer.abort();
@@ -1393,13 +1393,47 @@ fn fetch_failure(worker: &str, command_exit: i32, err: &anyhow::Error) -> String
     )
 }
 
-/// The run's exit code when the fetch failed: the command's own when it failed, else
-/// [`exit_code::FETCH_FAILED`].
-fn fetch_failed_code(command_exit: i32) -> i32 {
-    if command_exit != 0 {
+/// The run's exit code when the fetch failed: 130 or 143 when Ctrl-C or SIGTERM stopped
+/// it, else the command's own when it failed, else [`exit_code::FETCH_FAILED`].
+fn fetch_failed_code(command_exit: i32, err: &anyhow::Error) -> i32 {
+    if let Some(FetchInterrupted(code)) = err.downcast_ref::<FetchInterrupted>() {
+        *code
+    } else if command_exit != 0 {
         command_exit
     } else {
         exit_code::FETCH_FAILED
+    }
+}
+
+/// A fetch stopped by Ctrl-C (130) or SIGTERM (143).
+#[derive(Debug)]
+struct FetchInterrupted(i32);
+
+impl std::fmt::Display for FetchInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let signal = if self.0 == 130 { "Ctrl-C" } else { "SIGTERM" };
+        write!(f, "interrupted by {signal}")
+    }
+}
+
+impl std::error::Error for FetchInterrupted {}
+
+/// Wait for Ctrl-C or SIGTERM and return the exit code it stands for (130 or 143).
+async fn interrupt_signal() -> i32 {
+    #[cfg(unix)]
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let term = async {
+        #[cfg(unix)]
+        if let Some(s) = sigterm.as_mut() {
+            s.recv().await;
+            return;
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => 130,
+        _ = term => 143,
     }
 }
 
@@ -1814,7 +1848,7 @@ async fn download_unpack(
             only.as_ref(),
         )
     });
-    let fed: Result<()> = async {
+    let feed = async {
         loop {
             match tokio::time::timeout(idle, resp.chunk()).await {
                 Err(_) => {
@@ -1834,8 +1868,16 @@ async fn download_unpack(
                 }
             }
         }
-    }
-    .await;
+    };
+    // On Ctrl-C or SIGTERM the unpacker is told to stop and waited for, so it removes the
+    // temporary file it was writing before the run exits.
+    let fed: Result<()> = tokio::select! {
+        fed = feed => fed,
+        code = interrupt_signal() => {
+            let _ = tx.try_send(Err("interrupted".to_string()));
+            Err(anyhow::Error::new(FetchInterrupted(code)))
+        }
+    };
     drop(tx);
     let unpacked = unpack.await.context("fetch unpack panicked")?;
     fed?;
@@ -2410,7 +2452,7 @@ async fn execute_one_shard(
             "{prefix}[relevo] error: {}",
             fetch_failure(&placement.worker, exit.code, &err)
         );
-        code = fetch_failed_code(exit.code);
+        code = fetch_failed_code(exit.code, &err);
     }
 
     renewer.abort();
