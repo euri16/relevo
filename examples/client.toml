@@ -29,3 +29,10 @@ forward_env = ["CI", "GRADLE_OPTS", "JAVA_OPTS", "TERM"]
 # inside one of them is synced as its target, and fetched outputs are written through it.
 # Other symlinks are skipped.
 follow_links = ["~/src/shared-libs"]
+
+# Per-kind settings merge over the built-in kinds. rerun_after_cap_kill runs a job of the
+# kind again here, once and with a held memory turn, when a worker kills it at its memory
+# cap; only for commands that are safe to run twice (built-in gradle: true).
+[kinds.cargo]
+fetch = ["target/release/**"]
+rerun_after_cap_kill = true

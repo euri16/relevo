@@ -111,8 +111,9 @@ impl JobExit {
         }
     }
 
-    /// The line printed when the kernel OOM-killed the job on its worker. A job killed at
-    /// its own cap runs again locally (see `rerun_after_cap_kill`).
+    /// The line printed when the kernel OOM-killed the job on its worker. Whether a job
+    /// killed at its own cap runs again here is said after its outputs are fetched (see
+    /// `rerun_after_cap_kill`).
     fn oom_note(&self) -> Option<String> {
         let cap = self
             .memory_cap_mb
@@ -120,7 +121,7 @@ impl JobExit {
             .unwrap_or_default();
         if self.cap_killed {
             Some(format!(
-                "[relevo] the worker killed the job at its memory cap{cap}; running it again locally, and relevo will reserve more memory for it next time"
+                "[relevo] the worker killed the job at its memory cap{cap}; relevo will reserve more memory for it next time"
             ))
         } else if self.oom_killed {
             Some(
@@ -132,11 +133,43 @@ impl JobExit {
         }
     }
 
-    /// Whether the job should run again on this machine: it was killed at its own cap,
-    /// so the worker could not give it the memory it needs this time.
+    /// Whether the job may run again on this machine: it was killed at its own cap, so the
+    /// worker could not give it the memory it needs this time. [`no_rerun_reason`] and
+    /// [`rerun_with_held_turn`] decide whether it does.
     fn rerun_after_cap_kill(&self) -> bool {
         self.cap_killed && self.code != 0
     }
+}
+
+/// Why a job killed at its memory cap on a worker does not run again here, or `None` when
+/// it may. The command already ran, at least partly, so only a kind that sets
+/// `rerun_after_cap_kill` (one whose commands are safe to run twice, like a Gradle build)
+/// runs again, and never when the user forced the job onto that worker.
+fn no_rerun_reason(cfg: &ClientConfig, req: &PlacementRequest) -> Option<String> {
+    if !cfg.kind_config(&req.kind).rerun_after_cap_kill {
+        return Some(format!(
+            "the {} kind does not set rerun_after_cap_kill, and the command may already have done part of its work",
+            req.kind
+        ));
+    }
+    let forced = req
+        .where_override
+        .clone()
+        .or_else(|| crate::placement::extract_gradle_where(&req.args))
+        .filter(|w| w != "local" && *w != req.client_worker);
+    forced.map(|worker| format!("the run was forced onto {worker}"))
+}
+
+/// Say why a job killed at its memory cap does not run again here.
+fn report_no_rerun(why: &str, prefix: &str, log_path: Option<&Path>, quiet: bool) -> String {
+    let note = format!("not running it again locally: {why}");
+    if let Some(lp) = log_path {
+        append_log_bytes(lp, format!("[relevo] {note}\n").as_bytes());
+    }
+    if !quiet {
+        eprintln!("{prefix}[relevo] {note}");
+    }
+    note
 }
 
 fn build_http_client(cfg: &ClientConfig) -> Result<reqwest::Client> {
@@ -512,10 +545,55 @@ async fn run_with_fallback_turn(
     run: impl std::future::Future<Output = Result<(i32, f64, u64)>>,
 ) -> Result<(i32, Option<String>)> {
     let turn = take_fallback_turn(http, cfg, req, announce).await;
-    let measured = run.await;
     let Some(turn) = turn else {
-        return measured.map(|(code, _, _)| (code, None));
+        return run.await.map(|(code, _, _)| (code, None));
     };
+    run_with_turn(http, cfg, turn, run).await
+}
+
+/// Run a job killed at its memory cap again on this machine, once, with a memory turn
+/// held on the client's own worker (outcome `admitted`). Without one it does not run, and
+/// the answer says why.
+async fn rerun_with_held_turn(
+    http: &reqwest::Client,
+    cfg: &ClientConfig,
+    req: &PlacementRequest,
+    announce: bool,
+    run: impl std::future::Future<Output = Result<(i32, f64, u64)>>,
+) -> Result<std::result::Result<(i32, Option<String>), String>> {
+    let Some(turn) = take_fallback_turn(http, cfg, req, announce).await else {
+        return Ok(Err(
+            "the coordinator gave no local placement to hold a memory turn with".to_string(),
+        ));
+    };
+    if turn.admission.as_deref() != Some(AdmissionOutcome::Admitted.as_str()) {
+        turn.renewer.abort();
+        cancel_ticket_best_effort(http, cfg, &turn.placement.ticket).await;
+        let outcome = turn
+            .admission
+            .unwrap_or_else(|| "no local admission".to_string());
+        return Ok(Err(format!(
+            "no memory turn is held on {} ({outcome})",
+            turn.placement.worker
+        )));
+    }
+    if announce {
+        eprintln!(
+            "[relevo] running it again locally, once, with its memory turn on {}",
+            turn.placement.worker
+        );
+    }
+    run_with_turn(http, cfg, turn, run).await.map(Ok)
+}
+
+/// Await `run` under `turn` and finish the local ticket with its measurements.
+async fn run_with_turn(
+    http: &reqwest::Client,
+    cfg: &ClientConfig,
+    turn: LocalTurn,
+    run: impl std::future::Future<Output = Result<(i32, f64, u64)>>,
+) -> Result<(i32, Option<String>)> {
+    let measured = run.await;
     turn.renewer.abort();
     let ticket = turn.placement.ticket;
     match measured {
@@ -1306,42 +1384,9 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
     }
 
     let exit = exit_info.unwrap_or(JobExit::interrupted(1));
-    if exit.rerun_after_cap_kill() {
-        // Never lose a build: the worker could not give the job the memory it needed, so
-        // it runs again here, with its memory turn, and its outputs are made locally.
-        renewer.abort();
-        let _ = finish_ticket(
-            &http,
-            cfg,
-            &placement.ticket,
-            exit.finish_request(upload_seconds),
-        )
-        .await;
-        let reason = format!(
-            "killed at its memory cap on {}; ran again locally",
-            placement.worker
-        );
-        let (code, ticket) = run_local_fallback(
-            &http,
-            cfg,
-            &job_req,
-            &abs_dir,
-            &opts.command,
-            log_path.as_deref(),
-            suppress_raw_stdio,
-            announce,
-        )
-        .await?;
-        return Ok(finish_output(
-            cfg.client_worker.clone(),
-            true,
-            ticket,
-            reason,
-            code,
-        ));
-    }
     let mut code = exit.code;
     let mut reason = placement.reason.clone();
+    let mut interrupted = false;
     if !fetch_globs.is_empty()
         && let Err(err) = sync_down(
             &http,
@@ -1364,6 +1409,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         }
         reason = format!("{reason}; {failure}");
         code = fetch_failed_code(exit.code, &err);
+        interrupted = err.downcast_ref::<FetchInterrupted>().is_some();
     }
 
     renewer.abort();
@@ -1375,6 +1421,40 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         exit.finish_request(upload_seconds),
     )
     .await;
+
+    if exit.rerun_after_cap_kill() && !interrupted {
+        let rerun = match no_rerun_reason(cfg, &job_req) {
+            Some(why) => Err(why),
+            None => {
+                let run = run_local_measured_capture(
+                    &abs_dir,
+                    &opts.command,
+                    log_path.as_deref(),
+                    suppress_raw_stdio,
+                );
+                rerun_with_held_turn(&http, cfg, &job_req, announce, run).await?
+            }
+        };
+        match rerun {
+            Ok((code, ticket)) => {
+                let reason = format!(
+                    "killed at its memory cap on {}; ran again locally",
+                    placement.worker
+                );
+                return Ok(finish_output(
+                    cfg.client_worker.clone(),
+                    true,
+                    ticket,
+                    reason,
+                    code,
+                ));
+            }
+            Err(why) => {
+                let note = report_no_rerun(&why, "", log_path.as_deref(), suppress_raw_stdio);
+                reason = format!("{reason}; killed at its memory cap; {note}");
+            }
+        }
+    }
 
     Ok(finish_output(
         placement.worker,
@@ -2059,7 +2139,7 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
     };
 
     let repo = detect_repo_name(&abs_dir);
-    let where_override = std::env::var("RELEVO_WHERE")
+    let batch_where = std::env::var("RELEVO_WHERE")
         .ok()
         .filter(|s| !s.trim().is_empty());
 
@@ -2068,7 +2148,7 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
         dir: abs_dir.to_string_lossy().into_owned(),
         client_worker: cfg.client_worker.clone(),
         dir_size_bytes: Some(dir_size_bytes),
-        where_override,
+        where_override: batch_where.clone(),
         shards: plans
             .iter()
             .map(|p| BatchShardSpec {
@@ -2138,6 +2218,7 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
         plans.into_iter().map(|p| (p.shard_id.clone(), p)).collect();
 
     let mut join_set = tokio::task::JoinSet::new();
+    let reruns = Arc::new(tokio::sync::Mutex::new(()));
     for sp in batch_resp.shards {
         let Some(plan) = plan_by_id.get(&sp.shard_id).cloned() else {
             continue;
@@ -2159,8 +2240,9 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
             client_worker: cfg.client_worker.clone(),
             args: plan.command.clone(),
             dir_size_bytes: Some(dir_size_bytes),
-            where_override: None,
+            where_override: batch_where.clone(),
         };
+        let reruns = Arc::clone(&reruns);
 
         join_set.spawn(async move {
             execute_one_shard(
@@ -2173,6 +2255,7 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
                 sp.placement,
                 upload_result,
                 shard_req,
+                reruns,
             )
             .await
         });
@@ -2253,6 +2336,7 @@ async fn execute_one_shard(
     placement: PlacementResponse,
     upload_result: Option<Result<f64, String>>,
     req: PlacementRequest,
+    reruns: Arc<tokio::sync::Mutex<()>>,
 ) -> Result<(String, String, i32)> {
     let prefix = format!("[{} @ {}] ", plan.shard_id, placement.worker);
     eprintln!(
@@ -2432,20 +2516,8 @@ async fn execute_one_shard(
     }
 
     let exit = exit_info.unwrap_or(JobExit::interrupted(1));
-    if exit.rerun_after_cap_kill() {
-        renewer.abort();
-        let _ = finish_ticket(
-            &http,
-            &cfg,
-            &placement.ticket,
-            exit.finish_request(upload_secs),
-        )
-        .await;
-        let run = run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env);
-        let (code, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
-        return Ok((plan.shard_id, cfg.client_worker, code));
-    }
     let mut code = exit.code;
+    let mut interrupted = false;
     // Fetch test results without deleting sibling shards' or local files.
     if !fetch_globs.is_empty()
         && let Err(err) = sync_down(
@@ -2464,6 +2536,7 @@ async fn execute_one_shard(
             fetch_failure(&placement.worker, exit.code, &err)
         );
         code = fetch_failed_code(exit.code, &err);
+        interrupted = err.downcast_ref::<FetchInterrupted>().is_some();
     }
 
     renewer.abort();
@@ -2474,6 +2547,22 @@ async fn execute_one_shard(
         exit.finish_request(upload_secs),
     )
     .await;
+
+    if exit.rerun_after_cap_kill() && !interrupted {
+        let why = match no_rerun_reason(&cfg, &req) {
+            Some(why) => why,
+            None => {
+                // Shards run again one at a time, each with its own turn.
+                let _one_at_a_time = reruns.lock().await;
+                let run = run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env);
+                match rerun_with_held_turn(&http, &cfg, &req, true, run).await? {
+                    Ok((code, _)) => return Ok((plan.shard_id, cfg.client_worker, code)),
+                    Err(why) => why,
+                }
+            }
+        };
+        report_no_rerun(&why, &prefix, None, false);
+    }
 
     Ok((plan.shard_id, placement.worker, code))
 }

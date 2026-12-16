@@ -731,8 +731,9 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
     fs::write(
         &hook,
         format!(
-            "#!/bin/sh\nlog={log}\ncase \"$1\" in\n  acquire) echo \"acquire $2 $3 wait=$RELEVO_ADMISSION_WAIT queue=$RELEVO_QUEUE_WAIT\" >> \"$log\"; sleep 3; echo lease-$$ ;;\n  release) echo \"release $2\" >> \"$log\" ;;\nesac\nexit 0\n",
-            log = log.display()
+            "#!/bin/sh\nlog={log}\ncase \"$1\" in\n  acquire) [ -e {reject} ] && exit 3; echo \"acquire $2 $3 wait=$RELEVO_ADMISSION_WAIT queue=$RELEVO_QUEUE_WAIT\" >> \"$log\"; sleep 3; echo lease-$$ ;;\n  release) echo \"release $2\" >> \"$log\" ;;\nesac\nexit 0\n",
+            log = log.display(),
+            reject = tmp.path().join("reject").display()
         ),
     )
     .unwrap();
@@ -763,6 +764,8 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
         }],
         ..Default::default()
     };
+    // Jobs of kind "capped" can run only on "tight", unless forced local.
+    coord_cfg.workers[0].kinds = vec!["default".to_string(), "gradle".to_string()];
     // A remote worker that is gone by the time the client uploads to it.
     let mut far = coord_cfg.workers[0].clone();
     far.name = "far".to_string();
@@ -772,6 +775,7 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
     let mut tight = far;
     tight.name = "tight".to_string();
     tight.token_hash = hash_token("w-tight");
+    tight.kinds = vec!["default".to_string(), "capped".to_string()];
     coord_cfg.workers.push(tight);
     let c_state = CoordinatorState::new(coord_cfg, Store::open_in_memory().unwrap()).unwrap();
     let (c_addr, _) = start_server_with_state(c_state, "127.0.0.1:0")
@@ -862,9 +866,17 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
 
     let workdir = tmp.path().join("proj");
     fs::create_dir_all(&workdir).unwrap();
+    // The client's own settings: jobs of kind "capped" may run again after a cap kill.
+    let client_toml = tmp.path().join("client.toml");
+    fs::write(
+        &client_toml,
+        "[kinds.capped]\nrerun_after_cap_kill = true\n",
+    )
+    .unwrap();
     let client = |args: &[&str]| {
         let mut cmd = Command::new(relevo_bin());
         cmd.args(args)
+            .env("RELEVO_CONFIG", &client_toml)
             .env("RELEVO_COORDINATOR_URL", &coord_url)
             .env("RELEVO_TOKEN", tenant_tok)
             .env("RELEVO_CLIENT_WORKER", "box")
@@ -1014,27 +1026,64 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
         3
     );
 
-    // A job killed at its memory cap runs again here, once, with its turn, and the
-    // coordinator records the kill on the remote placement.
-    let out = client(&[
-        "run",
-        "--dir",
-        workdir.to_str().unwrap(),
-        "--where",
-        "tight",
-        "--",
-        "sh",
-        "-c",
-        &probe,
-    ])
-    .output()
-    .await
-    .unwrap();
+    // A job killed at its memory cap already ran in part, so it runs again here only when
+    // its kind allows it, it was not forced onto that worker, and it holds a turn here.
+    let tight_run = |extra: &[&str]| {
+        let mut args = vec!["run", "--dir", workdir.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--", "sh", "-c", &probe]);
+        client(&args)
+    };
+    let acquires = || {
+        fs::read_to_string(&log)
+            .unwrap()
+            .matches("acquire ")
+            .count()
+    };
+    let out = tight_run(&["--where", "tight"]).output().await.unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(137), "stderr={stderr}");
+    assert!(
+        stderr.contains("killed the job at its memory cap of 8000 MB"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "not running it again locally: the default kind does not set rerun_after_cap_kill"
+        ),
+        "{stderr}"
+    );
+    let out = tight_run(&["--kind", "capped", "--where", "tight"])
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(137), "stderr={stderr}");
+    assert!(
+        stderr.contains("not running it again locally: the run was forced onto tight"),
+        "{stderr}"
+    );
+    assert_eq!(acquires(), 3, "no rerun took a turn");
+
+    // Without a held turn (the hook refuses it), there is no rerun either.
+    fs::write(tmp.path().join("reject"), "").unwrap();
+    let out = tight_run(&["--kind", "capped"]).output().await.unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(137), "stderr={stderr}");
+    assert!(
+        stderr.contains("not running it again locally: no memory turn is held on box (rejected)"),
+        "{stderr}"
+    );
+    fs::remove_file(tmp.path().join("reject")).unwrap();
+
+    // With all three, it runs again here, once, after its turn, and the coordinator
+    // records the kill on the remote placement.
+    let out = tight_run(&["--kind", "capped"]).output().await.unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "stderr={stderr}");
     assert!(
-        stderr.contains("killed the job at its memory cap of 8000 MB; running it again locally"),
+        stderr.contains("running it again locally, once, with its memory turn on box"),
         "{stderr}"
     );
     assert!(
@@ -1044,13 +1093,49 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
     assert_eq!(stdout.trim(), "4", "the rerun must run after its turn");
     let out = client(&["status", "--json"]).output().await.unwrap();
     let status: StatusResponse = serde_json::from_slice(&out.stdout).unwrap();
-    let capped = status
+    let capped: Vec<_> = status
         .recent_placements
         .iter()
-        .find(|p| p.chosen_worker == "tight")
-        .expect("the remote placement");
-    assert!(capped.cap_killed && capped.oom_killed);
-    assert_eq!(capped.exit_code, Some(137));
+        .filter(|p| p.chosen_worker == "tight")
+        .collect();
+    assert_eq!(capped.len(), 4, "{capped:?}");
+    assert!(
+        capped
+            .iter()
+            .all(|p| p.cap_killed && p.oom_killed && p.exit_code == Some(137))
+    );
+    assert_eq!(status.active_tickets, 0);
+
+    // Shards killed at their caps run again one at a time, each with its own turn: two at
+    // once would find the lock directory taken.
+    let lock = tmp.path().join("one-at-a-time");
+    let script = format!("mkdir {0} || exit 9; sleep 1; rmdir {0}", lock.display());
+    let out = client(&[
+        "test",
+        "--kind",
+        "capped",
+        "--dir",
+        workdir.to_str().unwrap(),
+        "--shards",
+        "2",
+        "--",
+        "sh",
+        "-c",
+        &script,
+    ])
+    .output()
+    .await
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr={stderr}");
+    assert_eq!(
+        stderr
+            .matches("running it again locally, once, with its memory turn on box")
+            .count(),
+        2,
+        "{stderr}"
+    );
+    assert_eq!(acquires(), 6, "each shard took its own turn");
 }
 
 /// Peak resident memory of a running process in KiB (`VmHWM`, Linux).

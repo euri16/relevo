@@ -84,6 +84,11 @@ pub struct KindConfig {
     pub excludes: Vec<String>,
     #[serde(default)]
     pub fetch: Vec<String>,
+    /// Run a job of this kind again on the client, once and with a held memory turn, when a
+    /// worker killed it at its memory cap. Only for kinds whose commands are safe to run
+    /// twice, since the killed run already did part of its work.
+    #[serde(default)]
+    pub rerun_after_cap_kill: bool,
 }
 
 fn default_duration_secs() -> f64 {
@@ -108,6 +113,7 @@ impl Default for KindConfig {
             local_only: Vec::new(),
             excludes: default_generic_excludes(),
             fetch: Vec::new(),
+            rerun_after_cap_kill: false,
         }
     }
 }
@@ -161,6 +167,8 @@ pub fn default_gradle_kind() -> KindConfig {
             "build/reports/**".to_string(),
             "build/test-results/**".to_string(),
         ],
+        // A Gradle build is safe to run twice: its tasks are incremental and idempotent.
+        rerun_after_cap_kill: true,
     }
 }
 
@@ -173,7 +181,7 @@ pub fn default_kinds() -> HashMap<String, KindConfig> {
 
 /// Partial kind overrides used during TOML parsing so overriding one field (such as
 /// `default_peak_mb`) on a built-in kind like `gradle` preserves default `excludes`,
-/// `local_only`, `fetch`, and `has_daemon`.
+/// `local_only`, `fetch`, `has_daemon` and `rerun_after_cap_kill`.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct PartialKindConfig {
     default_duration_secs: Option<f64>,
@@ -183,6 +191,7 @@ struct PartialKindConfig {
     local_only: Option<Vec<String>>,
     excludes: Option<Vec<String>>,
     fetch: Option<Vec<String>>,
+    rerun_after_cap_kill: Option<bool>,
 }
 
 impl PartialKindConfig {
@@ -207,6 +216,9 @@ impl PartialKindConfig {
         }
         if let Some(v) = self.fetch {
             base.fetch = v;
+        }
+        if let Some(v) = self.rerun_after_cap_kill {
+            base.rerun_after_cap_kill = v;
         }
         base
     }
@@ -1255,6 +1267,11 @@ memory_sources = [
             client.follow_links,
             vec![PathBuf::from("~/src/shared-libs")]
         );
+        // Kind settings merge over the built-in kinds; only Gradle reruns by default.
+        assert!(client.kind_config("cargo").rerun_after_cap_kill);
+        assert_eq!(client.kind_config("cargo").fetch, vec!["target/release/**"]);
+        assert!(client.kind_config("gradle").rerun_after_cap_kill);
+        assert!(!client.kind_config("kotlin").rerun_after_cap_kill);
     }
 
     #[test]

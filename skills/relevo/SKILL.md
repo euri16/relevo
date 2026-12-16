@@ -63,7 +63,7 @@ relevo status --json
    relevo logs <run-id> --tail 120
    ```
 4. Only open the `full_log` file directly if `--errors` and `--tail` do not show the root cause.
-5. If stderr says `[relevo] the worker killed the job at its memory cap`, the build ran out of the memory reserved for it on that worker, not out of a compile error. relevo runs it again on this machine by itself and reserves more memory for it the next time, so read the result of that second run. `the job was OOM-killed on the worker by a memory limit above its own cap` means the worker or its machine ran out of memory; that run is not repeated, so run the build again.
+5. If stderr says `[relevo] the worker killed the job at its memory cap`, the build ran out of the memory reserved for it on that worker, not out of a compile error. relevo reserves more memory for it the next time. For Gradle builds it runs it again on this machine by itself when it holds a memory turn here and the build was not pinned to that worker with `--where`, so read the result of that second run; otherwise `[relevo] not running it again locally: <why>` follows and you run it again yourself. `the job was OOM-killed on the worker by a memory limit above its own cap` means the worker or its machine ran out of memory; that run is not repeated, so run the build again.
 6. If a remote build cannot find files that locally sit behind a symlink (a linked library or module), relevo skipped the link: it only syncs links into directories listed in the client's `follow_links` (`RELEVO_FOLLOW_LINKS`). Run that build with `--where local`, or ask the person using the agent to add the link's target directory there.
 
 ## Long builds with `--detach`
