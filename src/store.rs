@@ -635,9 +635,11 @@ impl Store {
         Ok(())
     }
 
+    /// The tenant's latest placements since `since_epoch`, only `client_worker`'s when set.
     pub fn list_placements(
         &self,
         tenant: &str,
+        client_worker: Option<&str>,
         since_epoch: i64,
         limit: usize,
     ) -> Result<Vec<PlacementRecord>> {
@@ -645,12 +647,12 @@ impl Store {
         let mut stmt = conn.prepare(&format!(
             "SELECT {PLACEMENT_COLUMNS}
              FROM placements
-             WHERE tenant = ?1 AND created_at >= ?2
+             WHERE tenant = ?1 AND created_at >= ?2 AND (?4 IS NULL OR client_worker = ?4)
              ORDER BY created_at DESC, rowid DESC
              LIMIT ?3"
         ))?;
         let rows = stmt.query_map(
-            params![tenant, since_epoch, limit as i64],
+            params![tenant, since_epoch, limit as i64, client_worker],
             placement_from_row,
         )?;
         let mut out = Vec::new();
@@ -937,8 +939,16 @@ mod tests {
             .unwrap();
         assert!(bob_hist.durations.is_empty());
         assert!(bob_hist.ewma_peak_mb.is_none());
-        assert!(store.list_placements("bob", 0, 10).unwrap().is_empty());
-        assert_eq!(store.list_placements("alice", 0, 10).unwrap().len(), 2);
+        assert!(
+            store
+                .list_placements("bob", None, 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.list_placements("alice", None, 0, 10).unwrap().len(),
+            2
+        );
     }
 
     fn insert_test_placement(store: &Store, id: &str, key_hash: &str, tasks: &[String]) {

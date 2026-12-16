@@ -340,7 +340,7 @@ Give coding agents a tenant **client key** (`client_token_hashes` in `coordinato
   printf '%s' "$AGENT_TOKEN" | relevo hash-token | relevo admin add-key --tenant dev
   printf '%s' "$OLD_TOKEN"   | relevo hash-token | relevo admin revoke-key --tenant dev
   ```
-- A client key can be bound to one client worker, so whoever holds it can only place jobs as that machine (`403` for any other `client_worker`):
+- A client key can be bound to one client worker, so whoever holds it can only place jobs as that machine (`403` for any other `client_worker`) and only sees that machine's tickets and placements (`404` for the rest of the tenant's):
   ```toml
   [[tenants.clients]]
   token_hash = "blake3:..."

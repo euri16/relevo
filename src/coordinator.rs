@@ -67,6 +67,8 @@ struct LiveWorkerRecord {
 struct ActiveTicketRecord {
     ticket_id: String,
     tenant: String,
+    /// The client worker the job was placed for; a key bound to another one cannot see it.
+    client_worker: String,
     worker: String,
     local: bool,
     reason: String,
@@ -563,6 +565,7 @@ impl CoordinatorState {
             let record = ActiveTicketRecord {
                 ticket_id: ticket_id.clone(),
                 tenant: tenant_cfg.name.clone(),
+                client_worker: req.client_worker.clone(),
                 worker: chosen_worker.clone(),
                 local,
                 reason: reason.clone(),
@@ -1159,6 +1162,14 @@ async fn create_placement(
     Ok(Json(resp))
 }
 
+/// Whether a client key may see a ticket or placement made for `client_worker`: an
+/// unbound key sees all of its tenant's, a bound key only those of its own client worker.
+fn key_sees(key: &ClientKeyMatch, client_worker: &str) -> bool {
+    key.client_worker
+        .as_deref()
+        .is_none_or(|bound| bound == client_worker)
+}
+
 /// Resolve the `client_worker` a placement may use. A key bound to a client worker
 /// may omit the name (the bound one is used) but may not declare another one.
 fn enforce_client_worker(
@@ -1276,7 +1287,7 @@ async fn get_ticket(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<PlacementResponse>, StatusCode> {
-    let Some(tenant_cfg) = state.authenticate_tenant(&headers).await else {
+    let Some((tenant_cfg, key)) = state.authenticate_client(&headers).await else {
         return Err(StatusCode::UNAUTHORIZED);
     };
     let now = now_epoch();
@@ -1286,7 +1297,7 @@ async fn get_ticket(
     let Some(t) = tickets.get(&id) else {
         return Err(StatusCode::NOT_FOUND);
     };
-    if t.tenant != tenant_cfg.name {
+    if t.tenant != tenant_cfg.name || !key_sees(&key, &t.client_worker) {
         return Err(StatusCode::NOT_FOUND);
     }
 
@@ -1309,7 +1320,7 @@ async fn renew_ticket(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<TicketRenewResponse>, StatusCode> {
-    let Some(tenant_cfg) = state.authenticate_tenant(&headers).await else {
+    let Some((tenant_cfg, key)) = state.authenticate_client(&headers).await else {
         return Err(StatusCode::UNAUTHORIZED);
     };
 
@@ -1320,7 +1331,7 @@ async fn renew_ticket(
     let Some(t) = tickets.get_mut(&id) else {
         return Err(StatusCode::NOT_FOUND);
     };
-    if t.tenant != tenant_cfg.name {
+    if t.tenant != tenant_cfg.name || !key_sees(&key, &t.client_worker) {
         return Err(StatusCode::NOT_FOUND);
     }
     t.expires_at = now + state.config.ticket_ttl_secs as i64;
@@ -1344,7 +1355,7 @@ async fn admit_ticket(
     AxumPath(id): AxumPath<String>,
     body: Option<Json<TicketAdmitRequest>>,
 ) -> Result<Json<TicketAdmitResponse>, StatusCode> {
-    let Some(tenant_cfg) = state.authenticate_tenant(&headers).await else {
+    let Some((tenant_cfg, key)) = state.authenticate_client(&headers).await else {
         return Err(StatusCode::UNAUTHORIZED);
     };
     let req = body.map(|Json(b)| b).unwrap_or_default();
@@ -1357,7 +1368,9 @@ async fn admit_ticket(
     let worker = {
         let tickets = state.active_tickets.read().await;
         match tickets.get(&id) {
-            Some(t) if t.tenant == tenant_cfg.name => t.worker.clone(),
+            Some(t) if t.tenant == tenant_cfg.name && key_sees(&key, &t.client_worker) => {
+                t.worker.clone()
+            }
             _ => return Err(StatusCode::NOT_FOUND),
         }
     };
@@ -1374,7 +1387,10 @@ async fn admit_ticket(
     }
     let next = {
         let mut tickets = state.active_tickets.write().await;
-        let Some(t) = tickets.get_mut(&id).filter(|t| t.tenant == tenant_cfg.name) else {
+        let Some(t) = tickets
+            .get_mut(&id)
+            .filter(|t| t.tenant == tenant_cfg.name && key_sees(&key, &t.client_worker))
+        else {
             return Err(StatusCode::NOT_FOUND);
         };
         t.expires_at = now + state.config.ticket_ttl_secs as i64;
@@ -1588,7 +1604,7 @@ async fn finish_ticket(
     AxumPath(id): AxumPath<String>,
     body: Option<Json<TicketFinishRequest>>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let Some(tenant_cfg) = state.authenticate_tenant(&headers).await else {
+    let Some((tenant_cfg, key)) = state.authenticate_client(&headers).await else {
         return Err(StatusCode::UNAUTHORIZED);
     };
 
@@ -1597,6 +1613,9 @@ async fn finish_ticket(
         let mut tokens = state.job_tokens.write().await;
         match tickets.get(&id) {
             Some(t) if t.tenant == tenant_cfg.name => {
+                if !key_sees(&key, &t.client_worker) {
+                    return Err(StatusCode::NOT_FOUND);
+                }
                 let rec = tickets.remove(&id).unwrap();
                 tokens.remove(&rec.job_token);
                 Some(rec)
@@ -1604,6 +1623,17 @@ async fn finish_ticket(
             _ => None,
         }
     };
+    // A ticket no longer active is finished through its stored placement, which a bound
+    // key may only touch for its own client worker.
+    if removed.is_none() && key.client_worker.is_some() {
+        let stored = state
+            .store
+            .get_placement(&tenant_cfg.name, &id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if !stored.is_some_and(|p| p.id == id && key_sees(&key, &p.client_worker)) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+    }
 
     let now = now_epoch();
     if let Some(rec) = &removed
@@ -1663,7 +1693,7 @@ async fn get_status(
     State(state): State<Arc<CoordinatorState>>,
     headers: HeaderMap,
 ) -> Result<Json<StatusResponse>, StatusCode> {
-    let Some(tenant_cfg) = state.authenticate_tenant(&headers).await else {
+    let Some((tenant_cfg, key)) = state.authenticate_client(&headers).await else {
         return Err(StatusCode::UNAUTHORIZED);
     };
 
@@ -1722,13 +1752,13 @@ async fn get_status(
         let tickets = state.active_tickets.read().await;
         tickets
             .values()
-            .filter(|t| t.tenant == tenant_cfg.name)
+            .filter(|t| t.tenant == tenant_cfg.name && key_sees(&key, &t.client_worker))
             .count()
     };
 
     let recent_placements = state
         .store
-        .list_placements(&tenant_cfg.name, 0, 20)
+        .list_placements(&tenant_cfg.name, key.client_worker.as_deref(), 0, 20)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok(Json(StatusResponse {
@@ -1750,7 +1780,7 @@ async fn list_placements(
     headers: HeaderMap,
     Query(q): Query<PlacementsQuery>,
 ) -> Result<Json<PlacementsHistoryResponse>, StatusCode> {
-    let Some(tenant_cfg) = state.authenticate_tenant(&headers).await else {
+    let Some((tenant_cfg, key)) = state.authenticate_client(&headers).await else {
         return Err(StatusCode::UNAUTHORIZED);
     };
 
@@ -1760,7 +1790,7 @@ async fn list_placements(
 
     let placements = state
         .store
-        .list_placements(&tenant_cfg.name, since, 500)
+        .list_placements(&tenant_cfg.name, key.client_worker.as_deref(), since, 500)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok(Json(PlacementsHistoryResponse {
@@ -1775,13 +1805,14 @@ async fn get_placement_detail(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<PlacementRecord>, StatusCode> {
-    let Some(tenant_cfg) = state.authenticate_tenant(&headers).await else {
+    let Some((tenant_cfg, key)) = state.authenticate_client(&headers).await else {
         return Err(StatusCode::UNAUTHORIZED);
     };
     let rec = state
         .store
         .get_placement(&tenant_cfg.name, &id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .filter(|p| key_sees(&key, &p.client_worker))
         .ok_or(StatusCode::NOT_FOUND)?;
     Ok(Json(rec))
 }
@@ -2475,6 +2506,147 @@ mod tests {
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 
+    /// A key bound to one client worker sees and acts on only that worker's tickets and
+    /// placements; another bound key of the same tenant gets 404 for them, and an
+    /// unbound key keeps seeing the whole tenant's.
+    #[tokio::test]
+    async fn bound_keys_see_only_their_client_workers_tickets() {
+        let mut cfg = test_config();
+        cfg.tenants[0].clients = vec![
+            TenantClientKey {
+                token_hash: hash_token("laptop-key"),
+                client_worker: Some("laptop".to_string()),
+            },
+            TenantClientKey {
+                token_hash: hash_token("desk-key"),
+                client_worker: Some("desk".to_string()),
+            },
+        ];
+        let state = CoordinatorState::new(cfg, Store::open_in_memory().unwrap()).unwrap();
+        let (addr, _h) = start_server_with_state(Arc::clone(&state), "127.0.0.1:0")
+            .await
+            .unwrap();
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+        http.post(format!("{base}/v1/workers/heartbeat"))
+            .bearer_auth("w-alice")
+            .json(&test_heartbeat(
+                "alice-box",
+                "alice",
+                "http://127.0.0.1:9999",
+            ))
+            .send()
+            .await
+            .unwrap();
+        let mut req = test_placement_request("laptop");
+        req.where_override = Some("alice-box".to_string());
+        let placed: PlacementResponse = http
+            .post(format!("{base}/v1/placements"))
+            .bearer_auth("laptop-key")
+            .json(&req)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!placed.local, "{}", placed.reason);
+        let id = placed.ticket.clone();
+
+        let status = |key: &'static str| {
+            let http = http.clone();
+            let base = base.clone();
+            async move {
+                http.get(format!("{base}/v1/status"))
+                    .bearer_auth(key)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<StatusResponse>()
+                    .await
+                    .unwrap()
+            }
+        };
+        let desk = status("desk-key").await;
+        assert!(desk.recent_placements.iter().all(|p| p.id != id));
+        assert_eq!(desk.active_tickets, 0);
+        let laptop = status("laptop-key").await;
+        assert!(laptop.recent_placements.iter().any(|p| p.id == id));
+        assert_eq!(laptop.active_tickets, 1);
+        assert!(
+            status("alice-secret")
+                .await
+                .recent_placements
+                .iter()
+                .any(|p| p.id == id)
+        );
+
+        let history: PlacementsHistoryResponse = http
+            .get(format!("{base}/v1/placements?days=1"))
+            .bearer_auth("desk-key")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(history.placements.is_empty());
+
+        // Every ticket and placement endpoint answers 404 to the other bound key.
+        for (method, path) in [
+            (reqwest::Method::GET, format!("/v1/tickets/{id}")),
+            (reqwest::Method::POST, format!("/v1/tickets/{id}/renew")),
+            (reqwest::Method::POST, format!("/v1/tickets/{id}/admit")),
+            (reqwest::Method::GET, format!("/v1/placements/{id}")),
+            (reqwest::Method::DELETE, format!("/v1/tickets/{id}")),
+        ] {
+            let r = http
+                .request(method.clone(), format!("{base}{path}"))
+                .bearer_auth("desk-key")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        }
+        // Nor can it finish the stored placement once the ticket is gone from memory (as
+        // after a coordinator restart).
+        let finish = TicketFinishRequest {
+            exit: 0,
+            seconds: 1.0,
+            peak_mb: 10,
+            upload_seconds: None,
+            oom_killed: false,
+        };
+        state.active_tickets.write().await.remove(&id);
+        let r = http
+            .delete(format!("{base}/v1/tickets/{id}"))
+            .bearer_auth("desk-key")
+            .json(&finish)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let r = http
+            .delete(format!("{base}/v1/tickets/{id}"))
+            .bearer_auth("laptop-key")
+            .json(&finish)
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+
+        // The owner and an unbound key still see the placement.
+        for key in ["laptop-key", "alice-secret"] {
+            let r = http
+                .get(format!("{base}/v1/placements/{id}"))
+                .bearer_auth(key)
+                .send()
+                .await
+                .unwrap();
+            assert!(r.status().is_success(), "{key}");
+        }
+    }
+
     /// Releasing the lease of an expired ticket on an unresponsive worker does not make
     /// another tenant's placement wait, although `place_one` reaps under the lock.
     #[tokio::test]
@@ -2516,6 +2688,7 @@ mod tests {
             ActiveTicketRecord {
                 ticket_id: "alice-old".to_string(),
                 tenant: "alice".to_string(),
+                client_worker: "laptop".to_string(),
                 worker: "alice-box".to_string(),
                 local: false,
                 reason: String::new(),
