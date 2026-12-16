@@ -1604,17 +1604,15 @@ fn kill_tagged_processes(job_id: &str, uid: u32) {
 #[cfg(not(target_os = "linux"))]
 fn kill_tagged_processes(_job_id: &str, _uid: u32) {}
 
-/// Kill what is left of a finished job's process group, if anything is.
+/// Kill what is left of a finished job's process group, if anything is: SIGTERM, then
+/// SIGKILL for what has not ended 500 ms later. The job's own process, a zombie not reaped
+/// yet, does not count.
 #[cfg(unix)]
 async fn kill_leftover_group(pgid: u32) {
-    if pgid == 0 {
+    if pgid == 0 || !crate::interrupt::group_has_live_members(pgid) {
         return;
     }
-    // SAFETY: signal 0 only checks whether any process is left in the group.
-    if unsafe { libc::kill(-(pgid as libc::pid_t), 0) } != 0 {
-        return;
-    }
-    kill_process_group(pgid).await;
+    crate::interrupt::stop_group(pgid, libc::SIGTERM, Duration::from_millis(500), None).await;
 }
 
 #[cfg(not(unix))]
@@ -2079,6 +2077,51 @@ mod tests {
             "zombie",
             "the job's process was reaped before its leftover group was killed"
         );
+    }
+
+    /// A job's group with nothing left but its own process, a zombie not reaped yet, is
+    /// not signalled or waited for; one with a process left still is.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_leftover_group_of_only_the_zombie_leader_is_not_waited_for() {
+        use std::os::unix::process::CommandExt;
+        let mut alone = std::process::Command::new("true")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        wait_exit_unreaped(alone.id());
+        let started = std::time::Instant::now();
+        kill_leftover_group(alone.id()).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "{:?}",
+            started.elapsed()
+        );
+        alone.wait().unwrap();
+
+        let mut left = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 > /dev/null & echo $!"])
+            .process_group(0)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = String::new();
+        std::io::Read::read_to_string(left.stdout.as_mut().unwrap(), &mut out).ok();
+        wait_exit_unreaped(left.id());
+        kill_leftover_group(left.id()).await;
+        let sleeper = out.trim();
+        let stat = std::fs::read_to_string(format!("/proc/{sleeper}/stat")).unwrap_or_default();
+        assert!(
+            stat.is_empty()
+                || stat
+                    .rsplit_once(')')
+                    .unwrap()
+                    .1
+                    .trim_start()
+                    .starts_with('Z'),
+            "the leftover {sleeper} is alive: {stat}"
+        );
+        left.wait().unwrap();
     }
 
     /// Needs a delegated cgroup v2 subtree with the memory controller, so it is ignored by
