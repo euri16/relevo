@@ -11,6 +11,7 @@ use relevo::client::{self, RunOptions, TestOptions};
 use relevo::config::{ClientConfig, CoordinatorConfig, CoordinatorWorkerConfig, WorkerConfig};
 use relevo::coordinator;
 use relevo::gradle;
+use relevo::interrupt::{self, Interrupted};
 use relevo::mcp;
 use relevo::runs::exit_code;
 use relevo::security::hash_token;
@@ -404,6 +405,7 @@ async fn main() -> ExitCode {
             let code = err
                 .downcast_ref::<RelevoCliError>()
                 .map(RelevoCliError::exit_code)
+                .or_else(|| err.downcast_ref::<Interrupted>().map(|i| i.0))
                 .unwrap_or(1);
             eprintln!("relevo: {err:#}");
             ExitCode::from(code as u8)
@@ -442,6 +444,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             json,
             args,
         } => {
+            interrupt::install();
             let cfg = ClientConfig::load(cli.config.as_deref())?;
             let dir = match dir {
                 Some(d) => d,
@@ -496,6 +499,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 return Ok(exit_code::OK);
             }
 
+            interrupt::install();
             let cfg = ClientConfig::load(cli.config.as_deref())?;
             let out = client::run_detailed(
                 &cfg,
@@ -606,6 +610,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             json,
             command,
         } => {
+            interrupt::install();
             let cfg = ClientConfig::load(cli.config.as_deref())?;
             let dir = match dir {
                 Some(d) => d,

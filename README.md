@@ -303,8 +303,10 @@ While waiting for a busy worker slot or a detached build, non-JSON `relevo run` 
 | `69` | Coordinator unavailable when local fallback does not apply |
 | `74` | The command succeeded but fetching its outputs failed (a failed command keeps its own code) |
 | `124` | `relevo wait --timeout` expired while the build is still running |
-| `130` | Cancelled by `SIGINT` |
+| `130` | Cancelled by `SIGINT` (Ctrl-C) |
 | `143` | Cancelled by `SIGTERM` or `relevo cancel` |
+
+`relevo run`, `relevo test` and `relevo place` stop on Ctrl-C or SIGTERM in any phase: a memory turn wait or an upload cancels its ticket, a remote job is cancelled on its worker, and a local command gets the signal (its whole process group when relevo has no terminal) and is killed 3 s later if it is still there.
 
 ### Agent Skill
 

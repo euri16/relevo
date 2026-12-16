@@ -731,9 +731,10 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
     fs::write(
         &hook,
         format!(
-            "#!/bin/sh\nlog={log}\ncase \"$1\" in\n  acquire) [ -e {reject} ] && exit 3; echo \"acquire $2 $3 wait=$RELEVO_ADMISSION_WAIT queue=$RELEVO_QUEUE_WAIT\" >> \"$log\"; sleep 3; echo lease-$$ ;;\n  release) echo \"release $2\" >> \"$log\" ;;\nesac\nexit 0\n",
+            "#!/bin/sh\nlog={log}\ncase \"$1\" in\n  acquire) [ -e {reject} ] && exit 3; echo \"acquire $2 $3 wait=$RELEVO_ADMISSION_WAIT queue=$RELEVO_QUEUE_WAIT\" >> \"$log\"; sleep 3; while [ -e {hold} ]; do sleep 0.2; done; echo \"grant lease-$$\" >> \"$log\"; echo lease-$$ ;;\n  release) echo \"release $2\" >> \"$log\" ;;\nesac\nexit 0\n",
             log = log.display(),
-            reject = tmp.path().join("reject").display()
+            reject = tmp.path().join("reject").display(),
+            hold = tmp.path().join("hold").display()
         ),
     )
     .unwrap();
@@ -1049,12 +1050,13 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
 
     // A job killed at its memory cap already ran in part, so it runs again here only when
     // its kind allows it, it was not forced onto that worker, and it holds a turn here.
-    let tight_run = |extra: &[&str]| {
+    let tight_run_with = |extra: &[&str], script: &str| {
         let mut args = vec!["run", "--dir", workdir.to_str().unwrap()];
         args.extend_from_slice(extra);
-        args.extend_from_slice(&["--", "sh", "-c", &probe]);
+        args.extend_from_slice(&["--", "sh", "-c", script]);
         client(&args)
     };
+    let tight_run = |extra: &[&str]| tight_run_with(extra, &probe);
     let acquires = || {
         fs::read_to_string(&log)
             .unwrap()
@@ -1170,6 +1172,137 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
         "{stderr}"
     );
     assert_eq!(acquires(), 6, "each shard took its own turn");
+
+    // Ctrl-C and SIGTERM stop every phase of a run. During the rerun's turn wait, the
+    // ticket is withdrawn and nothing runs; during the rerun, the command gets the signal
+    // and is gone before relevo exits 143; if relevo is killed outright, it gets SIGTERM.
+    #[cfg(target_os = "linux")]
+    {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let terminate = |pid: u32, sig: &str| {
+            assert!(
+                std::process::Command::new("kill")
+                    .args([sig, &pid.to_string()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        let gone = |pid: &str| {
+            fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|st| st.rsplit_once(')').unwrap().1.trim_start().starts_with('Z'))
+                .unwrap_or(true)
+        };
+        let wait_gone = async |pid: &str| {
+            for _ in 0..50 {
+                if gone(pid) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            false
+        };
+        let active_tickets = async || {
+            let out = client(&["status", "--json"]).output().await.unwrap();
+            serde_json::from_slice::<StatusResponse>(&out.stdout)
+                .unwrap()
+                .active_tickets
+        };
+        let wait_file = async |path: &std::path::Path| {
+            for _ in 0..600 {
+                if let Ok(text) = fs::read_to_string(path)
+                    && text.ends_with('\n')
+                {
+                    return text;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("{} never came", path.display());
+        };
+
+        // SIGTERM while the rerun waits for its turn.
+        let hold = tmp.path().join("hold");
+        fs::write(&hold, "").unwrap();
+        let ran = tmp.path().join("rerun-ran");
+        let script = format!("echo $$ > {}; exec sleep 30", ran.display());
+        let mut run = tight_run_with(&["--kind", "capped"], &script)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(run.stderr.take().unwrap()).lines();
+        let mut seen = String::new();
+        while !(seen.contains("killed the job at its memory cap")
+            && seen.contains("waiting for a memory turn on box"))
+        {
+            let line = tokio::time::timeout(Duration::from_secs(60), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_or_else(|| panic!("{seen}"));
+            seen.push_str(&line);
+            seen.push('\n');
+        }
+        terminate(run.id().unwrap(), "-TERM");
+        let status = tokio::time::timeout(Duration::from_secs(30), run.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.code(), Some(143), "{seen}");
+        assert!(!ran.exists(), "the rerun ran after SIGTERM");
+        assert_eq!(
+            active_tickets().await,
+            0,
+            "the rerun's ticket was left open"
+        );
+        // The worker stopped asking its hook, or released what the hook granted.
+        fs::remove_file(&hold).unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut balanced = false;
+        for _ in 0..100 {
+            let text = fs::read_to_string(&log).unwrap();
+            if text.matches("grant ").count() == text.matches("release ").count() {
+                balanced = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(balanced, "{}", fs::read_to_string(&log).unwrap());
+
+        // SIGTERM while the rerun runs: its whole process group gets it.
+        let pids = tmp.path().join("rerun-pids");
+        let script = format!("sleep 30 & echo $$ $! > {}; wait", pids.display());
+        let mut run = tight_run_with(&["--kind", "capped"], &script)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let text = wait_file(&pids).await;
+        terminate(run.id().unwrap(), "-TERM");
+        let status = tokio::time::timeout(Duration::from_secs(30), run.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.code(), Some(143));
+        for pid in text.split_whitespace() {
+            assert!(wait_gone(pid).await, "process {pid} of the rerun is left");
+        }
+        assert_eq!(
+            active_tickets().await,
+            0,
+            "the rerun's ticket was left open"
+        );
+
+        // Killed outright (a Gradle stub's destroyForcibly), relevo leaves no command.
+        let pid_file = tmp.path().join("rerun-pid");
+        let script = format!("echo $$ > {}; exec sleep 30", pid_file.display());
+        let mut run = tight_run_with(&["--kind", "capped"], &script)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let text = wait_file(&pid_file).await;
+        terminate(run.id().unwrap(), "-KILL");
+        let _ = run.wait().await;
+        assert!(wait_gone(text.trim()).await, "the rerun outlived relevo");
+    }
 }
 
 /// Peak resident memory of a running process in KiB (`VmHWM`, Linux).

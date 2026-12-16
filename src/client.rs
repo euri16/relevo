@@ -3,7 +3,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -17,6 +16,7 @@ use tracing::{debug, info, warn};
 
 use crate::agent::{RelevoCliError, append_log_bytes};
 use crate::config::ClientConfig;
+use crate::interrupt::{Interrupted, or_signal};
 use crate::memory::sample_process_tree_anon_mb;
 use crate::protocol::{
     AdmissionOutcome, BatchPlacementRequest, BatchPlacementResponse, BatchShardSpec,
@@ -424,6 +424,7 @@ pub async fn place(
         let admission =
             take_local_turn(&http, cfg, &placement.ticket, &placement.worker, true).await;
         renewer.abort();
+        let admission = admission?;
         record_held_turn(
             cfg,
             &placement.ticket,
@@ -456,23 +457,23 @@ pub async fn place(
     // Gradle touches startParameter.
     let Some(worker_url) = placement.worker_url.as_deref() else {
         cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
-        return Ok(place_local_fallback(
+        return place_local_fallback(
             &http,
             cfg,
             &req,
             "remote worker missing URL; falling back to local".to_string(),
         )
-        .await);
+        .await;
     };
     let Some(job_token) = placement.job_token.as_deref() else {
         cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
-        return Ok(place_local_fallback(
+        return place_local_fallback(
             &http,
             cfg,
             &req,
             "remote placement missing job token; falling back to local".to_string(),
         )
-        .await);
+        .await;
     };
 
     // 1. Confirm worker is reachable via /health.
@@ -489,7 +490,7 @@ pub async fn place(
             "worker '{}' unreachable; falling back to local",
             placement.worker
         );
-        return Ok(place_local_fallback(&http, cfg, &req, reason).await);
+        return place_local_fallback(&http, cfg, &req, reason).await;
     }
 
     // 2. Upload workspace files while renewing the ticket so large/slow uploads (>60s)
@@ -501,7 +502,7 @@ pub async fn place(
         placement.ticket.clone(),
         cfg.renew_interval_secs,
     );
-    let upload_res = sync_up(
+    let upload_res = or_signal(sync_up(
         &http,
         cfg,
         worker_url,
@@ -511,9 +512,16 @@ pub async fn place(
         &manifest,
         &kind_cfg.excludes,
         Some(&placement.worker),
-    )
+    ))
     .await;
     renewer.abort();
+    let upload_res = match upload_res {
+        Ok(res) => res,
+        Err(interrupted) => {
+            cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
+            return Err(interrupted.into());
+        }
+    };
 
     match upload_res {
         Ok(upload_secs) => Ok(PlaceOutput {
@@ -531,7 +539,7 @@ pub async fn place(
                 "upload to '{}' failed ({err}); falling back to local",
                 placement.worker
             );
-            Ok(place_local_fallback(&http, cfg, &req, reason).await)
+            place_local_fallback(&http, cfg, &req, reason).await
         }
     }
 }
@@ -552,14 +560,17 @@ async fn take_fallback_turn(
     cfg: &ClientConfig,
     req: &PlacementRequest,
     announce: bool,
-) -> Option<LocalTurn> {
+) -> Result<Option<LocalTurn>, Interrupted> {
+    if let Some(code) = crate::interrupt::received() {
+        return Err(Interrupted(code));
+    }
     let mut local_req = req.clone();
     local_req.where_override = Some("local".to_string());
     let placement = match request_placement(http, cfg, &local_req).await {
         Ok(p) if p.local => p,
         Ok(p) => {
             cancel_ticket_best_effort(http, cfg, &p.ticket).await;
-            return None;
+            return Ok(None);
         }
         Err(err) => {
             warn!(error = %err, "no local placement for the fallback");
@@ -568,7 +579,7 @@ async fn take_fallback_turn(
                     "[relevo] coordinator unavailable for a local turn ({err}); running locally without one"
                 );
             }
-            return None;
+            return Ok(None);
         }
     };
     let renewer = spawn_ticket_renewer(
@@ -580,11 +591,14 @@ async fn take_fallback_turn(
     );
     let admission =
         take_local_turn(http, cfg, &placement.ticket, &placement.worker, announce).await;
-    Some(LocalTurn {
+    if admission.is_err() {
+        renewer.abort();
+    }
+    Ok(Some(LocalTurn {
         placement,
-        admission,
+        admission: admission?,
         renewer,
-    })
+    }))
 }
 
 /// Run a job on this machine after its remote path failed: take its memory turn first
@@ -598,7 +612,7 @@ async fn run_with_fallback_turn(
     announce: bool,
     run: impl std::future::Future<Output = Result<(i32, f64, u64)>>,
 ) -> Result<(i32, Option<String>)> {
-    let turn = take_fallback_turn(http, cfg, req, announce).await;
+    let turn = take_fallback_turn(http, cfg, req, announce).await?;
     let Some(turn) = turn else {
         return run.await.map(|(code, _, _)| (code, None));
     };
@@ -615,7 +629,7 @@ async fn rerun_with_held_turn(
     announce: bool,
     run: impl std::future::Future<Output = Result<(i32, f64, u64)>>,
 ) -> Result<std::result::Result<(i32, Option<String>), String>> {
-    let Some(turn) = take_fallback_turn(http, cfg, req, announce).await else {
+    let Some(turn) = take_fallback_turn(http, cfg, req, announce).await? else {
         return Ok(Err(
             "the coordinator gave no local placement to hold a memory turn with".to_string(),
         ));
@@ -698,8 +712,8 @@ async fn place_local_fallback(
     cfg: &ClientConfig,
     req: &PlacementRequest,
     reason: String,
-) -> PlaceOutput {
-    let turn = take_fallback_turn(http, cfg, req, true).await;
+) -> Result<PlaceOutput> {
+    let turn = take_fallback_turn(http, cfg, req, true).await?;
     let (worker, ticket, admission) = match turn {
         Some(t) => {
             t.renewer.abort();
@@ -713,7 +727,7 @@ async fn place_local_fallback(
         }
         None => (cfg.client_worker.clone(), None, None),
     };
-    PlaceOutput {
+    Ok(PlaceOutput {
         worker,
         ticket,
         local: true,
@@ -721,7 +735,7 @@ async fn place_local_fallback(
         prepared: false,
         upload_seconds: None,
         admission,
-    }
+    })
 }
 
 /// The `admission` `relevo place` answers for a build inside another build that holds a
@@ -1114,7 +1128,8 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             &placement.worker,
             !(opts.json_output || opts.detached_id.is_some()),
         )
-        .await;
+        .await
+        .inspect_err(|_| renewer.abort())?;
         let (code, seconds, peak_mb) = run_local_measured_capture(
             &abs_dir,
             &opts.command,
@@ -1250,7 +1265,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             }
         };
 
-        match sync_up(
+        let uploaded = or_signal(sync_up(
             &http,
             cfg,
             &worker_url,
@@ -1260,9 +1275,18 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             &manifest,
             &kind_cfg.excludes,
             None,
-        )
-        .await
-        {
+        ))
+        .await;
+        let uploaded = match uploaded {
+            Ok(uploaded) => uploaded,
+            Err(interrupted) => {
+                lifeline_task.abort();
+                renewer.abort();
+                cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
+                return Err(interrupted.into());
+            }
+        };
+        match uploaded {
             Ok(secs) => Some(secs),
             Err(err) => {
                 lifeline_task.abort();
@@ -1533,7 +1557,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         }
         reason = format!("{reason}; {failure}");
         code = fetch_failed_code(exit.code, &err);
-        interrupted = err.downcast_ref::<FetchInterrupted>().is_some();
+        interrupted = err.downcast_ref::<Interrupted>().is_some();
     }
 
     renewer.abort();
@@ -1600,7 +1624,7 @@ fn fetch_failure(worker: &str, command_exit: i32, err: &anyhow::Error) -> String
 /// The run's exit code when the fetch failed: 130 or 143 when Ctrl-C or SIGTERM stopped
 /// it, else the command's own when it failed, else [`exit_code::FETCH_FAILED`].
 fn fetch_failed_code(command_exit: i32, err: &anyhow::Error) -> i32 {
-    if let Some(FetchInterrupted(code)) = err.downcast_ref::<FetchInterrupted>() {
+    if let Some(Interrupted(code)) = err.downcast_ref::<Interrupted>() {
         *code
     } else if command_exit != 0 {
         command_exit
@@ -1610,37 +1634,6 @@ fn fetch_failed_code(command_exit: i32, err: &anyhow::Error) -> i32 {
 }
 
 /// A fetch stopped by Ctrl-C (130) or SIGTERM (143).
-#[derive(Debug)]
-struct FetchInterrupted(i32);
-
-impl std::fmt::Display for FetchInterrupted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let signal = if self.0 == 130 { "Ctrl-C" } else { "SIGTERM" };
-        write!(f, "interrupted by {signal}")
-    }
-}
-
-impl std::error::Error for FetchInterrupted {}
-
-/// Wait for Ctrl-C or SIGTERM and return the exit code it stands for (130 or 143).
-async fn interrupt_signal() -> i32 {
-    #[cfg(unix)]
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-    let term = async {
-        #[cfg(unix)]
-        if let Some(s) = sigterm.as_mut() {
-            s.recv().await;
-            return;
-        }
-        std::future::pending::<()>().await;
-    };
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => 130,
-        _ = term => 143,
-    }
-}
-
 /// Run a command through relevo and return its exit code.
 pub async fn run(cfg: &ClientConfig, opts: RunOptions) -> Result<i32> {
     let out = run_detailed(cfg, opts).await?;
@@ -1662,38 +1655,17 @@ async fn consume_job_stream(
 ) -> Result<()> {
     let mut stream = resp.bytes_stream();
     let mut pending = Vec::new();
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
-
-    #[cfg(unix)]
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let signal = crate::interrupt::signal();
+    tokio::pin!(signal);
 
     loop {
-        let term_fut = async {
-            #[cfg(unix)]
-            if let Some(s) = sigterm.as_mut() {
-                s.recv().await;
-                return;
-            }
-            std::future::pending::<()>().await;
-        };
-
         tokio::select! {
-            _ = &mut ctrl_c => {
+            code = &mut signal => {
                 if let Some(jid) = job_id_out.as_deref() {
                     let del_url = format!("{}/v1/jobs/{}", worker_url.trim_end_matches('/'), jid);
                     let _ = http.delete(del_url).bearer_auth(job_token).timeout(Duration::from_secs(5)).send().await;
                 }
-                *exit_info = Some(JobExit::interrupted(130));
-                return Ok(());
-            }
-            _ = term_fut => {
-                if let Some(jid) = job_id_out.as_deref() {
-                    let del_url = format!("{}/v1/jobs/{}", worker_url.trim_end_matches('/'), jid);
-                    let _ = http.delete(del_url).bearer_auth(job_token).timeout(Duration::from_secs(5)).send().await;
-                }
-                *exit_info = Some(JobExit::interrupted(143));
+                *exit_info = Some(JobExit::interrupted(code));
                 return Ok(());
             }
             timed = tokio::time::timeout(idle_timeout, stream.next()) => {
@@ -2077,9 +2049,9 @@ async fn download_unpack(
     // temporary file it was writing before the run exits.
     let fed: Result<()> = tokio::select! {
         fed = feed => fed,
-        code = interrupt_signal() => {
+        code = crate::interrupt::signal() => {
             let _ = tx.try_send(Err("interrupted".to_string()));
-            Err(anyhow::Error::new(FetchInterrupted(code)))
+            Err(anyhow::Error::new(Interrupted(code)))
         }
     };
     drop(tx);
@@ -2477,7 +2449,9 @@ async fn execute_one_shard(
     );
 
     if placement.local {
-        take_local_turn(&http, &cfg, &placement.ticket, &placement.worker, true).await;
+        take_local_turn(&http, &cfg, &placement.ticket, &placement.worker, true)
+            .await
+            .inspect_err(|_| renewer.abort())?;
         let (code, seconds, peak_mb) =
             run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env).await?;
         renewer.abort();
@@ -2666,7 +2640,7 @@ async fn execute_one_shard(
             fetch_failure(&placement.worker, exit.code, &err)
         );
         code = fetch_failed_code(exit.code, &err);
-        interrupted = err.downcast_ref::<FetchInterrupted>().is_some();
+        interrupted = err.downcast_ref::<Interrupted>().is_some();
     }
 
     renewer.abort();
@@ -2702,6 +2676,9 @@ async fn run_local_measured_with_env(
     command: &[String],
     extra_env: &[(String, String)],
 ) -> Result<(i32, f64, u64)> {
+    if let Some(code) = crate::interrupt::received() {
+        return Ok((code, 0.0, 0));
+    }
     let start = Instant::now();
     let mut cmd = Command::new(&command[0]);
     if command.len() > 1 {
@@ -2715,30 +2692,17 @@ async fn run_local_measured_with_env(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    let own_group = crate::interrupt::prepare_child(&mut cmd);
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn local command '{}'", command[0]))?;
 
-    let pid = child.id().unwrap_or(0);
-    let peak = Arc::new(AtomicU64::new(0));
-    let mut ticker = tokio::time::interval(Duration::from_secs(1));
-    let status = loop {
-        tokio::select! {
-            res = child.wait() => break res?,
-            _ = ticker.tick() => {
-                if pid > 0 {
-                    let mb = sample_process_tree_anon_mb(pid);
-                    peak.fetch_max(mb, Ordering::Relaxed);
-                }
-            }
-        }
-    };
-
-    Ok((
-        status.code().unwrap_or(1),
-        start.elapsed().as_secs_f64(),
-        peak.load(Ordering::Relaxed),
-    ))
+    let mut peak = 0;
+    let code = crate::interrupt::wait_child(&mut child, own_group, |pid| {
+        peak = peak.max(sample_process_tree_anon_mb(pid));
+    })
+    .await?;
+    Ok((code, start.elapsed().as_secs_f64(), peak))
 }
 
 async fn request_placement(
@@ -2806,7 +2770,7 @@ async fn take_local_turn(
     ticket: &str,
     worker: &str,
     announce: bool,
-) -> Option<String> {
+) -> Result<Option<String>, Interrupted> {
     let url = format!(
         "{}/v1/tickets/{}/admit",
         cfg.coordinator_url.trim_end_matches('/'),
@@ -2822,19 +2786,37 @@ async fn take_local_turn(
         }
     };
     let mut failures = 0u32;
+    // On Ctrl-C or SIGTERM the wait ends and the ticket is cancelled, which withdraws it.
+    let interrupted = async |code: i32| {
+        cancel_ticket_best_effort(http, cfg, ticket).await;
+        Interrupted(code)
+    };
     let answer = loop {
-        let resp = http
-            .post(&url)
-            .bearer_auth(&cfg.token)
-            .timeout(Duration::from_secs(answer_within + 30))
-            .json(&TicketAdmitRequest {
-                wait_secs: Some(cfg.admission_wait_secs),
-                answer_within_secs: Some(answer_within),
-            })
-            .send()
-            .await;
+        let asked = or_signal(async {
+            let r = http
+                .post(&url)
+                .bearer_auth(&cfg.token)
+                .timeout(Duration::from_secs(answer_within + 30))
+                .json(&TicketAdmitRequest {
+                    wait_secs: Some(cfg.admission_wait_secs),
+                    answer_within_secs: Some(answer_within),
+                })
+                .send()
+                .await?;
+            let status = r.status();
+            if status.is_success() {
+                Ok((status, Some(r.json::<TicketAdmitResponse>().await)))
+            } else {
+                Ok((status, None))
+            }
+        })
+        .await;
+        let resp: reqwest::Result<_> = match asked {
+            Ok(resp) => resp,
+            Err(Interrupted(code)) => return Err(interrupted(code).await),
+        };
         let err = match resp {
-            Ok(r) if r.status().is_success() => match r.json::<TicketAdmitResponse>().await {
+            Ok((status, Some(answer))) if status.is_success() => match answer {
                 Ok(a) if a.outcome == AdmissionOutcome::Waiting => {
                     failures = 0;
                     if Instant::now() >= deadline {
@@ -2849,14 +2831,14 @@ async fn take_local_turn(
                 Ok(a) => break Some(a),
                 Err(e) => format!("unreadable answer: {e}"),
             },
-            Ok(r)
-                if r.status() == reqwest::StatusCode::NOT_FOUND
-                    || r.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED =>
+            Ok((status, _))
+                if status == reqwest::StatusCode::NOT_FOUND
+                    || status == reqwest::StatusCode::METHOD_NOT_ALLOWED =>
             {
-                debug!(ticket, status = %r.status(), "coordinator offers no local admission");
-                return None;
+                debug!(ticket, %status, "coordinator offers no local admission");
+                return Ok(None);
             }
-            Ok(r) => format!("coordinator answered {}", r.status()),
+            Ok((status, _)) => format!("coordinator answered {status}"),
             Err(e) => e.to_string(),
         };
         failures += 1;
@@ -2864,15 +2846,18 @@ async fn take_local_turn(
             note(format!(
                 "could not take a memory turn on {worker} ({err}); running locally anyway"
             ));
-            return Some(AdmissionOutcome::Unavailable.as_str().to_string());
+            return Ok(Some(AdmissionOutcome::Unavailable.as_str().to_string()));
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        if let Err(Interrupted(code)) = or_signal(tokio::time::sleep(Duration::from_secs(2))).await
+        {
+            return Err(interrupted(code).await);
+        }
     };
     let Some(answer) = answer else {
         note(format!(
             "no memory turn on {worker} in time; running locally anyway"
         ));
-        return Some(AdmissionOutcome::TimedOut.as_str().to_string());
+        return Ok(Some(AdmissionOutcome::TimedOut.as_str().to_string()));
     };
     let waited = answer.waited_secs;
     let why = answer
@@ -2899,7 +2884,7 @@ async fn take_local_turn(
             answer.outcome.as_str()
         )),
     }
-    Some(answer.outcome.as_str().to_string())
+    Ok(Some(answer.outcome.as_str().to_string()))
 }
 
 /// The symlinks this client follows when syncing (`follow_links`), with `~/` expanded;
@@ -3120,6 +3105,9 @@ async fn run_local_measured_capture(
     log_path: Option<&Path>,
     suppress_raw_stdio: bool,
 ) -> Result<(i32, f64, u64)> {
+    if let Some(code) = crate::interrupt::received() {
+        return Ok((code, 0.0, 0));
+    }
     let start = Instant::now();
     let mut cmd = Command::new(&command[0]);
     if command.len() > 1 {
@@ -3140,6 +3128,7 @@ async fn run_local_measured_capture(
         cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
     }
 
+    let own_group = crate::interrupt::prepare_child(&mut cmd);
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn local command '{}'", command[0]))?;
@@ -3190,20 +3179,11 @@ async fn run_local_measured_capture(
         None
     };
 
-    let pid = child.id().unwrap_or(0);
-    let peak = Arc::new(AtomicU64::new(0));
-    let mut ticker = tokio::time::interval(Duration::from_secs(1));
-    let status = loop {
-        tokio::select! {
-            res = child.wait() => break res?,
-            _ = ticker.tick() => {
-                if pid > 0 {
-                    let mb = sample_process_tree_anon_mb(pid);
-                    peak.fetch_max(mb, Ordering::Relaxed);
-                }
-            }
-        }
-    };
+    let mut peak = 0;
+    let code = crate::interrupt::wait_child(&mut child, own_group, |pid| {
+        peak = peak.max(sample_process_tree_anon_mb(pid));
+    })
+    .await?;
 
     if let Some(t) = out_task {
         let _ = t.await;
@@ -3212,29 +3192,28 @@ async fn run_local_measured_capture(
         let _ = t.await;
     }
 
-    Ok((
-        status.code().unwrap_or(1),
-        start.elapsed().as_secs_f64(),
-        peak.load(Ordering::Relaxed),
-    ))
+    Ok((code, start.elapsed().as_secs_f64(), peak))
 }
 
 /// Run a command directly in `dir` with inherited stdio (fallback path).
 async fn run_local_plain(dir: &Path, command: &[String]) -> Result<i32> {
+    if let Some(code) = crate::interrupt::received() {
+        return Ok(code);
+    }
     let mut cmd = Command::new(&command[0]);
     if command.len() > 1 {
         cmd.args(&command[1..]);
     }
-    let status = cmd
-        .current_dir(dir)
+    cmd.current_dir(dir)
         .env("RELEVO_ACTIVE", "1")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .await
+        .stderr(Stdio::inherit());
+    let own_group = crate::interrupt::prepare_child(&mut cmd);
+    let mut child = cmd
+        .spawn()
         .with_context(|| format!("failed to run local command '{}'", command[0]))?;
-    Ok(status.code().unwrap_or(1))
+    Ok(crate::interrupt::wait_child(&mut child, own_group, |_| {}).await?)
 }
 
 /// Format a human-readable table for `relevo status`.
