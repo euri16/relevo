@@ -734,8 +734,13 @@ impl CoordinatorState {
         if let Err(e) = stored {
             self.active_tickets.write().await.remove(&record.ticket_id);
             if record.admitted {
-                self.release_worker_admission(&record.tenant, &record.worker, &record.ticket_id)
-                    .await;
+                // The caller holds the placement lock; the release must not.
+                self.spawn_release_worker_admission(
+                    &record.tenant,
+                    &record.worker,
+                    &record.ticket_id,
+                )
+                .await;
             }
             return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
         }
@@ -2308,6 +2313,8 @@ mod tests {
         reject: std::sync::atomic::AtomicBool,
         /// Answer like a worker that predates held leases (no `held`).
         old_worker: std::sync::atomic::AtomicBool,
+        /// Take this long to answer a release.
+        release_delay_ms: std::sync::atomic::AtomicU64,
     }
 
     /// A stand-in worker admission endpoint that answers after `delay`.
@@ -2344,6 +2351,8 @@ mod tests {
                     let fake = Arc::clone(&for_release);
                     async move {
                         fake.releases.lock().unwrap().push(ticket);
+                        let wait = fake.release_delay_ms.load(Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(wait)).await;
                         Json(serde_json::json!({"ok": true}))
                     }
                 }),
@@ -2799,6 +2808,52 @@ mod tests {
             "bob's placement took {:.1}s behind alice's dead worker release",
             took.as_secs_f64()
         );
+    }
+
+    /// When storing a placement fails after its worker granted a lease, the lease is
+    /// released without holding the placement lock, so a slow worker does not hold up
+    /// other tenants' placements.
+    #[tokio::test]
+    async fn failed_store_releases_the_lease_without_holding_the_placement_lock() {
+        let (url, fake) = spawn_fake_admission(Duration::ZERO).await;
+        fake.release_delay_ms.store(20_000, Ordering::SeqCst);
+        let state = CoordinatorState::new(test_config(), Store::open_in_memory().unwrap()).unwrap();
+        let now = now_epoch();
+        state.live_workers.write().await.insert(
+            ("alice".to_string(), "alice-box".to_string()),
+            LiveWorkerRecord {
+                url: url.clone(),
+                client_url: url.clone(),
+                reported_url: url.clone(),
+                free_mb: 8192,
+                total_mb: 16384,
+                cores: 8,
+                load_1m: 0.0,
+                max_jobs: 2,
+                has_admission_hook: true,
+                admit_token: Some("adm".to_string()),
+                running_jobs: Vec::new(),
+                warm_workspaces: HashSet::new(),
+                live_daemons: Vec::new(),
+                last_seen: now,
+            },
+        );
+        state.store.break_placements_for_test();
+        let alice = state.tenants.read().await[0].clone();
+        let bob = state.tenants.read().await[1].clone();
+        let mut req = test_placement_request("laptop");
+        req.where_override = Some("alice-box".to_string());
+        let r = tokio::time::timeout(Duration::from_secs(3), state.place_one(&alice, &req))
+            .await
+            .expect("a failed store must not wait for the release");
+        assert!(r.is_err());
+        let t0 = Instant::now();
+        let _ = state
+            .place_one(&bob, &test_placement_request("bob-laptop"))
+            .await;
+        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(fake.releases.lock().unwrap().len(), 1);
     }
 
     /// `/health`, placements, heartbeats and admin upserts take `workers` and

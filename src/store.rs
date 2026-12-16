@@ -155,6 +155,16 @@ impl Store {
         Ok(store)
     }
 
+    /// Make every later placement insert fail, to test how callers handle store errors.
+    #[cfg(test)]
+    pub(crate) fn break_placements_for_test(&self) {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE placements")
+            .unwrap();
+    }
+
     fn init_schema(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch(
