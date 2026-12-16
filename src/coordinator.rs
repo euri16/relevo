@@ -1722,6 +1722,25 @@ async fn get_status(
     state.reap_expired_tickets(now).await;
 
     let timeout = state.config.worker_timeout_secs as i64;
+    // A bound key sees only its own client worker's running jobs.
+    let visible_tickets: Option<HashSet<String>> = match &key.client_worker {
+        None => None,
+        Some(_) => Some(
+            state
+                .active_tickets
+                .read()
+                .await
+                .values()
+                .filter(|t| t.tenant == tenant_cfg.name && key_sees(&key, &t.client_worker))
+                .map(|t| t.ticket_id.clone())
+                .collect(),
+        ),
+    };
+    let job_visible = |job: &RunningJobInfo| {
+        visible_tickets
+            .as_ref()
+            .is_none_or(|v| v.contains(&job.ticket_id))
+    };
     let workers = {
         let workers_cfg = state.workers_snapshot().await;
         let live = state.live_workers.read().await;
@@ -1741,7 +1760,12 @@ async fn get_status(
                     last_resort: wcfg.last_resort,
                     kinds: wcfg.kinds.clone(),
                     max_job_mb: wcfg.max_job_mb,
-                    running_jobs: lr.running_jobs.clone(),
+                    running_jobs: lr
+                        .running_jobs
+                        .iter()
+                        .filter(|j| job_visible(j))
+                        .cloned()
+                        .collect(),
                     warm_workspaces: lr.warm_workspaces.len(),
                     live_daemons: lr.live_daemons.clone(),
                     last_seen_secs_ago: age,
@@ -3293,5 +3317,92 @@ mod tests {
             .await
             .unwrap();
         assert!(!raw.contains("w1") && !raw.contains("alice"), "{raw}");
+    }
+
+    /// A key bound to one client worker does not see another client worker's running
+    /// jobs (ticket id, job id, workspace hash) through `/v1/status`'s workers.
+    #[tokio::test]
+    async fn bound_key_status_hides_other_client_workers_running_jobs() {
+        let mut cfg = test_config();
+        cfg.tenants[0].clients = vec![
+            TenantClientKey {
+                token_hash: hash_token("laptop-key"),
+                client_worker: Some("laptop".to_string()),
+            },
+            TenantClientKey {
+                token_hash: hash_token("desk-key"),
+                client_worker: Some("desk".to_string()),
+            },
+        ];
+        let state = CoordinatorState::new(cfg, Store::open_in_memory().unwrap()).unwrap();
+        let (addr, _h) = start_server_with_state(Arc::clone(&state), "127.0.0.1:0")
+            .await
+            .unwrap();
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+        http.post(format!("{base}/v1/workers/heartbeat"))
+            .bearer_auth("w-alice")
+            .json(&test_heartbeat(
+                "alice-box",
+                "alice",
+                "http://127.0.0.1:9999",
+            ))
+            .send()
+            .await
+            .unwrap();
+        let mut req = test_placement_request("desk");
+        req.where_override = Some("alice-box".to_string());
+        let placed: PlacementResponse = http
+            .post(format!("{base}/v1/placements"))
+            .bearer_auth("desk-key")
+            .json(&req)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!placed.local);
+        // The worker reports desk's job as running.
+        let mut hb = test_heartbeat("alice-box", "alice", "http://127.0.0.1:9999");
+        hb.running_jobs = vec![RunningJobInfo {
+            job_id: "desk-job".to_string(),
+            ticket_id: placed.ticket.clone(),
+            workspace_hash: placed.workspace_hash.clone(),
+            live_mb: 1234,
+            started_at: now_epoch(),
+        }];
+        http.post(format!("{base}/v1/workers/heartbeat"))
+            .bearer_auth("w-alice")
+            .json(&hb)
+            .send()
+            .await
+            .unwrap();
+        let raw = http
+            .get(format!("{base}/v1/status"))
+            .bearer_auth("laptop-key")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            !raw.contains(&placed.ticket) && !raw.contains("desk-job"),
+            "laptop-key sees desk's job through /v1/status: {raw}"
+        );
+        // Its own key and an unbound key still see it.
+        for key in ["desk-key", "alice-secret"] {
+            let raw = http
+                .get(format!("{base}/v1/status"))
+                .bearer_auth(key)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(raw.contains("desk-job"), "{key}: {raw}");
+        }
     }
 }
