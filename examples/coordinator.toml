@@ -30,6 +30,11 @@ admin_token_hashes = [
   "blake3:0000000000000000000000000000000000000000000000000000000000000000",
 ]
 
+# Optional keys that may only scrape GET /metrics (Prometheus). Admin keys can scrape too.
+# metrics_token_hashes = [
+#   "blake3:0000000000000000000000000000000000000000000000000000000000000000",
+# ]
+
 [[tenants]]
 name = "dev"
 # Client keys scoped to this tenant (for humans and coding agents; rejected with 403 on /v1/admin/*).

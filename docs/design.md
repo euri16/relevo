@@ -142,7 +142,7 @@ relevo is built to work equally well for humans at a terminal and for coding age
 ## Operations
 
 - Each subcommand reads a TOML config (example files in `examples/`). Every value can be overridden by environment.
-- Logs are JSON lines to stderr. `GET /health` answers without a token; `GET /v1/status` and `GET /v1/placements?days=N` need one.
+- Logs are JSON lines to stderr. `GET /health` answers without a token with `{"status":"ok","workers_total":N,"workers_healthy":M}`: aggregate counts across every tenant, never worker or tenant names, so a monitor can alert on `workers_healthy`. `GET /metrics` needs an admin key or a metrics key (`metrics_token_hashes`); `GET /v1/status` and `GET /v1/placements?days=N` need a tenant key.
 - Workspaces unused for 7 days are deleted. When the worker's data disk falls below a configured free space, the least recently used go first.
 - Build daemons the jobs leave behind follow the build tool's own idle timeout. The worker reports them so the coordinator knows what is warm.
 

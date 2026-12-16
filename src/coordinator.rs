@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::Engine;
@@ -176,6 +176,40 @@ impl CoordinatorState {
             let endpoint = format!("{}/v1/admit/{}", url.trim_end_matches('/'), ticket_id);
             let _ = self.http.delete(endpoint).bearer_auth(tok).send().await;
         }
+    }
+
+    /// Configured workers across every tenant, and how many of them heartbeated within
+    /// `worker_timeout_secs`. Workers removed from the configuration are not counted.
+    async fn worker_counts(&self, now: i64) -> (usize, usize) {
+        let timeout = self.config.worker_timeout_secs as i64;
+        let workers = self.workers.read().await;
+        let live = self.live_workers.read().await;
+        let healthy = workers
+            .iter()
+            .filter(|w| {
+                live.get(&(w.tenant.clone(), w.name.clone()))
+                    .is_some_and(|l| (now - l.last_seen) <= timeout)
+            })
+            .count();
+        (workers.len(), healthy)
+    }
+
+    /// Authenticate a `/metrics` scrape. Admin keys and dedicated metrics keys
+    /// (`metrics_token_hashes`) are accepted; tenant client keys and worker tokens get
+    /// `403`, and a missing or unknown token gets `401`.
+    async fn authenticate_metrics(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
+        let Some(token) = bearer_token(headers) else {
+            return Err(StatusCode::UNAUTHORIZED);
+        };
+        if self
+            .config
+            .metrics_token_hashes
+            .iter()
+            .any(|h| !h.is_empty() && verify_token(token, h))
+        {
+            return Ok(());
+        }
+        self.authenticate_admin(headers).await
     }
 
     async fn authenticate_tenant(&self, headers: &HeaderMap) -> Option<TenantConfig> {
@@ -645,20 +679,27 @@ fn now_epoch() -> i64 {
         .unwrap_or(0)
 }
 
-async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "status": "ok" }))
+/// Unauthenticated liveness probe. Reports only aggregate worker counts across every
+/// tenant, never worker or tenant names, so a monitor can alert when workers stop
+/// heartbeating without holding any key.
+async fn health(State(state): State<Arc<CoordinatorState>>) -> Json<serde_json::Value> {
+    let (total, healthy) = state.worker_counts(now_epoch()).await;
+    Json(serde_json::json!({
+        "status": "ok",
+        "workers_total": total,
+        "workers_healthy": healthy,
+    }))
 }
 
-async fn prometheus_metrics(State(state): State<Arc<CoordinatorState>>) -> Response {
+async fn prometheus_metrics(
+    State(state): State<Arc<CoordinatorState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(code) = state.authenticate_metrics(&headers).await {
+        return code.into_response();
+    }
     let now = now_epoch();
-    let timeout = state.config.worker_timeout_secs as i64;
-    let total_workers = state.workers.read().await.len();
-    let healthy_workers = {
-        let live = state.live_workers.read().await;
-        live.values()
-            .filter(|w| (now - w.last_seen) <= timeout)
-            .count()
-    };
+    let (total_workers, healthy_workers) = state.worker_counts(now).await;
     let active_tickets = state.active_tickets.read().await.len();
     let policy = state.config.policy.as_str();
     let local_count = state.metrics.placements_local.load(Ordering::Relaxed);
@@ -1567,6 +1608,8 @@ mod tests {
         let cfg = CoordinatorConfig {
             cache_dir: Some(tmp.path().join("cache")),
             max_cache_gb: 1,
+            admin_token_hashes: vec![hash_token("admin-secret")],
+            metrics_token_hashes: vec![hash_token("metrics-secret")],
             tenants: vec![
                 TenantConfig {
                     name: "alice".to_string(),
@@ -1598,6 +1641,19 @@ mod tests {
                     name: "w2".to_string(),
                     tenant: "alice".to_string(),
                     token_hash: hash_token("tok-w2"),
+                    speed: 0.5,
+                    max_jobs: 1,
+                    priority: 10,
+                    last_resort: false,
+                    kinds: Vec::new(),
+                    max_job_mb: None,
+                    machine: None,
+                },
+                // Configured but never heartbeats: counted in workers_total only.
+                CoordinatorWorkerConfig {
+                    name: "bob-w".to_string(),
+                    tenant: "bob".to_string(),
+                    token_hash: hash_token("tok-bob-w"),
                     speed: 0.5,
                     max_jobs: 1,
                     priority: 10,
@@ -1715,18 +1771,61 @@ mod tests {
             .unwrap();
         assert_eq!(bob_get.status(), StatusCode::NOT_FOUND);
 
-        // Prometheus /metrics exposes aggregate counters without tenant names.
-        let metrics = http
-            .get(format!("{base}/metrics"))
+        // /metrics needs a metrics or admin key: no token is 401, tenant and worker keys 403.
+        let anon = http.get(format!("{base}/metrics")).send().await.unwrap();
+        assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+        for key in ["alice-secret", "tok-w1", "wrong-key"] {
+            let r = http
+                .get(format!("{base}/metrics"))
+                .bearer_auth(key)
+                .send()
+                .await
+                .unwrap();
+            let expected = if key == "wrong-key" {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            assert_eq!(r.status(), expected, "key {key}");
+        }
+        for key in ["metrics-secret", "admin-secret"] {
+            let metrics = http
+                .get(format!("{base}/metrics"))
+                .bearer_auth(key)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(metrics.status(), StatusCode::OK, "key {key}");
+            let metrics = metrics.text().await.unwrap();
+            // Aggregate counters only, without tenant names.
+            assert!(metrics.contains("relevo_cache_hits_total 1"));
+            assert!(metrics.contains("relevo_cache_puts_total 1"));
+            assert!(metrics.contains("relevo_workers_healthy 2"));
+            assert!(metrics.contains("relevo_workers_total 3"));
+            assert!(!metrics.contains("alice"));
+        }
+
+        // /health stays open and reports only aggregate worker counts.
+        let health: serde_json::Value = http
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            health,
+            serde_json::json!({"status": "ok", "workers_total": 3, "workers_healthy": 2})
+        );
+        let raw = http
+            .get(format!("{base}/health"))
             .send()
             .await
             .unwrap()
             .text()
             .await
             .unwrap();
-        assert!(metrics.contains("relevo_cache_hits_total 1"));
-        assert!(metrics.contains("relevo_cache_puts_total 1"));
-        assert!(metrics.contains("relevo_workers_healthy 2"));
-        assert!(!metrics.contains("alice"));
+        assert!(!raw.contains("w1") && !raw.contains("alice"), "{raw}");
     }
 }

@@ -43,8 +43,8 @@ Never pass plaintext tokens on a command line or commit them to git.
 
 ## Troubleshooting
 
-- Check coordinator and worker reachability without tokens: `curl http://<host>:<port>/health`.
-- Scrape aggregate Prometheus counters (no tenant names or secrets): `curl http://<host>:<port>/metrics`.
+- Check coordinator and worker reachability without tokens: `curl http://<host>:<port>/health`. The coordinator answers `{"status":"ok","workers_total":N,"workers_healthy":M}` (no names), so a monitor such as Gatus can alert on `[BODY].workers_healthy`.
+- Scrape aggregate Prometheus counters (no tenant names or secrets) with an admin key or a metrics-only key (`metrics_token_hashes` in `coordinator.toml`); keep the key in a `0600` file and let curl read the header from it: `curl -H @/path/to/metrics-auth-header http://<host>:<port>/metrics`, where the file holds `Authorization: Bearer <key>`.
 - Enable the per-tenant Remote Build Cache by setting `cache_dir` and `max_cache_gb` in `coordinator.toml`, plus `enable_build_cache = true` (or `RELEVO_CACHE=1`) on workers and clients.
 - Enable native TLS by setting `tls_cert` and `tls_key` on coordinator/workers and `tls_ca_cert` on clients and workers.
 - Distribute Gradle test suites in parallel across workers: `relevo test --kind gradle --shards 2 --by module -- ./gradlew test --no-daemon`.

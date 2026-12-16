@@ -333,6 +333,9 @@ pub struct CoordinatorConfig {
     pub kinds: HashMap<String, KindConfig>,
     #[serde(default)]
     pub admin_token_hashes: Vec<String>,
+    /// Keys that may only scrape `GET /metrics` (for Prometheus). Admin keys work too.
+    #[serde(default)]
+    pub metrics_token_hashes: Vec<String>,
     #[serde(default)]
     pub tenants: Vec<TenantConfig>,
     #[serde(default)]
@@ -410,6 +413,7 @@ impl Default for CoordinatorConfig {
             tls_ca_cert: None,
             kinds: default_kinds(),
             admin_token_hashes: Vec::new(),
+            metrics_token_hashes: Vec::new(),
             tenants: Vec::new(),
             workers: Vec::new(),
         }
@@ -503,15 +507,11 @@ impl CoordinatorConfig {
         {
             self.tls_ca_cert = Some(PathBuf::from(v));
         }
-        if let Ok(v) = std::env::var("RELEVO_ADMIN_TOKEN_HASH")
-            && !v.trim().is_empty()
-        {
-            for part in v.split(',') {
-                let h = part.trim();
-                if !h.is_empty() && !self.admin_token_hashes.iter().any(|x| x == h) {
-                    self.admin_token_hashes.push(h.to_string());
-                }
-            }
+        if let Ok(v) = std::env::var("RELEVO_ADMIN_TOKEN_HASH") {
+            append_hash_list(&mut self.admin_token_hashes, &v);
+        }
+        if let Ok(v) = std::env::var("RELEVO_METRICS_TOKEN_HASH") {
+            append_hash_list(&mut self.metrics_token_hashes, &v);
         }
     }
 
@@ -526,6 +526,16 @@ impl CoordinatorConfig {
             .cloned()
             .or_else(|| self.kinds.get("default").cloned())
             .unwrap_or_default()
+    }
+}
+
+/// Append each comma-separated hash in `raw` to `list`, skipping blanks and duplicates.
+fn append_hash_list(list: &mut Vec<String>, raw: &str) {
+    for part in raw.split(',') {
+        let h = part.trim();
+        if !h.is_empty() && !list.iter().any(|x| x == h) {
+            list.push(h.to_string());
+        }
     }
 }
 

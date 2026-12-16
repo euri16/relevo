@@ -145,7 +145,7 @@ Copy [examples/coordinator.toml](examples/coordinator.toml), fill in the three `
 relevo coordinator --config coordinator.toml
 ```
 
-Check health (no token required):
+Check health (no token required; the answer carries only aggregate worker counts):
 
 ```sh
 curl http://127.0.0.1:7420/health
@@ -373,6 +373,7 @@ Give coding agents a tenant **client key** (`client_token_hashes` in `coordinato
 | `RELEVO_TLS_CERT`, `RELEVO_TLS_KEY`, `RELEVO_TLS_CA_CERT` | Coordinator / Worker / Client | Optional native rustls TLS server cert/key and custom CA cert |
 | `RELEVO_CACHE`, `RELEVO_CACHE_PUSH` | Worker / Client / Gradle | Enable Gradle `HttpBuildCache` and push behavior |
 | `RELEVO_ALPHA`, `RELEVO_EWMA_ALPHA`, `RELEVO_MEMORY_MARGIN_MB` | Coordinator | Contention factor, EWMA weight, memory safety margin |
+| `RELEVO_ADMIN_TOKEN_HASH`, `RELEVO_METRICS_TOKEN_HASH` | Coordinator | Extra admin key hashes and metrics-only key hashes (comma-separated `blake3:` hashes) |
 | `RELEVO_WORKER_NAME`, `RELEVO_TENANT`, `RELEVO_WORKER_TOKEN` | Worker | Identity and worker authentication token |
 | `RELEVO_WORKER_BIND`, `RELEVO_WORKER_ADVERTISE_URL`, `RELEVO_WORKER_DATA_DIR` | Worker | Listen address, advertised URL, workspace storage root |
 | `RELEVO_MEMORY_SOURCES`, `RELEVO_MEMORY_COMMAND`, `RELEVO_CGROUP_PATH` | Worker | Free memory sources (lowest wins) |
@@ -384,7 +385,8 @@ Give coding agents a tenant **client key** (`client_token_hashes` in `coordinato
 ### HTTP API
 
 Coordinator:
-- `GET /health`, `GET /metrics` (unauthenticated; `/metrics` exports aggregate Prometheus counters only)
+- `GET /health` (unauthenticated; returns `status`, `workers_total` and `workers_healthy` only)
+- `GET /metrics` (admin key or metrics key from `metrics_token_hashes`; aggregate Prometheus counters only)
 - `POST /v1/placements`, `POST /v1/placements/batch`, `GET /v1/placements?days=N`, `GET /v1/placements/{id}` (tenant client token)
 - `GET /v1/tickets/{id}`, `POST /v1/tickets/{id}/renew`, `DELETE /v1/tickets/{id}` (tenant client token)
 - `GET /v1/status` (tenant client token)

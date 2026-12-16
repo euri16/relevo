@@ -544,6 +544,7 @@ tasks.register('test') {{
         db_path: tmp.path().join("coord-v2.db"),
         cache_dir: Some(tmp.path().join("remote-cache")),
         max_cache_gb: 1,
+        metrics_token_hashes: vec![hash_token("gradle-metrics-secret")],
         policy: PlacementPolicy::Fastest,
         tenants: vec![TenantConfig {
             name: "v2dev".to_string(),
@@ -680,6 +681,7 @@ tasks.register('test') {{
     // Verify Prometheus /metrics recorded both cache PUT and cache HIT!
     let metrics = reqwest::Client::new()
         .get(format!("{coord_url}/metrics"))
+        .bearer_auth("gradle-metrics-secret")
         .send()
         .await
         .unwrap()
