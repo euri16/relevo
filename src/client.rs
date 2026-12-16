@@ -314,14 +314,13 @@ pub async fn place(
     // a live ticket too, so its record stays (until its process ends, its build finishes or
     // it ages out) and its turn is used.
     let key = crate::turns::key_fingerprint(&cfg.coordinator_url, &cfg.token);
-    if prepare {
-        forget_gone_turns_of_other_namespaces(&http, cfg, &key).await;
-    }
     for _ in 0..if prepare { 8 } else { 0 } {
         let Some(turn) = crate::turns::held_by_ancestor() else {
             break;
         };
-        if turn.key == key && ticket_is_active(&http, cfg, &turn.ticket).await == Some(false) {
+        if turn.key == key
+            && ticket_is_active(&http, cfg, &turn.ticket, request_timeout(cfg)).await == Some(false)
+        {
             crate::turns::forget(&turn.ticket);
         } else {
             return Ok(PlaceOutput {
@@ -410,6 +409,13 @@ pub async fn place(
             });
         }
     };
+    if prepare {
+        tokio::spawn(forget_gone_turns_of_other_namespaces(
+            http.clone(),
+            cfg.clone(),
+            key,
+        ));
+    }
 
     if placement.local && prepare {
         // A prepared local job (the Gradle init script) takes its memory turn before
@@ -753,17 +759,33 @@ fn record_held_turn(cfg: &ClientConfig, ticket: &str, worker: &str, admission: O
 
 /// Drop the records of builds in other pid namespaces (sandboxed builds) that this key
 /// placed and whose tickets the coordinator no longer has. Their processes cannot be
-/// checked from here, so the coordinator is asked, a few records at a time.
+/// checked from here, so the coordinator is asked. It is cleanup only (such a build is
+/// never an ancestor), so it runs beside a placement that succeeded and never delays its
+/// answer: up to four records at once, two seconds each, and what is not done when
+/// `relevo place` answers is left for a later one.
 async fn forget_gone_turns_of_other_namespaces(
-    http: &reqwest::Client,
-    cfg: &ClientConfig,
-    key: &str,
+    http: reqwest::Client,
+    cfg: ClientConfig,
+    key: String,
 ) {
-    for turn in crate::turns::other_namespace_turns(key).into_iter().take(4) {
-        if ticket_is_active(http, cfg, &turn.ticket).await == Some(false) {
-            crate::turns::forget(&turn.ticket);
-        }
-    }
+    let checks = crate::turns::other_namespace_turns(&key)
+        .into_iter()
+        .take(4)
+        .map(|turn| {
+            let (http, cfg) = (&http, &cfg);
+            async move {
+                let active =
+                    ticket_is_active(http, cfg, &turn.ticket, Duration::from_secs(2)).await;
+                if active == Some(false) {
+                    crate::turns::forget(&turn.ticket);
+                }
+            }
+        });
+    futures_util::future::join_all(checks).await;
+}
+
+fn request_timeout(cfg: &ClientConfig) -> Duration {
+    Duration::from_secs(cfg.request_timeout_secs.max(1))
 }
 
 /// Whether the coordinator still has `ticket`: `None` when it cannot say.
@@ -771,6 +793,7 @@ async fn ticket_is_active(
     http: &reqwest::Client,
     cfg: &ClientConfig,
     ticket: &str,
+    timeout: Duration,
 ) -> Option<bool> {
     let resp = http
         .get(format!(
@@ -779,7 +802,7 @@ async fn ticket_is_active(
             ticket
         ))
         .bearer_auth(&cfg.token)
-        .timeout(Duration::from_secs(cfg.request_timeout_secs.max(1)))
+        .timeout(timeout)
         .send()
         .await
         .ok()?;

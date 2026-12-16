@@ -1710,6 +1710,14 @@ async fn a_404_for_another_key_keeps_a_live_turn_record() {
         .await
         .unwrap();
     let coord_url = format!("http://{c_addr}");
+    // Turns take a moment, as on a busy machine: the placement is not answered at once.
+    let hook = tmp.path().join("hook.sh");
+    fs::write(
+        &hook,
+        "#!/bin/sh\ncase \"$1\" in\n  acquire) sleep 0.3; echo lease-$$ ;;\nesac\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     let (w_addr, w_state, _) = worker::start_server(WorkerConfig {
         name: "box".to_string(),
         tenant: "team".to_string(),
@@ -1717,6 +1725,7 @@ async fn a_404_for_another_key_keeps_a_live_turn_record() {
         token: "w-secret".to_string(),
         bind: "127.0.0.1:0".to_string(),
         data_dir: tmp.path().join("w"),
+        admission_hook: Some(hook.to_string_lossy().into_owned()),
         ..Default::default()
     })
     .await
@@ -1832,19 +1841,92 @@ async fn a_404_for_another_key_keeps_a_live_turn_record() {
     );
     assert!(
         turns.join(&gone_a).exists(),
+        "a record was checked by another key"
+    );
+    assert!(
+        turns.join(&gone_b).exists(),
+        "a record was checked with no placement"
+    );
+
+    // The key that placed it, once its ticket is gone: the record goes. Its sandboxed
+    // records go beside a placement that took a moment, which does not wait for them.
+    finish(live.clone()).await;
+    let mut placements = 0;
+    while placements < 3 {
+        let out = nested(tok_a).output().await.unwrap();
+        let placed: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("stderr={}", String::from_utf8_lossy(&out.stderr)));
+        assert_ne!(placed["admission"], "inherited", "{placed}");
+        if let Some(t) = placed["ticket"].as_str() {
+            finish(t.to_string()).await;
+        }
+        placements += 1;
+        if !turns.join(&gone_a).exists() {
+            break;
+        }
+    }
+    assert!(!turns.join(&live).exists());
+    assert!(
+        !turns.join(&gone_a).exists(),
+        "its own stale record stayed after {placements} placements"
+    );
+    assert!(
+        turns.join(&gone_b).exists(),
         "another key's record was checked"
     );
-    assert!(!turns.join(&gone_b).exists(), "its own stale record stayed");
+}
 
-    // The key that placed it, once its ticket is gone: the record goes.
-    finish(live.clone()).await;
-    let out = nested(tok_a).output().await.unwrap();
-    let placed: serde_json::Value = serde_json::from_slice(&out.stdout)
-        .unwrap_or_else(|_| panic!("stderr={}", String::from_utf8_lossy(&out.stderr)));
-    assert_ne!(placed["admission"], "inherited", "{placed}");
-    assert!(!turns.join(&live).exists());
-    assert!(!turns.join(&gone_a).exists());
-    if let Some(t) = placed["ticket"].as_str() {
-        finish(t.to_string()).await;
+/// Records of sandboxed builds (other pid namespaces) are cleanup only, so a coordinator
+/// that accepts connections but never answers delays `relevo place --prepare` by its own
+/// placement timeout and nothing more.
+#[cfg(target_os = "linux")]
+#[test]
+fn place_is_not_delayed_by_sandboxed_turn_records_when_the_coordinator_hangs() {
+    use std::time::Instant;
+    let tmp = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    // Accept and hold connections without answering.
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for s in listener.incoming() {
+            held.push(s);
+        }
+    });
+    let state = tmp.path().join("state");
+    let turns = state.join("turns");
+    fs::create_dir_all(&turns).unwrap();
+    fs::set_permissions(&turns, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let key = relevo::turns::key_fingerprint(&url, "t");
+    for i in 0..4 {
+        fs::write(
+            turns.join(format!("sandboxed-{i}")),
+            format!("pid=2\npidns=pid:[4026599999]\nstart=1\nworker=box\nkey={key}\n"),
+        )
+        .unwrap();
     }
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let started = Instant::now();
+    let out = std::process::Command::new(relevo_bin())
+        .args(["place", "--kind", "gradle", "--dir"])
+        .arg(&proj)
+        .args(["--prepare", "--json", "--", "help"])
+        .env("RELEVO_COORDINATOR_URL", &url)
+        .env("RELEVO_TOKEN", "t")
+        .env("RELEVO_CLIENT_WORKER", "box")
+        .env("RELEVO_STATE_DIR", &state)
+        .env("RELEVO_REQUEST_TIMEOUT_SECS", "3")
+        .env_remove("RELEVO_CONFIG")
+        .env_remove("RELEVO_ACTIVE")
+        .output()
+        .unwrap();
+    let took = started.elapsed();
+    // The placement alone gives up after 5 s (connect_timeout_secs.max(5)).
+    assert!(
+        took < Duration::from_secs(9),
+        "place --prepare took {took:?} with a hung coordinator and 4 sandboxed records: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
