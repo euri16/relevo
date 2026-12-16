@@ -32,8 +32,8 @@ use crate::runs::{
 use crate::security::{current_uid, verify_dir_ownership};
 use crate::shard::{ShardBy, TestShardPlan, plan_test_shards, summarize_junit_xml};
 use crate::sync::{
-    ChannelReader, ChannelWriter, build_fetch_manifest, build_manifest, pack_zstd_tar_writer,
-    unpack_zstd_tar_reader,
+    ChannelReader, ChannelWriter, LinkPolicy, build_fetch_manifest_with, build_manifest_with,
+    pack_zstd_tar_writer_with, unpack_zstd_tar_reader_with,
 };
 use crate::tls;
 
@@ -249,8 +249,14 @@ pub async fn place(
     // Build manifest up front if we might prepare upload, or to estimate directory size.
     let abs_for_scan = abs_dir.clone();
     let excludes_for_scan = kind_cfg.excludes.clone();
+    let links_for_scan = link_policy(cfg);
     let (manifest, dir_size_bytes) = match tokio::task::spawn_blocking(move || {
-        build_manifest(&abs_for_scan, &excludes_for_scan, true)
+        build_manifest_with(
+            &abs_for_scan,
+            &excludes_for_scan,
+            true,
+            links_for_scan.as_ref(),
+        )
     })
     .await
     {
@@ -623,8 +629,14 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
     } else {
         let abs_for_scan = abs_dir.clone();
         let excludes_for_scan = kind_cfg.excludes.clone();
+        let links_for_scan = link_policy(cfg);
         let (manifest, dir_size_bytes) = match tokio::task::spawn_blocking(move || {
-            build_manifest(&abs_for_scan, &excludes_for_scan, true)
+            build_manifest_with(
+                &abs_for_scan,
+                &excludes_for_scan,
+                true,
+                links_for_scan.as_ref(),
+            )
         })
         .await
         {
@@ -874,8 +886,14 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             None => {
                 let abs_for_scan = abs_dir.clone();
                 let excludes_for_scan = kind_cfg.excludes.clone();
+                let links_for_scan = link_policy(cfg);
                 tokio::task::spawn_blocking(move || {
-                    build_manifest(&abs_for_scan, &excludes_for_scan, true)
+                    build_manifest_with(
+                        &abs_for_scan,
+                        &excludes_for_scan,
+                        true,
+                        links_for_scan.as_ref(),
+                    )
                 })
                 .await
                 .context("manifest scan panicked")??
@@ -1395,6 +1413,7 @@ async fn sync_up(
             job_token,
             dir,
             diff.needed,
+            link_policy(cfg),
             transfer_idle(cfg),
             announce,
         )
@@ -1474,12 +1493,14 @@ async fn stall_watchdog(
 /// Stream `paths` under `dir` to `url` as a zstd tar, packed while it is sent, so memory
 /// stays bounded whatever the workspace's size. Fails when no byte moves for `idle`
 /// rather than after a fixed total time.
+#[allow(clippy::too_many_arguments)]
 async fn upload_stream(
     http: &reqwest::Client,
     url: &str,
     job_token: &str,
     dir: &Path,
     paths: Vec<String>,
+    links: Option<LinkPolicy>,
     idle: Duration,
     announce: Option<&str>,
 ) -> Result<()> {
@@ -1489,7 +1510,8 @@ async fn upload_stream(
     let dir_owned = dir.to_path_buf();
     let pack = tokio::task::spawn_blocking(move || {
         let fail = tx.clone();
-        let packed = pack_zstd_tar_writer(&dir_owned, &paths, ChannelWriter::new(tx));
+        let packed =
+            pack_zstd_tar_writer_with(&dir_owned, &paths, ChannelWriter::new(tx), links.as_ref());
         if let Err(e) = &packed {
             // End the body with an error so the request fails instead of sending a
             // truncated archive.
@@ -1535,13 +1557,18 @@ async fn upload_stream(
 
 /// Read a zstd tar response and unpack it into `dir` as it arrives, so memory stays
 /// bounded whatever the outputs' size. Fails when no byte arrives for `idle`.
-async fn download_unpack(mut resp: reqwest::Response, dir: &Path, idle: Duration) -> Result<usize> {
+async fn download_unpack(
+    mut resp: reqwest::Response,
+    dir: &Path,
+    links: Option<LinkPolicy>,
+    idle: Duration,
+) -> Result<usize> {
     let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<bytes::Bytes, String>>(
         TRANSFER_CHANNEL_CHUNKS,
     );
     let dir_extract = dir.to_path_buf();
     let unpack = tokio::task::spawn_blocking(move || {
-        unpack_zstd_tar_reader(&dir_extract, ChannelReader::new(rx))
+        unpack_zstd_tar_reader_with(&dir_extract, ChannelReader::new(rx), links.as_ref())
     });
     let fed: Result<()> = async {
         loop {
@@ -1583,10 +1610,12 @@ async fn sync_down(
     let base = worker_url.trim_end_matches('/');
     let dir_owned = dir.to_path_buf();
     let globs_owned = globs.to_vec();
-    let local_files =
-        tokio::task::spawn_blocking(move || build_fetch_manifest(&dir_owned, &globs_owned))
-            .await
-            .context("fetch scan panicked")??;
+    let links = link_policy(cfg);
+    let local_files = tokio::task::spawn_blocking(move || {
+        build_fetch_manifest_with(&dir_owned, &globs_owned, links.as_ref())
+    })
+    .await
+    .context("fetch scan panicked")??;
 
     let fm_resp = http
         .post(format!(
@@ -1622,7 +1651,7 @@ async fn sync_down(
         if !dl_resp.status().is_success() {
             anyhow::bail!("fetch-download returned HTTP {}", dl_resp.status());
         }
-        download_unpack(dl_resp, dir, idle).await?;
+        download_unpack(dl_resp, dir, link_policy(cfg), idle).await?;
     }
 
     // Never delete pre-existing local files on fetch (for example a release artifact built locally).
@@ -1678,8 +1707,14 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
 
     let abs_for_scan = abs_dir.clone();
     let excludes_for_scan = kind_cfg.excludes.clone();
+    let links_for_scan = link_policy(cfg);
     let (manifest, dir_size_bytes) = match tokio::task::spawn_blocking(move || {
-        build_manifest(&abs_for_scan, &excludes_for_scan, true)
+        build_manifest_with(
+            &abs_for_scan,
+            &excludes_for_scan,
+            true,
+            links_for_scan.as_ref(),
+        )
     })
     .await
     {
@@ -2279,6 +2314,29 @@ async fn take_local_turn(
     Some(answer.outcome.as_str().to_string())
 }
 
+/// The symlinks this client follows when syncing (`follow_links`), with `~/` expanded;
+/// `None` when it follows none.
+fn link_policy(cfg: &ClientConfig) -> Option<LinkPolicy> {
+    if cfg.follow_links.is_empty() {
+        return None;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let roots: Vec<PathBuf> = cfg
+        .follow_links
+        .iter()
+        .map(|p| match (p.strip_prefix("~"), &home) {
+            (Ok(rest), Some(home)) => home.join(rest),
+            _ => p.clone(),
+        })
+        .collect();
+    let policy = LinkPolicy::new(&roots);
+    if policy.is_empty() {
+        warn!("none of the follow_links directories exists; symlinks are not followed");
+        return None;
+    }
+    Some(policy)
+}
+
 /// Seconds between progress lines (`RELEVO_LIFELINE_SECS`, default 10).
 fn lifeline_secs() -> u64 {
     std::env::var("RELEVO_LIFELINE_SECS")
@@ -2750,6 +2808,7 @@ mod tests {
             "tok",
             src.path(),
             vec!["big.bin".to_string()],
+            None,
             idle,
             None,
         )
@@ -2764,12 +2823,19 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let err = download_unpack(resp, dest.path(), idle).await.unwrap_err();
+        let err = download_unpack(resp, dest.path(), None, idle)
+            .await
+            .unwrap_err();
         assert!(format!("{err:#}").contains("no progress for 1s"), "{err:#}");
 
         // A slow transfer that keeps moving is not cut, and arrives whole.
         let resp = http.post(format!("{base}/download")).send().await.unwrap();
-        assert_eq!(download_unpack(resp, dest.path(), idle).await.unwrap(), 1);
+        assert_eq!(
+            download_unpack(resp, dest.path(), None, idle)
+                .await
+                .unwrap(),
+            1
+        );
         assert_eq!(
             std::fs::read(dest.path().join("small.bin")).unwrap(),
             std::fs::read(src.path().join("small.bin")).unwrap()

@@ -12,6 +12,85 @@ use serde::{Deserialize, Serialize};
 use crate::protocol::{FetchManifestResponse, ManifestEntry, ManifestResponse};
 use crate::security::validate_relative_path;
 
+/// The symlinks a client may follow when it syncs a workspace: links it owns that, once
+/// resolved, point inside one of the allowed roots at something it also owns. Workers
+/// never follow links; only the client builds a policy, from `follow_links`.
+#[derive(Debug, Clone, Default)]
+pub struct LinkPolicy {
+    roots: Vec<PathBuf>,
+    uid: u32,
+}
+
+impl LinkPolicy {
+    /// A policy for `roots`; a root that does not resolve is left out.
+    pub fn new(roots: &[PathBuf]) -> Self {
+        Self {
+            roots: roots
+                .iter()
+                .filter_map(|r| fs::canonicalize(r).ok())
+                .collect(),
+            uid: crate::security::current_uid(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+
+    /// Whether the symlink at `link` may be followed.
+    pub fn allows(&self, link: &Path) -> bool {
+        let Ok(link_meta) = fs::symlink_metadata(link) else {
+            return false;
+        };
+        if !link_meta.file_type().is_symlink() || !owned_by(&link_meta, self.uid) {
+            return false;
+        }
+        let Ok(target) = fs::canonicalize(link) else {
+            return false;
+        };
+        self.roots.iter().any(|r| target.starts_with(r))
+            && fs::metadata(&target).is_ok_and(|m| owned_by(&m, self.uid))
+    }
+}
+
+/// Whether `rel` under `root` crosses only symlinks `links` allows; with no policy, any
+/// symlink below `root` (a parent directory or the entry itself) makes it refused.
+pub fn crosses_only_allowed_links(links: Option<&LinkPolicy>, root: &Path, rel: &Path) -> bool {
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink())
+            && !links.is_some_and(|p| p.allows(&cur))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn owned_by(meta: &fs::Metadata, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.uid() == uid
+}
+
+#[cfg(not(unix))]
+fn owned_by(_meta: &fs::Metadata, _uid: u32) -> bool {
+    true
+}
+
+/// A walker over `root` that follows exactly the symlinks `links` allows (none without
+/// a policy).
+fn walker_for(root: &Path, links: Option<&LinkPolicy>) -> WalkBuilder {
+    let mut walker = WalkBuilder::new(root);
+    let links = links.filter(|p| !p.is_empty()).cloned();
+    walker.follow_links(links.is_some());
+    if let Some(policy) = links {
+        walker.filter_entry(move |e| !e.path_is_symlink() || policy.allows(e.path()));
+    }
+    walker
+}
+
 /// Build a compiled GlobSet from pattern strings.
 pub fn build_globset(patterns: &[String]) -> Result<GlobSet> {
     let mut builder = GlobSetBuilder::new();
@@ -71,12 +150,22 @@ pub fn build_manifest(
     excludes: &[String],
     respect_gitignore: bool,
 ) -> Result<(Vec<ManifestEntry>, u64)> {
+    build_manifest_with(root, excludes, respect_gitignore, None)
+}
+
+/// [`build_manifest`] that also lists what lies behind the symlinks `links` allows, at
+/// the link's path, as if the files were there.
+pub fn build_manifest_with(
+    root: &Path,
+    excludes: &[String],
+    respect_gitignore: bool,
+    links: Option<&LinkPolicy>,
+) -> Result<(Vec<ManifestEntry>, u64)> {
     let exclude_set = build_globset(excludes)?;
 
-    let mut walker = WalkBuilder::new(root);
+    let mut walker = walker_for(root, links);
     walker
         .hidden(false)
-        .follow_links(false)
         .git_ignore(respect_gitignore)
         .git_exclude(false)
         .git_global(false)
@@ -103,13 +192,9 @@ pub fn build_manifest(
         if exclude_set.is_match(&rel_str) {
             continue;
         }
-        let meta = match fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if !meta.file_type().is_file() {
+        let Some(meta) = synced_file_meta(path, dent.path_is_symlink(), links) else {
             continue;
-        }
+        };
         let (mode, mtime) = file_mode_and_mtime(&meta);
         let size = meta.len();
         let blake3 = hash_file_blake3(path)?;
@@ -125,6 +210,21 @@ pub fn build_manifest(
 
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok((entries, total_bytes))
+}
+
+/// Metadata of a walked entry that syncs as a regular file: a regular file, or a symlink
+/// `links` allows to one (the walker already refused the others).
+fn synced_file_meta(
+    path: &Path,
+    is_link: bool,
+    links: Option<&LinkPolicy>,
+) -> Option<fs::Metadata> {
+    let meta = if is_link && links.is_some() {
+        fs::metadata(path).ok()?
+    } else {
+        fs::symlink_metadata(path).ok()?
+    };
+    meta.file_type().is_file().then_some(meta)
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -306,8 +406,19 @@ pub fn diff_workspace_manifest(
 }
 
 /// Pack a selected list of relative paths under `root` into a zstd-compressed tar stream
-/// written to any `Write` sink (enabling constant-memory streaming downloads).
+/// written to any `Write` sink (enabling constant-memory streaming downloads). A path that
+/// crosses a symlink below `root` is left out.
 pub fn pack_zstd_tar_writer<W: Write>(root: &Path, paths: &[String], writer: W) -> Result<()> {
+    pack_zstd_tar_writer_with(root, paths, writer, None)
+}
+
+/// [`pack_zstd_tar_writer`] that reads through the symlinks `links` allows.
+pub fn pack_zstd_tar_writer_with<W: Write>(
+    root: &Path,
+    paths: &[String],
+    writer: W,
+    links: Option<&LinkPolicy>,
+) -> Result<()> {
     let mut encoder =
         zstd::stream::Encoder::new(writer, 3).context("failed to initialize zstd encoder")?;
     {
@@ -315,8 +426,11 @@ pub fn pack_zstd_tar_writer<W: Write>(root: &Path, paths: &[String], writer: W) 
         tar_builder.follow_symlinks(false);
         for rel_str in paths {
             let rel = validate_relative_path(rel_str)?;
+            if !crosses_only_allowed_links(links, root, &rel) {
+                continue;
+            }
             let full = root.join(&rel);
-            let meta = fs::symlink_metadata(&full)
+            let meta = fs::metadata(&full)
                 .with_context(|| format!("failed to stat {}", full.display()))?;
             if !meta.file_type().is_file() {
                 continue;
@@ -382,6 +496,16 @@ impl Write for ChannelWriter {
 /// Safely extract a zstd-compressed tar archive from any `Read` stream into `dest`.
 /// Rejects path traversal, absolute paths, and non-regular files while using constant memory.
 pub fn unpack_zstd_tar_reader<R: Read>(dest: &Path, reader: R) -> Result<usize> {
+    unpack_zstd_tar_reader_with(dest, reader, None)
+}
+
+/// [`unpack_zstd_tar_reader`] that writes through the symlinks `links` allows, where the
+/// plain one refuses a symlinked parent directory and replaces a symlinked file.
+pub fn unpack_zstd_tar_reader_with<R: Read>(
+    dest: &Path,
+    reader: R,
+    links: Option<&LinkPolicy>,
+) -> Result<usize> {
     fs::create_dir_all(dest)
         .with_context(|| format!("failed to create extract dir {}", dest.display()))?;
 
@@ -403,13 +527,14 @@ pub fn unpack_zstd_tar_reader<R: Read>(dest: &Path, reader: R) -> Result<usize> 
         let rel = validate_relative_path(&raw_path)?;
         let out_path = dest.join(&rel);
 
-        // Ensure no ancestor inside `dest` is a symlink.
+        // Ensure no ancestor inside `dest` is a symlink, unless the policy allows it.
         let mut cur = dest.to_path_buf();
         if let Some(parent) = rel.parent() {
             for comp in parent.components() {
                 cur.push(comp);
                 if let Ok(m) = fs::symlink_metadata(&cur)
                     && m.file_type().is_symlink()
+                    && !links.is_some_and(|p| p.allows(&cur))
                 {
                     anyhow::bail!("refusing to extract through symlink {}", cur.display());
                 }
@@ -419,6 +544,8 @@ pub fn unpack_zstd_tar_reader<R: Read>(dest: &Path, reader: R) -> Result<usize> 
 
         if let Ok(m) = fs::symlink_metadata(&out_path)
             && m.file_type().is_symlink()
+            && !(links.is_some_and(|p| p.allows(&out_path))
+                && fs::metadata(&out_path).is_ok_and(|t| t.is_file()))
         {
             fs::remove_file(&out_path)?;
         }
@@ -484,15 +611,23 @@ impl Read for ChannelReader {
 
 /// Scan `root` for files matching any of `globs` (ignoring `.gitignore` so build outputs match).
 pub fn build_fetch_manifest(root: &Path, globs: &[String]) -> Result<Vec<ManifestEntry>> {
+    build_fetch_manifest_with(root, globs, None)
+}
+
+/// [`build_fetch_manifest`] that also lists what lies behind the symlinks `links` allows.
+pub fn build_fetch_manifest_with(
+    root: &Path,
+    globs: &[String],
+    links: Option<&LinkPolicy>,
+) -> Result<Vec<ManifestEntry>> {
     if globs.is_empty() || !root.exists() {
         return Ok(Vec::new());
     }
     let set = build_globset(globs)?;
 
-    let mut walker = WalkBuilder::new(root);
+    let mut walker = walker_for(root, links);
     walker
         .hidden(false)
-        .follow_links(false)
         .git_ignore(false)
         .git_exclude(false)
         .git_global(false)
@@ -516,13 +651,9 @@ pub fn build_fetch_manifest(root: &Path, globs: &[String]) -> Result<Vec<Manifes
         if !set.is_match(&rel_str) {
             continue;
         }
-        let meta = match fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if !meta.file_type().is_file() {
+        let Some(meta) = synced_file_meta(path, dent.path_is_symlink(), links) else {
             continue;
-        }
+        };
         let (mode, mtime) = file_mode_and_mtime(&meta);
         let blake3 = hash_file_blake3(path)?;
         entries.push(ManifestEntry {
@@ -568,6 +699,132 @@ pub fn diff_fetch_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn links_into_allowed_roots_are_followed_and_others_are_not() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        let shared = tmp.path().join("shared");
+        let outside = tmp.path().join("outside");
+        for d in [&root, &shared.join("sub"), &outside] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(root.join("own.txt"), "own").unwrap();
+        fs::write(shared.join("a.txt"), "shared a").unwrap();
+        fs::write(shared.join("sub/b.txt"), "shared b").unwrap();
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+        symlink(&shared, root.join("libs")).unwrap();
+        symlink(shared.join("a.txt"), root.join("one.txt")).unwrap();
+        symlink(&outside, root.join("esc")).unwrap();
+        symlink(outside.join("secret.txt"), root.join("esc.txt")).unwrap();
+        // A link back up inside the allowed root, and one out of it.
+        symlink(&shared, shared.join("loop")).unwrap();
+        symlink(&outside, shared.join("out")).unwrap();
+
+        let paths = |entries: &[ManifestEntry]| -> Vec<String> {
+            entries.iter().map(|e| e.path.clone()).collect()
+        };
+
+        // Without a policy, no link is synced.
+        let (plain, _) = build_manifest(&root, &[], false).unwrap();
+        assert_eq!(paths(&plain), vec!["own.txt"]);
+
+        // With one, links into the allowed root are synced as what they point to.
+        let policy = LinkPolicy::new(std::slice::from_ref(&shared));
+        let (followed, total) = build_manifest_with(&root, &[], false, Some(&policy)).unwrap();
+        assert_eq!(
+            paths(&followed),
+            vec!["libs/a.txt", "libs/sub/b.txt", "one.txt", "own.txt"]
+        );
+        assert_eq!(
+            total,
+            ("own".len() + 2 * "shared a".len() + "shared b".len()) as u64
+        );
+        let one = followed.iter().find(|e| e.path == "one.txt").unwrap();
+        assert_eq!(one.blake3, hash_file_blake3(&shared.join("a.txt")).unwrap());
+
+        // Packing reads through the allowed links only; the archive holds plain files.
+        let all: Vec<String> = [
+            "own.txt",
+            "one.txt",
+            "libs/a.txt",
+            "libs/sub/b.txt",
+            "esc.txt",
+            "esc/secret.txt",
+        ]
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
+        let mut with_links = Vec::new();
+        pack_zstd_tar_writer_with(&root, &all, &mut with_links, Some(&policy)).unwrap();
+        let unpacked = tempfile::tempdir().unwrap();
+        assert_eq!(unpack_zstd_tar(unpacked.path(), &with_links).unwrap(), 4);
+        assert_eq!(
+            fs::read_to_string(unpacked.path().join("libs/sub/b.txt")).unwrap(),
+            "shared b"
+        );
+        assert!(!unpacked.path().join("esc.txt").exists());
+        assert!(!unpacked.path().join("esc/secret.txt").exists());
+        // Without a policy (as on a worker), every path that crosses a link is left out.
+        let plain_pack = pack_zstd_tar(&root, &all).unwrap();
+        let unpacked_plain = tempfile::tempdir().unwrap();
+        assert_eq!(
+            unpack_zstd_tar(unpacked_plain.path(), &plain_pack).unwrap(),
+            1
+        );
+
+        // Fetched outputs go through an allowed link, and only with the policy.
+        let outputs = tempfile::tempdir().unwrap();
+        fs::create_dir_all(outputs.path().join("libs/sub")).unwrap();
+        fs::write(outputs.path().join("libs/sub/new.txt"), "built").unwrap();
+        fs::write(outputs.path().join("one.txt"), "rebuilt").unwrap();
+        let archive = pack_zstd_tar(
+            outputs.path(),
+            &["libs/sub/new.txt".to_string(), "one.txt".to_string()],
+        )
+        .unwrap();
+        let err = unpack_zstd_tar(&root, &archive).unwrap_err();
+        assert!(format!("{err:#}").contains("refusing to extract through symlink"));
+        assert_eq!(
+            unpack_zstd_tar_reader_with(&root, archive.as_slice(), Some(&policy)).unwrap(),
+            2
+        );
+        assert_eq!(
+            fs::read_to_string(shared.join("sub/new.txt")).unwrap(),
+            "built"
+        );
+        assert!(
+            fs::symlink_metadata(root.join("one.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(shared.join("a.txt")).unwrap(), "rebuilt");
+        // A link out of the allowed roots is still refused.
+        let esc_archive = {
+            let src = tempfile::tempdir().unwrap();
+            fs::create_dir_all(src.path().join("esc")).unwrap();
+            fs::write(src.path().join("esc/secret.txt"), "overwritten").unwrap();
+            pack_zstd_tar(src.path(), &["esc/secret.txt".to_string()]).unwrap()
+        };
+        assert!(unpack_zstd_tar_reader_with(&root, esc_archive.as_slice(), Some(&policy)).is_err());
+        assert_eq!(
+            fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "secret"
+        );
+
+        // The fetch manifest sees through the same links.
+        let fetch =
+            build_fetch_manifest_with(&root, &["libs/**".to_string()], Some(&policy)).unwrap();
+        assert!(paths(&fetch).contains(&"libs/sub/new.txt".to_string()));
+        assert!(
+            build_fetch_manifest(&root, &["libs/**".to_string()])
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn manifest_diff_upload_and_delete_preserves_excluded_build_outputs() {

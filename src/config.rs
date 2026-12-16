@@ -971,6 +971,11 @@ pub struct ClientConfig {
     pub kinds: HashMap<String, KindConfig>,
     #[serde(default)]
     pub forward_env: Vec<String>,
+    /// Directories outside the workspace that symlinks in it may point into. Such a link,
+    /// owned by the user and pointing at something the user owns, is synced as what it
+    /// points to, and fetched outputs are written through it. Other links are skipped.
+    #[serde(default)]
+    pub follow_links: Vec<PathBuf>,
 }
 
 fn default_coordinator_url() -> String {
@@ -1024,6 +1029,7 @@ impl Default for ClientConfig {
                 "JAVA_OPTS".to_string(),
                 "TERM".to_string(),
             ],
+            follow_links: Vec::new(),
         }
     }
 }
@@ -1097,6 +1103,11 @@ impl ClientConfig {
             && let Ok(parsed) = v.parse()
         {
             self.admission_wait_secs = parsed;
+        }
+        if let Some(v) = std::env::var_os("RELEVO_FOLLOW_LINKS") {
+            self.follow_links = std::env::split_paths(&v)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
         }
         if let Ok(v) = std::env::var("RELEVO_CACHE") {
             self.enable_build_cache = matches!(v.as_str(), "1" | "true" | "TRUE");
@@ -1196,6 +1207,10 @@ memory_sources = [
         assert_eq!(client.client_worker, "workstation");
         assert_eq!(client.admission_wait_secs, 1800);
         assert_eq!(client.sync_timeout_secs, 300);
+        assert_eq!(
+            client.follow_links,
+            vec![PathBuf::from("~/src/shared-libs")]
+        );
     }
 
     #[test]

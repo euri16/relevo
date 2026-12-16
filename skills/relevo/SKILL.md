@@ -64,6 +64,7 @@ relevo status --json
    ```
 4. Only open the `full_log` file directly if `--errors` and `--tail` do not show the root cause.
 5. If stderr says `[relevo] the worker killed the job at its memory cap`, the build ran out of the memory reserved for it on that worker, not out of a compile error. Run it again: relevo reserves more memory for that build the next time.
+6. If a remote build cannot find files that locally sit behind a symlink (a linked library or module), relevo skipped the link: it only syncs links into directories listed in the client's `follow_links` (`RELEVO_FOLLOW_LINKS`). Run that build with `--where local`, or ask the person using the agent to add the link's target directory there.
 
 ## Long builds with `--detach`
 

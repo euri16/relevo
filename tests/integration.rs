@@ -1003,3 +1003,108 @@ async fn large_uploads_and_fetches_stream_with_bounded_client_memory() {
         SIZE >> 20
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follow_links_syncs_and_fetches_through_links_into_allowed_roots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tenant_tok = "t-secret";
+    let w_tok = "w-secret";
+    let coord_cfg = CoordinatorConfig {
+        db_path: tmp.path().join("coord-links.db"),
+        tenants: vec![TenantConfig {
+            name: "team".to_string(),
+            token_hash: hash_token(tenant_tok),
+            client_token_hashes: Vec::new(),
+            clients: Vec::new(),
+            client_uid: None,
+        }],
+        workers: vec![CoordinatorWorkerConfig {
+            name: "builder".to_string(),
+            tenant: "team".to_string(),
+            token_hash: hash_token(w_tok),
+            speed: 1.0,
+            max_jobs: 2,
+            priority: 1,
+            last_resort: false,
+            kinds: Vec::new(),
+            max_job_mb: None,
+            machine: None,
+            url: None,
+            client_url: None,
+        }],
+        ..Default::default()
+    };
+    let c_state = CoordinatorState::new(coord_cfg, Store::open_in_memory().unwrap()).unwrap();
+    let (c_addr, _) = start_server_with_state(c_state, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let coord_url = format!("http://{c_addr}");
+    let w_cfg = WorkerConfig {
+        name: "builder".to_string(),
+        tenant: "team".to_string(),
+        coordinator_url: coord_url.clone(),
+        token: w_tok.to_string(),
+        bind: "127.0.0.1:0".to_string(),
+        data_dir: tmp.path().join("w"),
+        ..Default::default()
+    };
+    let (w_addr, w_state, _) = worker::start_server(w_cfg).await.unwrap();
+    w_state
+        .send_heartbeat(&format!("http://{w_addr}"))
+        .await
+        .unwrap();
+
+    // The workspace links to a shared library checked out next to it.
+    let workdir = tmp.path().join("proj");
+    let shared = tmp.path().join("shared");
+    fs::create_dir_all(&workdir).unwrap();
+    fs::create_dir_all(&shared).unwrap();
+    fs::write(shared.join("a.txt"), "shared a").unwrap();
+    std::os::unix::fs::symlink(&shared, workdir.join("libs")).unwrap();
+
+    let run = |follow: Option<&std::path::Path>| {
+        let mut cmd = Command::new(relevo_bin());
+        cmd.args([
+            "run",
+            "--dir",
+            workdir.to_str().unwrap(),
+            "--fetch",
+            "libs/gen/**",
+            "--",
+            "sh",
+            "-c",
+            "cat libs/a.txt && mkdir -p libs/gen && echo built > libs/gen/out.txt",
+        ])
+        .env("RELEVO_COORDINATOR_URL", &coord_url)
+        .env("RELEVO_TOKEN", tenant_tok)
+        .env("RELEVO_CLIENT_WORKER", "client")
+        .env_remove("RELEVO_FOLLOW_LINKS");
+        if let Some(root) = follow {
+            cmd.env("RELEVO_FOLLOW_LINKS", root);
+        }
+        cmd.output()
+    };
+
+    // Without follow_links the link is not synced, so the job cannot read through it.
+    let out = run(None).await.unwrap();
+    assert!(!out.status.success());
+    assert!(!shared.join("gen/out.txt").exists());
+
+    // With it, the job sees the shared files and its outputs land behind the link.
+    let out = run(Some(&shared)).await.unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(stderr.contains("[relevo] running on builder"), "{stderr}");
+    assert!(stdout.contains("shared a"), "{stdout}");
+    assert_eq!(
+        fs::read_to_string(shared.join("gen/out.txt")).unwrap(),
+        "built\n"
+    );
+    assert!(
+        fs::symlink_metadata(workdir.join("libs"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}

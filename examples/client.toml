@@ -24,3 +24,8 @@ build_cache_push = true
 
 # Client environment variables forwarded to remote workers.
 forward_env = ["CI", "GRADLE_OPTS", "JAVA_OPTS", "TERM"]
+
+# Directories that symlinks in a workspace may point into. A link you own that resolves
+# inside one of them is synced as its target, and fetched outputs are written through it.
+# Other symlinks are skipped.
+follow_links = ["~/src/shared-libs"]
