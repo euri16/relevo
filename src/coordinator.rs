@@ -41,9 +41,11 @@ use crate::tls;
 
 #[derive(Debug, Clone)]
 struct LiveWorkerRecord {
-    /// URL the coordinator and clients use: the pinned `url` when configured, otherwise
-    /// the URL from the last heartbeat.
+    /// URL the coordinator uses (admission calls): the pinned `url` when configured,
+    /// otherwise the URL from the last heartbeat.
     url: String,
+    /// URL handed to clients in placements: the pinned `client_url`, otherwise `url`.
+    client_url: String,
     /// URL the worker reported in its last heartbeat.
     reported_url: String,
     free_mb: u64,
@@ -526,10 +528,16 @@ impl CoordinatorState {
         let expected_duration_secs = chosen_cand
             .map(|c| c.duration_secs)
             .unwrap_or(kind_cfg.default_duration_secs);
-        let worker_url = snapshots
-            .iter()
-            .find(|s| s.name == chosen_worker)
-            .and_then(|s| s.url.clone());
+        // Clients get the worker's client-side URL; admission above used `url`.
+        let worker_url = if snapshots.iter().any(|s| s.name == chosen_worker) {
+            self.live_workers
+                .read()
+                .await
+                .get(&(tenant_cfg.name.clone(), chosen_worker.clone()))
+                .map(|lr| lr.client_url.clone())
+        } else {
+            None
+        };
 
         let expires_at = now + self.config.ticket_ttl_secs as i64;
 
@@ -882,9 +890,11 @@ async fn worker_heartbeat(
         }
         None => reported_url.clone(),
     };
+    let client_url = wcfg.pinned_client_url().unwrap_or_else(|| url.clone());
 
     let record = LiveWorkerRecord {
         url,
+        client_url,
         reported_url,
         free_mb: hb.free_mb,
         total_mb: hb.total_mb,
@@ -1400,6 +1410,7 @@ async fn admin_get_config(
             max_job_mb: w.max_job_mb,
             machine: w.machine.clone(),
             url: w.pinned_url(),
+            client_url: w.pinned_client_url(),
         })
         .collect();
     Ok(Json(AdminConfigResponse {
@@ -1430,6 +1441,9 @@ async fn admin_upsert_worker(
             rec.url = worker_cfg
                 .pinned_url()
                 .unwrap_or_else(|| rec.reported_url.clone());
+            rec.client_url = worker_cfg
+                .pinned_client_url()
+                .unwrap_or_else(|| rec.url.clone());
         }
     }
     let mut workers = state.workers.write().await;
@@ -1575,6 +1589,7 @@ mod tests {
                     max_job_mb: None,
                     machine: None,
                     url: None,
+                    client_url: None,
                 },
                 CoordinatorWorkerConfig {
                     name: "bob-box".to_string(),
@@ -1588,6 +1603,7 @@ mod tests {
                     max_job_mb: None,
                     machine: None,
                     url: None,
+                    client_url: None,
                 },
             ],
             ..Default::default()
@@ -1628,11 +1644,41 @@ mod tests {
         }
     }
 
+    /// A stand-in worker admission endpoint that records the calls it receives.
+    async fn spawn_admission_recorder() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        let app = Router::new()
+            .route(
+                "/v1/admit",
+                post(move |Json(req): Json<AdmitRequest>| {
+                    let recorded = Arc::clone(&recorded);
+                    async move {
+                        recorded.lock().unwrap().push(req.ticket_id);
+                        Json(AdmitResponse {
+                            admitted: true,
+                            reason: None,
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/v1/admit/{ticket}",
+                delete(|| async { Json(serde_json::json!({"ok": true})) }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (format!("http://{addr}"), calls)
+    }
+
     #[tokio::test]
-    async fn pinned_worker_url_ignores_heartbeat_url() {
+    async fn pinned_worker_urls_ignore_heartbeat_url() {
+        let (admit_url, admit_calls) = spawn_admission_recorder().await;
         let mut cfg = test_config();
         cfg.admin_token_hashes = vec![hash_token("admin-secret")];
-        cfg.workers[0].url = Some("http://127.0.0.1:7501/".to_string());
+        cfg.workers[0].url = Some(format!("{admit_url}/"));
+        cfg.workers[0].client_url = Some("http://relevo-alice.pasarela.invalid:7512".to_string());
         let state = CoordinatorState::new(cfg, Store::open_in_memory().unwrap()).unwrap();
         let (addr, _h) = start_server_with_state(Arc::clone(&state), "127.0.0.1:0")
             .await
@@ -1641,19 +1687,20 @@ mod tests {
         let http = reqwest::Client::new();
 
         // A job running as the worker's OS user could heartbeat a URL it controls.
+        let mut hb = test_heartbeat("alice-box", "alice", "http://127.0.0.1:6666");
+        hb.has_admission_hook = true;
+        hb.admit_token = Some("admit-secret".to_string());
         let r = http
             .post(format!("{base}/v1/workers/heartbeat"))
             .bearer_auth("w-alice")
-            .json(&test_heartbeat(
-                "alice-box",
-                "alice",
-                "http://127.0.0.1:6666",
-            ))
+            .json(&hb)
             .send()
             .await
             .unwrap();
         assert!(r.status().is_success());
 
+        // Admission goes to `url`; the client gets `client_url`, in the placement and
+        // in later ticket lookups.
         let place: PlacementResponse = http
             .post(format!("{base}/v1/placements"))
             .bearer_auth("alice-secret")
@@ -1665,9 +1712,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(place.worker, "alice-box");
-        assert_eq!(place.worker_url.as_deref(), Some("http://127.0.0.1:7501"));
+        assert_eq!(
+            place.worker_url.as_deref(),
+            Some("http://relevo-alice.pasarela.invalid:7512")
+        );
+        assert_eq!(*admit_calls.lock().unwrap(), vec![place.ticket.clone()]);
+        let looked_up: PlacementResponse = http
+            .get(format!("{base}/v1/tickets/{}", place.ticket))
+            .bearer_auth("alice-secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(looked_up.worker_url, place.worker_url);
 
-        // The admin view shows the pin; unpinning through the admin API applies at once.
+        // The admin view shows both pins.
         let cfg_view: AdminConfigResponse = http
             .get(format!("{base}/v1/admin/config"))
             .bearer_auth("admin-secret")
@@ -1682,9 +1743,33 @@ mod tests {
             .iter()
             .find(|w| w.name == "alice-box")
             .unwrap();
-        assert_eq!(w.url.as_deref(), Some("http://127.0.0.1:7501"));
+        assert_eq!(w.url.as_deref(), Some(admit_url.as_str()));
+        assert_eq!(
+            w.client_url.as_deref(),
+            Some("http://relevo-alice.pasarela.invalid:7512")
+        );
 
-        let mut unpinned = state.workers.read().await[0].clone();
+        // Without client_url, clients get `url`; without either, the heartbeat URL.
+        // Both changes through the admin API apply at once.
+        let mut only_url = state.workers.read().await[0].clone();
+        only_url.client_url = None;
+        let r = http
+            .post(format!("{base}/v1/admin/workers"))
+            .bearer_auth("admin-secret")
+            .json(&only_url)
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+        {
+            let live = state.live_workers.read().await;
+            let rec = live
+                .get(&("alice".to_string(), "alice-box".to_string()))
+                .unwrap();
+            assert_eq!(rec.url, admit_url);
+            assert_eq!(rec.client_url, admit_url);
+        }
+        let mut unpinned = only_url.clone();
         unpinned.url = None;
         let r = http
             .post(format!("{base}/v1/admin/workers"))
@@ -1694,24 +1779,32 @@ mod tests {
             .await
             .unwrap();
         assert!(r.status().is_success());
-        let live = state.live_workers.read().await;
-        let rec = live
-            .get(&("alice".to_string(), "alice-box".to_string()))
-            .unwrap();
-        assert_eq!(rec.url, "http://127.0.0.1:6666");
-        drop(live);
+        {
+            let live = state.live_workers.read().await;
+            let rec = live
+                .get(&("alice".to_string(), "alice-box".to_string()))
+                .unwrap();
+            assert_eq!(rec.url, "http://127.0.0.1:6666");
+            assert_eq!(rec.client_url, "http://127.0.0.1:6666");
+        }
 
-        // A pin that is not an http(s) URL is refused.
-        let mut bad = unpinned.clone();
-        bad.url = Some("file:///etc/passwd".to_string());
-        let r = http
-            .post(format!("{base}/v1/admin/workers"))
-            .bearer_auth("admin-secret")
-            .json(&bad)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        // A pin that is not an http(s) URL is refused, for either field.
+        for (url, client_url) in [
+            (Some("file:///etc/passwd"), None),
+            (None, Some("relevo-alice.pasarela.invalid:7512")),
+        ] {
+            let mut bad = unpinned.clone();
+            bad.url = url.map(str::to_string);
+            bad.client_url = client_url.map(str::to_string);
+            let r = http
+                .post(format!("{base}/v1/admin/workers"))
+                .bearer_auth("admin-secret")
+                .json(&bad)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        }
     }
 
     #[tokio::test]
@@ -1998,6 +2091,7 @@ mod tests {
                     max_job_mb: None,
                     machine: None,
                     url: None,
+                    client_url: None,
                 },
                 CoordinatorWorkerConfig {
                     name: "w2".to_string(),
@@ -2011,6 +2105,7 @@ mod tests {
                     max_job_mb: None,
                     machine: None,
                     url: None,
+                    client_url: None,
                 },
                 // Configured but never heartbeats: counted in workers_total only.
                 CoordinatorWorkerConfig {
@@ -2025,6 +2120,7 @@ mod tests {
                     max_job_mb: None,
                     machine: None,
                     url: None,
+                    client_url: None,
                 },
             ],
             ..Default::default()

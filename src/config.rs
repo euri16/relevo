@@ -324,41 +324,55 @@ pub struct CoordinatorWorkerConfig {
     /// Defaults to the host extracted from the worker's URL.
     #[serde(default)]
     pub machine: Option<String>,
-    /// Pinned worker URL (`url` or `advertise_url`). When set, the coordinator sends
-    /// admission calls and clients to this URL and ignores the URL in heartbeats. Set it
-    /// whenever jobs run as the worker's OS user, since a job could read the worker token
-    /// and heartbeat a URL it controls.
+    /// Pinned URL the coordinator itself uses to reach the worker (`url` or
+    /// `advertise_url`), for admission calls. When set, the URL in heartbeats is ignored.
+    /// Set it whenever jobs run as the worker's OS user, since a job could read the worker
+    /// token and heartbeat a URL it controls.
     #[serde(
         default,
         alias = "advertise_url",
         skip_serializing_if = "Option::is_none"
     )]
     pub url: Option<String>,
+    /// Pinned URL the coordinator hands to clients in placements and ticket lookups, for
+    /// uploads, jobs and fetches. Defaults to `url`. Clients reach it through the
+    /// `HTTP_PROXY`/`HTTPS_PROXY` of their environment when one is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_url: Option<String>,
 }
 
 impl CoordinatorWorkerConfig {
     /// Check fields an operator can get wrong in a way that would only show at runtime.
     pub fn validate(&self) -> Result<()> {
-        if let Some(url) = &self.url {
-            let u = url.trim();
-            if !(u.starts_with("http://") || u.starts_with("https://")) || u.len() <= 8 {
-                anyhow::bail!(
-                    "worker {}/{}: url must be an http:// or https:// URL, got {url:?}",
-                    self.tenant,
-                    self.name
-                );
+        for (field, value) in [("url", &self.url), ("client_url", &self.client_url)] {
+            if let Some(url) = value {
+                let u = url.trim();
+                if !(u.starts_with("http://") || u.starts_with("https://")) || u.len() <= 8 {
+                    anyhow::bail!(
+                        "worker {}/{}: {field} must be an http:// or https:// URL, got {url:?}",
+                        self.tenant,
+                        self.name
+                    );
+                }
             }
         }
         Ok(())
     }
 
-    /// The pinned URL without a trailing slash, if one is configured.
+    /// The pinned coordinator-side URL without a trailing slash, if one is configured.
     pub fn pinned_url(&self) -> Option<String> {
-        self.url
-            .as_deref()
-            .map(|u| u.trim().trim_end_matches('/').to_string())
-            .filter(|u| !u.is_empty())
+        clean_url(self.url.as_deref())
     }
+
+    /// The pinned client-side URL without a trailing slash, if one is configured.
+    pub fn pinned_client_url(&self) -> Option<String> {
+        clean_url(self.client_url.as_deref())
+    }
+}
+
+fn clean_url(raw: Option<&str>) -> Option<String> {
+    raw.map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
 }
 
 fn default_speed() -> f64 {
@@ -1169,7 +1183,7 @@ client_worker = "sanson-ua"
     }
 
     #[test]
-    fn worker_url_pin_accepts_url_and_advertise_url_and_rejects_non_http() {
+    fn worker_url_pins_accept_url_advertise_url_and_client_url_and_reject_non_http() {
         let toml_url = r#"
 [[workers]]
 name = "a"
@@ -1187,6 +1201,7 @@ advertise_url = "https://b.example:7421"
 name = "c"
 tenant = "dev"
 token_hash = "blake3:00"
+client_url = "http://relevo-c.pasarela.internal:7512/"
 "#;
         let cfg: CoordinatorConfig = toml::from_str(toml_url).unwrap();
         assert_eq!(
@@ -1198,10 +1213,18 @@ token_hash = "blake3:00"
             Some("https://b.example:7421")
         );
         assert_eq!(cfg.workers[2].pinned_url(), None);
+        assert_eq!(
+            cfg.workers[2].pinned_client_url().as_deref(),
+            Some("http://relevo-c.pasarela.internal:7512")
+        );
+        assert_eq!(cfg.workers[0].pinned_client_url(), None);
         assert!(cfg.workers.iter().all(|w| w.validate().is_ok()));
 
         let mut bad = cfg.workers[0].clone();
         bad.url = Some("10.0.0.2:7421".to_string());
         assert!(bad.validate().is_err());
+        let mut bad_client = cfg.workers[0].clone();
+        bad_client.client_url = Some("relevo-c.pasarela.internal:7512".to_string());
+        assert!(bad_client.validate().is_err());
     }
 }

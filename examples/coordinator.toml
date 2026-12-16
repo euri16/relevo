@@ -61,9 +61,12 @@ priority = 10
 last_resort = false
 kinds = ["gradle", "default"]
 max_job_mb = 12288
-# Pin the URL clients and the coordinator use for this worker; heartbeats cannot change it.
-# Set it whenever jobs run as the worker's own OS user.
+# Pin the URL the coordinator uses for this worker (admission calls); heartbeats cannot
+# change it. Set it whenever jobs run as the worker's own OS user.
 # url = "http://100.64.0.2:7421"
+# URL handed to clients for uploads, jobs and fetches (defaults to url). Clients reach it
+# through the HTTP_PROXY of their environment when one is set.
+# client_url = "http://builder-1.internal:7421"
 
 [[workers]]
 name = "workstation"

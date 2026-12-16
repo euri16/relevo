@@ -185,6 +185,7 @@ async fn finding_2_concurrent_placements_and_cross_tenant_machine_capacity() {
                 max_job_mb: None,
                 machine: None,
                 url: None,
+                client_url: None,
             },
             CoordinatorWorkerConfig {
                 name: "other-a".to_string(),
@@ -198,6 +199,7 @@ async fn finding_2_concurrent_placements_and_cross_tenant_machine_capacity() {
                 max_job_mb: None,
                 machine: None,
                 url: None,
+                client_url: None,
             },
             CoordinatorWorkerConfig {
                 name: "shared-b".to_string(),
@@ -211,6 +213,7 @@ async fn finding_2_concurrent_placements_and_cross_tenant_machine_capacity() {
                 max_job_mb: None,
                 machine: None,
                 url: None,
+                client_url: None,
             },
             CoordinatorWorkerConfig {
                 name: "other-b".to_string(),
@@ -224,6 +227,7 @@ async fn finding_2_concurrent_placements_and_cross_tenant_machine_capacity() {
                 max_job_mb: None,
                 machine: None,
                 url: None,
+                client_url: None,
             },
         ],
         ..Default::default()
@@ -375,6 +379,7 @@ async fn findings_7_8_10_11_security_fetch_fallback_and_token_expiry() {
             max_job_mb: None,
             machine: None,
             url: None,
+            client_url: None,
         }],
         ..Default::default()
     };
@@ -615,6 +620,7 @@ async fn findings_4_and_5_gradle_subproject_and_valuesource_dedupe() {
             max_job_mb: None,
             machine: None,
             url: None,
+            client_url: None,
         }],
         ..Default::default()
     };

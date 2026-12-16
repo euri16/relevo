@@ -58,6 +58,7 @@ async fn end_to_end_two_tenants_streaming_fetch_exit_code_and_fallback() {
                 max_job_mb: None,
                 machine: None,
                 url: None,
+                client_url: None,
             },
             CoordinatorWorkerConfig {
                 name: "bob-remote".to_string(),
@@ -71,6 +72,7 @@ async fn end_to_end_two_tenants_streaming_fetch_exit_code_and_fallback() {
                 max_job_mb: None,
                 machine: None,
                 url: None,
+                client_url: None,
             },
         ],
         ..Default::default()
@@ -309,6 +311,7 @@ async fn admission_hook_rejection_routes_to_next_worker() {
                 max_job_mb: None,
                 machine: None,
                 url: None,
+                client_url: None,
             },
             CoordinatorWorkerConfig {
                 name: "w-prio2".to_string(),
@@ -322,6 +325,7 @@ async fn admission_hook_rejection_routes_to_next_worker() {
                 max_job_mb: None,
                 machine: None,
                 url: None,
+                client_url: None,
             },
         ],
         ..Default::default()
@@ -420,6 +424,7 @@ async fn distributed_relevo_test_runs_shards_across_two_workers_and_aggregates_j
                 max_job_mb: None,
                 machine: None,
                 url: None,
+                client_url: None,
             },
             CoordinatorWorkerConfig {
                 name: "w2".to_string(),
@@ -433,6 +438,7 @@ async fn distributed_relevo_test_runs_shards_across_two_workers_and_aggregates_j
                 max_job_mb: None,
                 machine: None,
                 url: None,
+                client_url: None,
             },
         ],
         ..Default::default()
@@ -528,4 +534,147 @@ EOF
     assert!(wrap_out.status.success());
     let wrap_script = String::from_utf8_lossy(&wrap_out.stdout);
     assert!(wrap_script.contains("run --kind gradle --"));
+}
+
+/// A worker pinned with `url` (what the coordinator uses) and `client_url` (a name only
+/// the client's HTTP proxy resolves): the client uploads, runs and fetches through
+/// `HTTP_PROXY`, while `NO_PROXY` keeps the coordinator direct.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_reaches_pinned_client_url_through_http_proxy() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let tenant_tok = "proxy-tenant-secret";
+    let w_tok = "proxy-w1-secret";
+
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let w_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let coord_cfg = CoordinatorConfig {
+        db_path: tmp.path().join("coord-proxy.db"),
+        tenants: vec![TenantConfig {
+            name: "team".to_string(),
+            token_hash: hash_token(tenant_tok),
+            client_token_hashes: Vec::new(),
+            clients: Vec::new(),
+            client_uid: None,
+        }],
+        workers: vec![CoordinatorWorkerConfig {
+            name: "w1".to_string(),
+            tenant: "team".to_string(),
+            token_hash: hash_token(w_tok),
+            speed: 0.5,
+            max_jobs: 2,
+            priority: 1,
+            last_resort: false,
+            kinds: Vec::new(),
+            max_job_mb: None,
+            machine: None,
+            url: Some(format!("http://127.0.0.1:{w_port}")),
+            client_url: Some(format!("http://relevo-w1.pasarela.invalid:{w_port}")),
+        }],
+        ..Default::default()
+    };
+    let c_state = CoordinatorState::new(coord_cfg, Store::open_in_memory().unwrap()).unwrap();
+    let (c_addr, _) = start_server_with_state(c_state, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let coord_url = format!("http://{c_addr}");
+
+    let w_cfg = WorkerConfig {
+        name: "w1".to_string(),
+        tenant: "team".to_string(),
+        coordinator_url: coord_url.clone(),
+        token: w_tok.to_string(),
+        bind: format!("127.0.0.1:{w_port}"),
+        // The heartbeat advertises an address that must not be used.
+        advertise_url: Some("http://127.0.0.1:1".to_string()),
+        data_dir: tmp.path().join("w1"),
+        ..Default::default()
+    };
+    let (_w_addr, w_state, _) = worker::start_server(w_cfg).await.unwrap();
+    w_state.send_heartbeat("http://127.0.0.1:1").await.unwrap();
+
+    // Minimal forward proxy: records each connection's first request line and pipes the
+    // bytes to the worker, which accepts absolute-form request targets.
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_by_proxy = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut inbound, _)) = proxy.accept().await else {
+                return;
+            };
+            let seen = Arc::clone(&seen_by_proxy);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = inbound.read(&mut buf).await else {
+                    return;
+                };
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                seen.lock()
+                    .unwrap()
+                    .push(head.lines().next().unwrap_or_default().to_string());
+                let Ok(mut outbound) = TcpStream::connect(("127.0.0.1", w_port)).await else {
+                    return;
+                };
+                if outbound.write_all(&buf[..n]).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+            });
+        }
+    });
+
+    let workdir = tmp.path().join("proj");
+    fs::create_dir_all(&workdir).unwrap();
+    fs::write(workdir.join("input.txt"), "through-the-proxy").unwrap();
+    let out = Command::new(relevo_bin())
+        .args([
+            "run",
+            "--dir",
+            workdir.to_str().unwrap(),
+            "--fetch",
+            "out/**",
+            "--",
+            "sh",
+            "-c",
+            "mkdir -p out && cat input.txt > out/copy.txt",
+        ])
+        .env("RELEVO_COORDINATOR_URL", &coord_url)
+        .env("RELEVO_TOKEN", tenant_tok)
+        .env("RELEVO_CLIENT_WORKER", "laptop")
+        .env("RELEVO_WHERE", "w1")
+        .env("HTTP_PROXY", &proxy_url)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env_remove("http_proxy")
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env_remove("no_proxy")
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr={stderr}");
+    assert!(
+        stderr.contains("[relevo] running on w1"),
+        "expected a remote run, got stderr={stderr}"
+    );
+    assert!(!stderr.contains("falling back to local"), "stderr={stderr}");
+    assert_eq!(
+        fs::read_to_string(workdir.join("out/copy.txt")).unwrap(),
+        "through-the-proxy"
+    );
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        !seen.is_empty()
+            && seen
+                .iter()
+                .all(|l| l.contains("http://relevo-w1.pasarela.invalid:")),
+        "every proxied request must target client_url: {seen:?}"
+    );
 }

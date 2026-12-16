@@ -91,6 +91,7 @@ async fn agent_cli_summary_json_explain_lifeline_and_exit_codes() {
             max_job_mb: None,
             machine: Some("box-1".to_string()),
             url: None,
+            client_url: None,
         }],
         ..Default::default()
     };
@@ -327,6 +328,7 @@ async fn agent_detach_wait_timeout_logs_and_cancel() {
             max_job_mb: None,
             machine: Some("box-1".to_string()),
             url: None,
+            client_url: None,
         }],
         ..Default::default()
     };
@@ -729,6 +731,7 @@ async fn mcp_stdio_server_lists_and_executes_tools() {
             max_job_mb: None,
             machine: Some("mcp-host".to_string()),
             url: None,
+            client_url: None,
         }],
         ..Default::default()
     };

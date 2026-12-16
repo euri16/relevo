@@ -105,6 +105,7 @@ async fn run_gradle_suite(gradle_version: &str) {
             max_job_mb: None,
             machine: None,
             url: None,
+            client_url: None,
         }],
         ..Default::default()
     };
@@ -568,6 +569,7 @@ tasks.register('test') {{
                 max_job_mb: None,
                 machine: None,
                 url: None,
+                client_url: None,
             },
             CoordinatorWorkerConfig {
                 name: "w2".to_string(),
@@ -581,6 +583,7 @@ tasks.register('test') {{
                 max_job_mb: None,
                 machine: None,
                 url: None,
+                client_url: None,
             },
         ],
         ..Default::default()

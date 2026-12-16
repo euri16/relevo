@@ -1327,6 +1327,7 @@ mod tests {
             max_job_mb: None,
             machine: None,
             url: None,
+            client_url: None,
         });
 
         let c_state = CoordinatorState::new(coord_cfg, Store::open_in_memory().unwrap()).unwrap();

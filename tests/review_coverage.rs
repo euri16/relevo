@@ -87,6 +87,7 @@ async fn malicious_http_sync_and_cross_tenant_token_against_all_worker_endpoints
                 max_job_mb: None,
                 machine: None,
                 url: None,
+                client_url: None,
             },
             CoordinatorWorkerConfig {
                 name: "wb".to_string(),
@@ -100,6 +101,7 @@ async fn malicious_http_sync_and_cross_tenant_token_against_all_worker_endpoints
                 max_job_mb: None,
                 machine: None,
                 url: None,
+                client_url: None,
             },
         ],
         ..Default::default()
@@ -377,6 +379,7 @@ async fn concurrency_cancel_env_scrubbing_timeouts_and_worker_death_mid_run() {
                 max_job_mb: None,
                 machine: None,
                 url: None,
+                client_url: None,
             },
             CoordinatorWorkerConfig {
                 name: "w2".to_string(),
@@ -390,6 +393,7 @@ async fn concurrency_cancel_env_scrubbing_timeouts_and_worker_death_mid_run() {
                 max_job_mb: None,
                 machine: None,
                 url: None,
+                client_url: None,
             },
         ],
         ..Default::default()
@@ -665,6 +669,7 @@ async fn gradle_daemon_peak_memory_included_build_and_versions_8_13_and_9_1() {
             max_job_mb: None,
             machine: None,
             url: None,
+            client_url: None,
         }],
         ..Default::default()
     };

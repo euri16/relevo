@@ -82,7 +82,14 @@ A worker reports every 5 s:
 - warm workspaces and live build daemons per workspace;
 - the URL where clients and the coordinator reach it.
 
-The coordinator sends admission calls (with the worker's admission token) and clients (with their job tokens) to that URL. A `[[workers]]` entry can pin it with `url` (or `advertise_url`); the coordinator then uses the pinned URL and ignores, with a log line, any other URL a heartbeat reports. Operators should pin it whenever jobs run as the worker's own OS user: such a job can read the worker's token, and without a pin it could heartbeat a URL it controls and receive the admission token and the next clients' job tokens. `relevo admin upsert-worker --url` sets the pin at runtime.
+A `[[workers]]` entry can pin two URLs, both optional:
+
+- `url` (alias `advertise_url`): what the coordinator itself uses to reach the worker, for admission calls (which carry the worker's admission token). It defaults to the URL in the worker's heartbeats. When it is set, the coordinator ignores, with a log line, any other URL a heartbeat reports. Example: `http://127.0.0.1:7512`, the local end of an SSH tunnel on the coordinator host.
+- `client_url`: what the coordinator returns to clients in placements and ticket lookups, so they upload to it, start jobs on it and fetch from it with their job tokens. It defaults to `url`. Example: `http://relevo-jose-ua.pasarela.internal:7512`, a name that only a sandbox's HTTP proxy resolves.
+
+Clients reach every worker URL through the proxy their environment names: `HTTP_PROXY`/`http_proxy` for `http://` URLs, `HTTPS_PROXY` for `https://`, `ALL_PROXY` as a fallback, with `NO_PROXY` listing the hosts reached directly (typically the coordinator). No relevo client turns the proxy off.
+
+Operators should pin `url` (and `client_url` when clients use another address) whenever jobs run as the worker's own OS user: such a job can read the worker's token, and without a pin it could heartbeat a URL it controls and receive the admission token and the next clients' job tokens. `relevo admin upsert-worker --url ... --client-url ...` sets the pins at runtime. The physical machine a worker shares with other tenants is taken from `url` unless `machine` is set, so set `machine` when `url` is a tunnel on the coordinator host.
 
 Free memory comes from one or more configured sources, and the lowest wins: the machine (`MemAvailable`), a cgroup's `memory.max`/`memory.high` minus `memory.current`, a container's limits, or a command that prints megabytes (for a VM or container whose host can run short, or memory another service has reserved there).
 

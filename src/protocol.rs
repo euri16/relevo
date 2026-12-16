@@ -382,9 +382,12 @@ pub struct AdminWorkerSummary {
     pub kinds: Vec<String>,
     pub max_job_mb: Option<u64>,
     pub machine: Option<String>,
-    /// Pinned worker URL, when the coordinator config sets one.
+    /// Pinned coordinator-side worker URL, when the coordinator config sets one.
     #[serde(default)]
     pub url: Option<String>,
+    /// Pinned client-side worker URL, when the coordinator config sets one.
+    #[serde(default)]
+    pub client_url: Option<String>,
 }
 
 /// Response returned by `GET /v1/admin/config` (requires admin key).
