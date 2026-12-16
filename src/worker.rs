@@ -857,13 +857,11 @@ async fn start_job(
         .stderr(Stdio::piped())
         .env("RELEVO_ACTIVE", "1");
 
-    // Strip sensitive worker environment variables so untrusted build code cannot forge heartbeats.
-    for (k, _) in std::env::vars() {
-        if k == "RELEVO_WORKER_TOKEN"
-            || k == "RELEVO_TOKEN"
-            || k == "RELEVO_ADMISSION_HOOK"
-            || k == "RELEVO_TLS_KEY"
-            || k.starts_with("RELEVO_WORKER_")
+    // Strip the worker's own secrets and service-manager handles so build code cannot
+    // forge heartbeats or talk to systemd as the worker.
+    for (k, _) in std::env::vars_os() {
+        if let Some(name) = k.to_str()
+            && is_worker_private_env(name)
         {
             cmd.env_remove(&k);
         }
@@ -1056,6 +1054,41 @@ async fn start_job(
         .header(header::CONTENT_TYPE, "application/x-ndjson")
         .body(Body::from_stream(stream))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// Environment variables of the worker process that jobs never inherit: relevo's own
+/// secrets, and what systemd hands the service (the credentials directory, which holds
+/// the worker config with its token, the notify socket, socket activation and the
+/// watchdog). The credentials directory stays readable by the worker's OS user; removing
+/// the variable only keeps build tools from finding or logging it.
+fn is_worker_private_env(name: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "RELEVO_WORKER_TOKEN",
+        "RELEVO_TOKEN",
+        "RELEVO_ADMIN_TOKEN",
+        "RELEVO_ADMISSION_HOOK",
+        "RELEVO_TLS_KEY",
+        "CREDENTIALS_DIRECTORY",
+        "ENCRYPTED_CREDENTIALS_DIRECTORY",
+        "NOTIFY_SOCKET",
+        "LISTEN_FDS",
+        "LISTEN_PID",
+        "LISTEN_FDNAMES",
+        "WATCHDOG_PID",
+        "WATCHDOG_USEC",
+        "MEMORY_PRESSURE_WATCH",
+        "MEMORY_PRESSURE_WRITE",
+        "INVOCATION_ID",
+        "JOURNAL_STREAM",
+        "MAINPID",
+        "MANAGERPID",
+        "MONITOR_SERVICE_RESULT",
+        "MONITOR_EXIT_CODE",
+        "MONITOR_EXIT_STATUS",
+        "MONITOR_INVOCATION_ID",
+        "MONITOR_UNIT",
+    ];
+    EXACT.contains(&name) || name.starts_with("RELEVO_WORKER_")
 }
 
 #[derive(Debug, Deserialize)]
@@ -1302,6 +1335,33 @@ mod tests {
     use crate::protocol::{JobKey, PlacementRequest, PlacementResponse};
     use crate::security::hash_token;
     use crate::store::Store;
+
+    #[test]
+    fn job_env_drops_worker_secrets_and_systemd_handles() {
+        for name in [
+            "RELEVO_WORKER_TOKEN",
+            "RELEVO_WORKER_ANYTHING",
+            "RELEVO_TOKEN",
+            "RELEVO_ADMIN_TOKEN",
+            "CREDENTIALS_DIRECTORY",
+            "ENCRYPTED_CREDENTIALS_DIRECTORY",
+            "NOTIFY_SOCKET",
+            "LISTEN_FDS",
+            "WATCHDOG_USEC",
+            "INVOCATION_ID",
+        ] {
+            assert!(is_worker_private_env(name), "{name} must not reach jobs");
+        }
+        for name in [
+            "PATH",
+            "HOME",
+            "JAVA_HOME",
+            "RELEVO_ACTIVE",
+            "RELEVO_CACHE_URL",
+        ] {
+            assert!(!is_worker_private_env(name), "{name} must reach jobs");
+        }
+    }
 
     #[tokio::test]
     async fn job_cancellation_kills_process_tree_and_disconnect_cancels() {

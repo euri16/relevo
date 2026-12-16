@@ -353,7 +353,8 @@ async fn malicious_http_sync_and_cross_tenant_token_against_all_worker_endpoints
 }
 
 /// Coverage: concurrency (simultaneous placements do not double-book max_jobs=1),
-/// SIGTERM cancellation stops remote job, worker env scrubbing (`RELEVO_WORKER_TOKEN`),
+/// SIGTERM cancellation stops remote job, worker env scrubbing (`RELEVO_WORKER_TOKEN`,
+/// `CREDENTIALS_DIRECTORY`, `NOTIFY_SOCKET`),
 /// idle stream timeout against a half-open silent server, and worker dying mid-run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrency_cancel_env_scrubbing_timeouts_and_worker_death_mid_run() {
@@ -495,6 +496,12 @@ heartbeat_interval_secs = 1
     let mut w_child = Command::new(relevo_bin())
         .args(["worker", "--config", w_cfg_path.to_str().unwrap()])
         .env("RELEVO_WORKER_TOKEN", "w1-secret")
+        // What systemd hands a service with LoadCredential= and Type=notify.
+        .env(
+            "CREDENTIALS_DIRECTORY",
+            "/run/credentials/relevo-worker@t1.service",
+        )
+        .env("NOTIFY_SOCKET", "/run/systemd/notify")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -525,7 +532,7 @@ heartbeat_interval_secs = 1
             "--",
             "sh",
             "-c",
-            "echo TOKEN=${RELEVO_WORKER_TOKEN:-clean}",
+            "echo TOKEN=${RELEVO_WORKER_TOKEN:-clean} CREDS=${CREDENTIALS_DIRECTORY:-clean} NOTIFY=${NOTIFY_SOCKET:-clean}",
         ])
         .env("RELEVO_COORDINATOR_URL", &coord_url)
         .env("RELEVO_TOKEN", "tok1")
@@ -537,8 +544,8 @@ heartbeat_interval_secs = 1
     assert!(env_check.status.success());
     let env_out = String::from_utf8_lossy(&env_check.stdout);
     assert!(
-        env_out.contains("TOKEN=clean"),
-        "Finding #10: RELEVO_WORKER_TOKEN leaked into job env! stdout={env_out}"
+        env_out.contains("TOKEN=clean CREDS=clean NOTIFY=clean"),
+        "worker secrets or systemd handles leaked into the job env: stdout={env_out}"
     );
 
     // 3. SIGTERM cancellation of `relevo run` stops the remote job promptly.
