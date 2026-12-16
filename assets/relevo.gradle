@@ -33,8 +33,35 @@ if (gradle.parent == null) {
     System.clearProperty('relevo.turn')
 }
 
-// Apply only to the root build and honor explicit disable.
+// A gradlew that a task of a build placed locally runs builds inside that build, under its
+// turn: RELEVO_ACTIVE keeps it from placing itself or waiting for a turn of its own, which
+// it would wait for until this build ends. Such a gradlew may connect to an idle daemon
+// that descends from no process of this build, where `relevo place` could not find the
+// build among its ancestors, so the variable is the only way to tell it. This is the one
+// change relevo.gradle makes to tasks: lazily, on Exec tasks, through the isolated
+// projects safe hook where Gradle has it (8.8 and later).
+def relevoActiveOnExec(def g) {
+    try {
+        g.lifecycle.beforeProject {
+            tasks.withType(org.gradle.api.tasks.Exec).configureEach { it.environment('RELEVO_ACTIVE', '1') }
+        }
+    } catch (Throwable ignored) {
+        g.allprojects { p ->
+            p.tasks.withType(org.gradle.api.tasks.Exec).configureEach { it.environment('RELEVO_ACTIVE', '1') }
+        }
+    }
+}
+
+// Included builds and buildSrc belong to the root build: they place nothing themselves,
+// and their Exec tasks run inside the root build when it was placed locally.
 if (gradle.parent != null) {
+    def root = gradle
+    while (root.parent != null) {
+        root = root.parent
+    }
+    if (root.extensions.extraProperties.has('relevoLocal')) {
+        relevoActiveOnExec(gradle)
+    }
     return
 }
 if (System.getenv('RELEVO_DISABLE') == '1') {
@@ -505,20 +532,10 @@ Map<String, Object> pending = RelevoEphemeralState.PENDING_DECISION.getAndSet(nu
 Map<String, Object> placement = (pending != null) ? (pending.placement as Map<String, Object>) : null
 
 if (decision == 'local' || placement == null) {
-    // A task of this build that runs Gradle again (an Exec task running gradlew) builds
-    // inside this build, under its turn: RELEVO_ACTIVE keeps it from placing itself or
-    // waiting for a turn of its own, which it would wait for until this build ends. Builds
-    // started otherwise (a plain child process) are recognised by `relevo place`.
-    // Lazily, through the isolated projects safe hook where Gradle has it (8.8 and later).
-    try {
-        gradle.lifecycle.beforeProject {
-            tasks.withType(org.gradle.api.tasks.Exec).configureEach { it.environment('RELEVO_ACTIVE', '1') }
-        }
-    } catch (Throwable ignored) {
-        gradle.allprojects { p ->
-            p.tasks.withType(org.gradle.api.tasks.Exec).configureEach { it.environment('RELEVO_ACTIVE', '1') }
-        }
-    }
+    // Exec tasks of this build and of its included builds and buildSrc run inside it.
+    // Builds started otherwise (a plain child process) are recognised by `relevo place`.
+    gradle.extensions.extraProperties.set('relevoLocal', true)
+    relevoActiveOnExec(gradle)
     // Register AutoCloseable BuildService with BuildServiceParameters.None so it closes
     // cleanly in Gradle 7, 8, and 9 with configuration cache enabled.
     def provider = gradle.sharedServices.registerIfAbsent(

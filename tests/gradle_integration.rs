@@ -799,6 +799,11 @@ tasks.register('innerViaExec', Exec) {
     commandLine './gradlew', 'printTurn', '--no-daemon', '-q'
 }
 
+tasks.register('innerViaExecDaemon', Exec) {
+    workingDir = file(providers.gradleProperty('inner').get())
+    commandLine './gradlew', 'printTurn', '--daemon'
+}
+
 tasks.register('innerViaProcess') {
     def innerDir = providers.gradleProperty('inner')
     doLast {
@@ -1000,6 +1005,53 @@ tasks.register('innerViaProcess') {
     assert!(out.contains("TURN outer=held"), "{out}");
     assert_eq!(asks(), 3, "only the outer build asks for a turn");
 
+    // 2b. An Exec task whose gradlew finds an idle daemon: that daemon descends from no
+    //     process of the outer build, so the process walk cannot find the outer build's
+    //     turn, and only RELEVO_ACTIVE tells the inner build that it runs inside it.
+    let warm = Command::new("./gradlew")
+        .args(["help", "--daemon", "-q"])
+        .current_dir(&inner)
+        .env("GRADLE_USER_HOME", &gradle_home)
+        .env("RELEVO_DISABLE", "1")
+        .output()
+        .await
+        .unwrap();
+    assert!(warm.status.success());
+    let out = gradle(
+        &["innerViaExecDaemon", "printTurn", "--no-daemon", &inner_arg],
+        false,
+    )
+    .await;
+    assert!(!out.contains("Starting a Gradle Daemon"), "{out}");
+    assert!(out.contains("TURN inner=null"), "{out}");
+    assert!(out.contains("TURN outer=held"), "{out}");
+    assert_eq!(asks(), 4, "only the outer build asks for a turn");
+
+    // 2c. An Exec task of an included build runs inside the build that includes it.
+    let incl = tmp.path().join("incl");
+    fs::create_dir_all(&incl).unwrap();
+    fs::write(incl.join("settings.gradle"), "rootProject.name = 'incl'\n").unwrap();
+    fs::write(
+        incl.join("build.gradle"),
+        format!(
+            "tasks.register('innerViaExec', Exec) {{\n    workingDir = file('{}')\n    commandLine './gradlew', 'printTurn', '--no-daemon', '-q'\n}}\n",
+            inner.display()
+        ),
+    )
+    .unwrap();
+    let settings = outer.join("settings.gradle");
+    let plain_settings = fs::read_to_string(&settings).unwrap();
+    fs::write(
+        &settings,
+        format!("{plain_settings}includeBuild('../incl')\n"),
+    )
+    .unwrap();
+    let out = gradle(&[":incl:innerViaExec", "printTurn", "--no-daemon"], false).await;
+    fs::write(&settings, &plain_settings).unwrap();
+    assert!(out.contains("TURN inner=null"), "{out}");
+    assert!(out.contains("TURN outer=held"), "{out}");
+    assert_eq!(asks(), 5, "only the outer build asks for a turn");
+
     // 3. A reused daemon: `relevo.turn` is set on a configuration cache hit too, and a
     //    build in which relevo steps aside does not see the previous build's value.
     let out = gradle(&["printTurn", "--daemon", "--configuration-cache"], false).await;
@@ -1012,7 +1064,7 @@ tasks.register('innerViaProcess') {
     assert!(!out.contains("Starting a Gradle Daemon"), "{out}");
     assert!(!out.contains("[relevo]"), "{out}");
     assert!(out.contains("TURN outer=null"), "{out}");
-    assert_eq!(asks(), 5);
+    assert_eq!(asks(), 7);
 
     // Every ticket was finished and no record of a held turn is left behind.
     let status: StatusResponse = reqwest::Client::new()
