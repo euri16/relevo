@@ -306,7 +306,7 @@ While waiting for a busy worker slot or a detached build, non-JSON `relevo run` 
 | `130` | Cancelled by `SIGINT` (Ctrl-C) |
 | `143` | Cancelled by `SIGTERM` or `relevo cancel` |
 
-`relevo run`, `relevo test` and `relevo place` stop on Ctrl-C or SIGTERM in any phase: a memory turn wait or an upload cancels its ticket, a remote job is cancelled on its worker, and a local command gets the signal (its whole process group when relevo has no terminal) and is killed 3 s later if it is still there.
+`relevo run`, `relevo test` and `relevo place` stop on Ctrl-C or SIGTERM in any phase: a memory turn wait or an upload cancels its ticket, a remote job is cancelled on its worker, and a local command gets the signal (its whole process group when relevo has no terminal) and is killed 3 s later if it is still there. relevo then dies of that signal, so shells report `130` or `143` and a script looping over builds stops.
 
 ### Agent Skill
 

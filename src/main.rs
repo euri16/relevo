@@ -399,7 +399,15 @@ async fn main() -> ExitCode {
     let is_service = matches!(cli.command, Commands::Coordinator | Commands::Worker);
     init_logging(is_service);
 
-    match dispatch(cli).await {
+    let result = dispatch(cli).await;
+    if let Err(err) = &result {
+        eprintln!("relevo: {err:#}");
+    }
+    // Stopped by Ctrl-C or SIGTERM: everything is cleaned up, so die of it.
+    if let Some(code) = interrupt::received() {
+        interrupt::die_of(code);
+    }
+    match result {
         Ok(code) => ExitCode::from(code as u8),
         Err(err) => {
             let code = err
@@ -407,7 +415,6 @@ async fn main() -> ExitCode {
                 .map(RelevoCliError::exit_code)
                 .or_else(|| err.downcast_ref::<Interrupted>().map(|i| i.0))
                 .unwrap_or(1);
-            eprintln!("relevo: {err:#}");
             ExitCode::from(code as u8)
         }
     }

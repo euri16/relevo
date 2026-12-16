@@ -204,7 +204,12 @@ async fn sigterm_during_a_fetch_removes_its_temporary_file() {
     tokio::io::AsyncReadExt::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr)
         .await
         .unwrap();
-    assert_eq!(status.code(), Some(143), "stderr={stderr}");
+    // relevo dies of the SIGTERM once it has cleaned up.
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(libc::SIGTERM),
+        "stderr={stderr}"
+    );
     assert!(stderr.contains("interrupted by SIGTERM"), "{stderr}");
     assert!(parts().is_empty(), "left behind: {:?}", parts());
     assert_eq!(fs::read_to_string(out.join("big.bin")).unwrap(), "previous");

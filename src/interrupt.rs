@@ -1,11 +1,14 @@
-//! Ctrl-C and SIGTERM in the client commands that place builds (`run`, `test`, `place`).
+//! Ctrl-C and SIGTERM in the client commands that place builds (`run`, `test`, `place`),
+//! the only ones that call [`install`]. Elsewhere (`relevo mcp` included) nothing here
+//! listens, and the signals keep their default effect.
 //!
 //! Once relevo listens for a signal, the signal no longer ends it by default, so a signal
 //! that comes while no phase is waiting for one must not be lost: it is kept here, and a
 //! phase that starts after it sees it at once. The phases that wait (a memory turn, an
-//! upload, a remote job, a fetch, a local command) stop on it, leave nothing behind (the
-//! ticket is cancelled, the job or command stopped) and relevo exits 130 (Ctrl-C) or 143
-//! (SIGTERM). A second signal ends relevo at once.
+//! upload, a remote job, a fetch, a local command) stop on it and leave nothing behind (the
+//! ticket is cancelled, the job or command stopped), and then relevo dies of the signal
+//! ([`die_of`]), so a shell running it in a loop stops too. A second signal ends relevo at
+//! once.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -32,59 +35,76 @@ impl std::error::Error for Interrupted {}
 
 /// Start listening for Ctrl-C and SIGTERM, once per process, from inside the runtime.
 pub fn install() {
-    let _ = receiver();
+    RECEIVED.get_or_init(|| {
+        let (tx, rx) = watch::channel(None);
+        // Registered here, before anything else runs, so no signal finds them missing.
+        #[cfg(unix)]
+        let (mut int, mut term) = {
+            use tokio::signal::unix::{SignalKind, signal};
+            (
+                signal(SignalKind::interrupt()).ok(),
+                signal(SignalKind::terminate()).ok(),
+            )
+        };
+        tokio::spawn(async move {
+            loop {
+                #[cfg(unix)]
+                let code = {
+                    let int = async {
+                        match int.as_mut() {
+                            Some(s) => s.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    let term = async {
+                        match term.as_mut() {
+                            Some(s) => s.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::select! {
+                        _ = int => 130,
+                        _ = term => 143,
+                    }
+                };
+                #[cfg(not(unix))]
+                let code = {
+                    if tokio::signal::ctrl_c().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                    130
+                };
+                if tx.borrow().is_some() {
+                    die_of(code);
+                }
+                tx.send_replace(Some(code));
+            }
+        });
+        rx
+    });
 }
 
-fn receiver() -> watch::Receiver<Option<i32>> {
-    RECEIVED
-        .get_or_init(|| {
-            let (tx, rx) = watch::channel(None);
-            // Registered here, before anything else runs, so no signal finds them missing.
-            #[cfg(unix)]
-            let (mut int, mut term) = {
-                use tokio::signal::unix::{SignalKind, signal};
-                (
-                    signal(SignalKind::interrupt()).ok(),
-                    signal(SignalKind::terminate()).ok(),
-                )
-            };
-            tokio::spawn(async move {
-                loop {
-                    #[cfg(unix)]
-                    let code = {
-                        let int = async {
-                            match int.as_mut() {
-                                Some(s) => s.recv().await,
-                                None => std::future::pending().await,
-                            }
-                        };
-                        let term = async {
-                            match term.as_mut() {
-                                Some(s) => s.recv().await,
-                                None => std::future::pending().await,
-                            }
-                        };
-                        tokio::select! {
-                            _ = int => 130,
-                            _ = term => 143,
-                        }
-                    };
-                    #[cfg(not(unix))]
-                    let code = {
-                        if tokio::signal::ctrl_c().await.is_err() {
-                            std::future::pending::<()>().await;
-                        }
-                        130
-                    };
-                    if tx.borrow().is_some() {
-                        std::process::exit(code);
-                    }
-                    tx.send_replace(Some(code));
-                }
-            });
-            rx
-        })
-        .clone()
+/// End relevo by the signal that `code` stands for (130 Ctrl-C, 143 SIGTERM), with its
+/// default effect, so whoever waits for relevo sees it die of that signal, as it would
+/// have without relevo listening.
+pub fn die_of(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    #[cfg(unix)]
+    {
+        let sig = if code == 130 {
+            libc::SIGINT
+        } else {
+            libc::SIGTERM
+        };
+        // SAFETY: restoring the default action and raising the signal end the process.
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+        }
+    }
+    std::process::exit(code)
 }
 
 /// The exit code of the signal received, if one was.
@@ -93,9 +113,12 @@ pub fn received() -> Option<i32> {
 }
 
 /// Wait for Ctrl-C or SIGTERM and return the exit code it stands for (130 or 143). Ready
-/// at once when one came already.
+/// at once when one came already; never ready when nothing listens ([`install`]).
 pub async fn signal() -> i32 {
-    let mut rx = receiver();
+    let Some(rx) = RECEIVED.get() else {
+        return std::future::pending().await;
+    };
+    let mut rx = rx.clone();
     loop {
         if let Some(code) = *rx.borrow_and_update() {
             return code;

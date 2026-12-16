@@ -578,7 +578,11 @@ heartbeat_interval_secs = 1
         .await
         .expect("relevo run should exit promptly on SIGTERM")
         .unwrap();
-    assert_eq!(status.code(), Some(143));
+    // relevo dies of the SIGTERM once it has cleaned up.
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(libc::SIGTERM)
+    );
     assert!(t0.elapsed() < Duration::from_secs(4));
     assert!(!marker.exists());
 

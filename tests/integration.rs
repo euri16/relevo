@@ -1178,6 +1178,7 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
     // and is gone before relevo exits 143; if relevo is killed outright, it gets SIGTERM.
     #[cfg(target_os = "linux")]
     {
+        use std::os::unix::process::ExitStatusExt;
         use tokio::io::{AsyncBufReadExt, BufReader};
         let terminate = |pid: u32, sig: &str| {
             assert!(
@@ -1247,7 +1248,7 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(status.code(), Some(143), "{seen}");
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{seen}");
         assert!(!ran.exists(), "the rerun ran after SIGTERM");
         assert_eq!(
             active_tickets().await,
@@ -1281,7 +1282,7 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(status.code(), Some(143));
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
         for pid in text.split_whitespace() {
             assert!(wait_gone(pid).await, "process {pid} of the rerun is left");
         }
