@@ -672,7 +672,9 @@ async fn admit_job(
     let reason = match outcome {
         AdmissionOutcome::Rejected => Some("admission hook rejected".to_string()),
         AdmissionOutcome::TimedOut => Some("admission hook timed out".to_string()),
-        AdmissionOutcome::Cancelled => Some("admission request withdrawn".to_string()),
+        AdmissionOutcome::Cancelled => {
+            Some("admission request withdrawn or ticket already released".to_string())
+        }
         _ => None,
     };
     Ok(Json(AdmitResponse {

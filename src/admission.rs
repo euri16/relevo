@@ -28,9 +28,20 @@ pub struct AcquireOptions {
     pub hold: bool,
 }
 
+/// A released ticket is remembered this long, so an admit request that arrives after
+/// its release (both sent by the coordinator, possibly in that order on the wire) is
+/// refused instead of taking a lease nobody will release.
+const RELEASED_MEMORY: Duration = Duration::from_secs(600);
+
+/// An `acquire` call still waiting for the hook.
+struct PendingEntry {
+    notify: Arc<Notify>,
+    since: Instant,
+}
+
 /// Pending `acquire` calls by ticket, so a `release` that arrives while the hook still
 /// waits withdraws the request instead of leaking the lease it would get.
-type PendingMap = Arc<std::sync::Mutex<HashMap<String, Arc<Notify>>>>;
+type PendingMap = Arc<std::sync::Mutex<HashMap<String, PendingEntry>>>;
 
 /// Removes its ticket from the pending map when the `acquire` call ends or is dropped.
 struct PendingGuard {
@@ -42,9 +53,13 @@ struct PendingGuard {
 impl PendingGuard {
     fn register(map: &PendingMap, ticket_id: &str) -> Self {
         let notify = Arc::new(Notify::new());
-        map.lock()
-            .unwrap()
-            .insert(ticket_id.to_string(), Arc::clone(&notify));
+        map.lock().unwrap().insert(
+            ticket_id.to_string(),
+            PendingEntry {
+                notify: Arc::clone(&notify),
+                since: Instant::now(),
+            },
+        );
         Self {
             map: Arc::clone(map),
             ticket_id: ticket_id.to_string(),
@@ -52,24 +67,20 @@ impl PendingGuard {
         }
     }
 
+    fn is_mine(&self, entry: Option<&PendingEntry>) -> bool {
+        entry.is_some_and(|e| Arc::ptr_eq(&e.notify, &self.notify))
+    }
+
     /// Whether a `release` withdrew this request.
     fn withdrawn(&self) -> bool {
-        !self
-            .map
-            .lock()
-            .unwrap()
-            .get(&self.ticket_id)
-            .is_some_and(|n| Arc::ptr_eq(n, &self.notify))
+        !self.is_mine(self.map.lock().unwrap().get(&self.ticket_id))
     }
 }
 
 impl Drop for PendingGuard {
     fn drop(&mut self) {
         let mut map = self.map.lock().unwrap();
-        if map
-            .get(&self.ticket_id)
-            .is_some_and(|n| Arc::ptr_eq(n, &self.notify))
-        {
+        if self.is_mine(map.get(&self.ticket_id)) {
             map.remove(&self.ticket_id);
         }
     }
@@ -82,6 +93,7 @@ pub struct AdmissionManager {
     idle_ttl: Duration,
     leases: Arc<Mutex<HashMap<String, ActiveLease>>>,
     pending: PendingMap,
+    released: std::sync::Mutex<HashMap<String, Instant>>,
 }
 
 impl AdmissionManager {
@@ -96,6 +108,7 @@ impl AdmissionManager {
             idle_ttl: Duration::from_secs(idle_ttl_secs.max(5)),
             leases: Arc::new(Mutex::new(HashMap::new())),
             pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            released: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -134,7 +147,16 @@ impl AdmissionManager {
             }
         }
 
+        // Registered before the check, so a release either is seen here or withdraws
+        // this request.
         let pending = PendingGuard::register(&self.pending, ticket_id);
+        if self.was_released(ticket_id) {
+            info!(
+                ticket_id,
+                "refusing an admit request for a ticket already released"
+            );
+            return AdmissionOutcome::Cancelled;
+        }
         let wait = opts.wait_secs.map(Duration::from_secs);
         let timeout = self.timeout + wait.unwrap_or_default();
         let wait_env = opts.wait_secs.map(|w| w.to_string());
@@ -256,14 +278,32 @@ impl AdmissionManager {
         }
     }
 
+    /// Whether `ticket_id` was released within `RELEASED_MEMORY`.
+    fn was_released(&self, ticket_id: &str) -> bool {
+        self.released
+            .lock()
+            .unwrap()
+            .get(ticket_id)
+            .is_some_and(|at| at.elapsed() < RELEASED_MEMORY)
+    }
+
+    /// Remember `ticket_id` as released, forgetting releases older than `RELEASED_MEMORY`.
+    fn remember_released(&self, ticket_id: &str) {
+        let mut released = self.released.lock().unwrap();
+        released.retain(|_, at| at.elapsed() < RELEASED_MEMORY);
+        released.insert(ticket_id.to_string(), Instant::now());
+    }
+
     /// Withdraw a pending request for `ticket_id`, or stop renewing its lease and call
-    /// `hook release <handle>`.
+    /// `hook release <handle>`. The ticket is remembered for a while, so an admit request
+    /// for it that arrives later is refused.
     pub async fn release(&self, ticket_id: &str) {
         let Some(hook) = &self.hook else {
             return;
         };
+        self.remember_released(ticket_id);
         if let Some(waiting) = self.pending.lock().unwrap().remove(ticket_id) {
-            waiting.notify_one();
+            waiting.notify.notify_one();
         }
         let lease = {
             let mut leases = self.leases.lock().await;
@@ -279,12 +319,13 @@ impl AdmissionManager {
         }
     }
 
-    /// Release every lease older than `min_age` whose ticket is not in `active` (the
-    /// coordinator's list of tickets holding or waiting for a turn on this worker). This
-    /// frees leases whose ticket ended without a release reaching the worker, such as
-    /// after a coordinator restart.
+    /// Release every lease, and withdraw every request still waiting for the hook, older
+    /// than `min_age` whose ticket is not in `active` (the coordinator's list of tickets
+    /// holding or waiting for a turn on this worker). This covers tickets that ended or
+    /// expired without a release reaching the worker, such as after a coordinator
+    /// restart.
     pub async fn release_unlisted(&self, active: &HashSet<String>, min_age: Duration) {
-        let stale: Vec<String> = {
+        let mut stale: Vec<String> = {
             let leases = self.leases.lock().await;
             leases
                 .iter()
@@ -294,8 +335,18 @@ impl AdmissionManager {
                 .map(|(ticket, _)| ticket.clone())
                 .collect()
         };
+        stale.extend(
+            self.pending
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(ticket, entry)| {
+                    !active.contains(*ticket) && entry.since.elapsed() >= min_age
+                })
+                .map(|(ticket, _)| ticket.clone()),
+        );
         for ticket in stale {
-            warn!(ticket = %ticket, "releasing admission lease of a ticket the coordinator no longer has");
+            warn!(ticket = %ticket, "releasing the admission of a ticket the coordinator no longer has");
             self.release(&ticket).await;
         }
     }
@@ -467,6 +518,41 @@ mod tests {
         mgr.release("gone").await;
         assert_eq!(waiting.await.unwrap(), AdmissionOutcome::Cancelled);
         assert!(mgr.leased_tickets().await.is_empty());
+
+        // A release that arrives before its admit wins: the late admit is refused and
+        // the hook is not asked.
+        let asked = fs::read_to_string(&log).unwrap().matches("acquire").count();
+        mgr.release("early").await;
+        assert_eq!(
+            mgr.acquire_with("early", 512, "x", AcquireOptions::default())
+                .await,
+            AdmissionOutcome::Cancelled
+        );
+        assert_eq!(
+            fs::read_to_string(&log).unwrap().matches("acquire").count(),
+            asked
+        );
+
+        // A request still waiting for a ticket the coordinator no longer lists is
+        // withdrawn by the sweep.
+        let orphan_wait = {
+            let mgr = Arc::clone(&mgr);
+            tokio::spawn(async move {
+                mgr.acquire_with(
+                    "lost",
+                    512,
+                    "x",
+                    AcquireOptions {
+                        wait_secs: Some(30),
+                        hold: true,
+                    },
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        mgr.release_unlisted(&HashSet::new(), Duration::ZERO).await;
+        assert_eq!(orphan_wait.await.unwrap(), AdmissionOutcome::Cancelled);
 
         // Leases whose ticket the coordinator no longer lists are released once old enough.
         fs::remove_file(tmp.path().join("sleep")).unwrap();
