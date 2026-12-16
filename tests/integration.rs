@@ -736,7 +736,7 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
     .unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let coord_cfg = CoordinatorConfig {
+    let mut coord_cfg = CoordinatorConfig {
         db_path: tmp.path().join("coord-turn.db"),
         tenants: vec![TenantConfig {
             name: "team".to_string(),
@@ -761,6 +761,11 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
         }],
         ..Default::default()
     };
+    // A remote worker that is gone by the time the client uploads to it.
+    let mut far = coord_cfg.workers[0].clone();
+    far.name = "far".to_string();
+    far.token_hash = hash_token("w-far");
+    coord_cfg.workers.push(far);
     let c_state = CoordinatorState::new(coord_cfg, Store::open_in_memory().unwrap()).unwrap();
     let (c_addr, _) = start_server_with_state(c_state, "127.0.0.1:0")
         .await
@@ -780,6 +785,22 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
     let (w_addr, w_state, _) = worker::start_server(w_cfg).await.unwrap();
     w_state
         .send_heartbeat(&format!("http://{w_addr}"))
+        .await
+        .unwrap();
+    let far_cfg = WorkerConfig {
+        name: "far".to_string(),
+        tenant: "team".to_string(),
+        coordinator_url: coord_url.clone(),
+        token: "w-far".to_string(),
+        bind: "127.0.0.1:0".to_string(),
+        // Nothing listens on the discard port, so uploads to "far" fail at once.
+        advertise_url: Some("http://127.0.0.1:9".to_string()),
+        data_dir: tmp.path().join("w-far"),
+        ..Default::default()
+    };
+    let (_, far_state, _) = worker::start_server(far_cfg).await.unwrap();
+    far_state
+        .send_heartbeat("http://127.0.0.1:9")
         .await
         .unwrap();
 
@@ -903,6 +924,38 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
             .matches("release lease-")
             .count(),
         2
+    );
+
+    // A job that falls back to local after its remote path failed takes its turn too.
+    let out = client(&[
+        "run",
+        "--dir",
+        workdir.to_str().unwrap(),
+        "--where",
+        "far",
+        "--",
+        "sh",
+        "-c",
+        &probe,
+    ])
+    .output()
+    .await
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stderr={stderr}");
+    assert!(stderr.contains("falling back to local"), "{stderr}");
+    assert!(
+        stderr.contains("[relevo] memory turn on box after"),
+        "{stderr}"
+    );
+    assert_eq!(stdout.trim(), "3", "the fallback must run after its turn");
+    assert_eq!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .matches("release lease-")
+            .count(),
+        3
     );
 }
 
