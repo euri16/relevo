@@ -633,31 +633,48 @@ fn replaced_path(out_path: &Path, links: Option<&LinkPolicy>) -> PathBuf {
     out_path.to_path_buf()
 }
 
-/// Write exactly `len` bytes from `src` to a new temporary file next to `path`, set its
-/// mode through the open descriptor, and rename it over `path`. On any failure the
-/// temporary file is removed and `path` is left as it was.
-fn replace_file(path: &Path, src: &mut impl Read, len: u64, mode: u32) -> Result<()> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let dir = path
-        .parent()
-        .with_context(|| format!("no parent directory for {}", path.display()))?;
-    let tmp = dir.join(format!(
-        ".relevo-part-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let written = (|| -> Result<()> {
+/// The name prefix of the temporary files a write creates next to its target.
+pub const PART_PREFIX: &str = ".relevo-part-";
+
+/// A new temporary file next to `path` with a random name, created only if that name is
+/// free (`O_EXCL`, which never opens an existing path, a symlink included). A taken name,
+/// left behind or planted, is skipped for another.
+fn create_part_file(dir: &Path, path: &Path) -> Result<(File, PathBuf)> {
+    const ATTEMPTS: usize = 16;
+    for _ in 0..ATTEMPTS {
+        let tmp = dir.join(format!("{PART_PREFIX}{}", uuid::Uuid::new_v4().simple()));
         let mut opts = fs::OpenOptions::new();
-        // `create_new` never opens an existing path, a symlink included.
         opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts
-            .open(&tmp)
-            .with_context(|| format!("failed to create {}", tmp.display()))?;
+        match opts.open(&tmp) {
+            Ok(file) => return Ok((file, tmp)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to create a temporary file for {}", path.display())
+                });
+            }
+        }
+    }
+    anyhow::bail!(
+        "no free temporary file name for {} after {ATTEMPTS} tries",
+        path.display()
+    )
+}
+
+/// Write exactly `len` bytes from `src` to a new temporary file next to `path`, set its
+/// mode through the open descriptor, and rename it over `path`. On any failure the
+/// temporary file is removed and `path` is left as it was.
+fn replace_file(path: &Path, src: &mut impl Read, len: u64, mode: u32) -> Result<()> {
+    let dir = path
+        .parent()
+        .with_context(|| format!("no parent directory for {}", path.display()))?;
+    let (mut file, tmp) = create_part_file(dir, path)?;
+    let written = (|| -> Result<()> {
         let copied = std::io::copy(&mut Read::take(&mut *src, len), &mut file)
             .with_context(|| format!("failed to write {}", path.display()))?;
         if copied != len {
