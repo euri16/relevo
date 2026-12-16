@@ -506,6 +506,68 @@ pub fn unpack_zstd_tar_reader_with<R: Read>(
     reader: R,
     links: Option<&LinkPolicy>,
 ) -> Result<usize> {
+    Ok(unpack_zstd_tar_reader_filtered(dest, reader, links, None)?.written)
+}
+
+/// The entries a fetch may write: the paths the client asked the worker for, each of
+/// which matches the client's fetch globs.
+#[derive(Debug)]
+pub struct FetchFilter {
+    paths: HashSet<String>,
+}
+
+impl FetchFilter {
+    /// Split the paths a worker offers into the ones to ask for (safe relative paths that
+    /// match `globs`) and the ones refused.
+    pub fn new(globs: &[String], offered: Vec<String>) -> Result<(Self, Vec<String>)> {
+        let set = build_globset(globs)?;
+        let (accepted, refused): (Vec<String>, Vec<String>) = offered.into_iter().partition(|p| {
+            validate_relative_path(p).is_ok_and(|rel| to_posix_rel(&rel) == *p) && set.is_match(p)
+        });
+        Ok((
+            Self {
+                paths: accepted.into_iter().collect(),
+            },
+            refused,
+        ))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    /// The accepted paths, sorted.
+    pub fn paths(&self) -> Vec<String> {
+        let mut paths: Vec<String> = self.paths.iter().cloned().collect();
+        paths.sort();
+        paths
+    }
+
+    fn allows(&self, rel: &str) -> bool {
+        self.paths.contains(rel)
+    }
+}
+
+/// What an unpack wrote, and the entries it skipped because a [`FetchFilter`] did not
+/// allow them.
+#[derive(Debug, Default)]
+pub struct UnpackReport {
+    pub written: usize,
+    pub skipped: Vec<String>,
+}
+
+/// [`unpack_zstd_tar_reader_with`] that, given `only`, writes just the entries it allows
+/// and reports the others as skipped. Each file is written to a temporary file in its
+/// directory and renamed into place once complete, so an interrupted stream leaves every
+/// path either as it was or fully written, and a symlink the policy does not allow is
+/// replaced by the file, never written through. The mode is set on the open file, masked
+/// to the permission bits.
+pub fn unpack_zstd_tar_reader_filtered<R: Read>(
+    dest: &Path,
+    reader: R,
+    links: Option<&LinkPolicy>,
+    only: Option<&FetchFilter>,
+) -> Result<UnpackReport> {
     fs::create_dir_all(dest)
         .with_context(|| format!("failed to create extract dir {}", dest.display()))?;
 
@@ -513,7 +575,7 @@ pub fn unpack_zstd_tar_reader_with<R: Read>(
         zstd::stream::Decoder::new(reader).context("failed to initialize zstd decoder")?;
     let mut archive = tar::Archive::new(decoder);
 
-    let mut count = 0usize;
+    let mut report = UnpackReport::default();
     for entry in archive.entries().context("failed to read tar entries")? {
         let mut entry = entry.context("corrupt tar entry")?;
         if !entry.header().entry_type().is_file() {
@@ -525,6 +587,13 @@ pub fn unpack_zstd_tar_reader_with<R: Read>(
             .to_string_lossy()
             .into_owned();
         let rel = validate_relative_path(&raw_path)?;
+        if let Some(filter) = only {
+            let rel_str = to_posix_rel(&rel);
+            if !filter.allows(&rel_str) {
+                report.skipped.push(rel_str);
+                continue;
+            }
+        }
         let out_path = dest.join(&rel);
 
         // Ensure no ancestor inside `dest` is a symlink, unless the policy allows it.
@@ -542,30 +611,76 @@ pub fn unpack_zstd_tar_reader_with<R: Read>(
             fs::create_dir_all(&cur)?;
         }
 
-        if let Ok(m) = fs::symlink_metadata(&out_path)
-            && m.file_type().is_symlink()
-            && !(links.is_some_and(|p| p.allows(&out_path))
-                && fs::metadata(&out_path).is_ok_and(|t| t.is_file()))
-        {
-            fs::remove_file(&out_path)?;
-        }
-
         let mode = entry.header().mode().unwrap_or(0o644) & 0o777;
-        let mut out_file = File::create(&out_path)
-            .with_context(|| format!("failed to create {}", out_path.display()))?;
-        std::io::copy(&mut entry, &mut out_file)?;
-        out_file.flush()?;
+        let len = entry.size();
+        replace_file(&replaced_path(&out_path, links), &mut entry, len, mode)?;
+        report.written += 1;
+    }
 
+    Ok(report)
+}
+
+/// The file an extracted entry replaces: `out_path` itself, or, when `out_path` is a
+/// symlink `links` allows to an existing file, that file (the link stays).
+fn replaced_path(out_path: &Path, links: Option<&LinkPolicy>) -> PathBuf {
+    if fs::symlink_metadata(out_path).is_ok_and(|m| m.file_type().is_symlink())
+        && links.is_some_and(|p| p.allows(out_path))
+        && let Ok(target) = fs::canonicalize(out_path)
+        && fs::metadata(&target).is_ok_and(|m| m.is_file())
+    {
+        return target;
+    }
+    out_path.to_path_buf()
+}
+
+/// Write exactly `len` bytes from `src` to a new temporary file next to `path`, set its
+/// mode through the open descriptor, and rename it over `path`. On any failure the
+/// temporary file is removed and `path` is left as it was.
+fn replace_file(path: &Path, src: &mut impl Read, len: u64, mode: u32) -> Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = path
+        .parent()
+        .with_context(|| format!("no parent directory for {}", path.display()))?;
+    let tmp = dir.join(format!(
+        ".relevo-part-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let written = (|| -> Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        // `create_new` never opens an existing path, a symlink included.
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp)
+            .with_context(|| format!("failed to create {}", tmp.display()))?;
+        let copied = std::io::copy(&mut Read::take(&mut *src, len), &mut file)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        if copied != len {
+            anyhow::bail!("{} ended after {copied} of {len} bytes", path.display());
+        }
+        file.flush()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode));
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
         }
-
-        count += 1;
+        #[cfg(not(unix))]
+        let _ = mode;
+        Ok(())
+    })()
+    .and_then(|()| {
+        fs::rename(&tmp, path)
+            .with_context(|| format!("failed to move {} into place", path.display()))
+    });
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-
-    Ok(count)
+    written
 }
 
 /// Safely extract a zstd-compressed tar byte slice into `dest`.
@@ -823,6 +938,152 @@ mod tests {
             build_fetch_manifest(&root, &["libs/**".to_string()])
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    /// A fetch that stops mid-stream leaves the previous output in place, not a truncated
+    /// one, and no temporary file behind.
+    #[test]
+    fn interrupted_fetch_keeps_previous_output() {
+        let src = tempfile::tempdir().unwrap();
+        let mut data = Vec::with_capacity(4 << 20);
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        while data.len() < (4 << 20) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            data.extend_from_slice(&x.to_le_bytes());
+        }
+        fs::create_dir_all(src.path().join("build/outputs")).unwrap();
+        fs::write(src.path().join("build/outputs/app.apk"), &data).unwrap();
+        let archive = pack_zstd_tar(src.path(), &["build/outputs/app.apk".to_string()]).unwrap();
+
+        let dest = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dest.path().join("build/outputs")).unwrap();
+        fs::write(
+            dest.path().join("build/outputs/app.apk"),
+            b"previous good apk",
+        )
+        .unwrap();
+
+        struct Cut<'a> {
+            data: &'a [u8],
+            pos: usize,
+            limit: usize,
+        }
+        impl Read for Cut<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.limit {
+                    return Err(std::io::Error::other("download stalled"));
+                }
+                let n = out.len().min(self.limit - self.pos);
+                out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        let res = unpack_zstd_tar_reader(
+            dest.path(),
+            Cut {
+                data: &archive,
+                pos: 0,
+                limit: archive.len() / 2,
+            },
+        );
+        assert!(res.is_err());
+        let left = fs::read(dest.path().join("build/outputs/app.apk")).unwrap();
+        assert_eq!(
+            left.as_slice(),
+            b"previous good apk",
+            "interrupted fetch left {} bytes of a {}-byte file at the output path",
+            left.len(),
+            data.len()
+        );
+        let leftovers: Vec<_> = fs::read_dir(dest.path().join("build/outputs"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n != "app.apk")
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    /// A fetch writes only the entries the client asked for, each matching its globs,
+    /// never through a symlink it does not follow, with modes cut to the permission bits.
+    #[cfg(unix)]
+    #[test]
+    fn fetch_writes_only_requested_files_without_following_links() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let archive_of = |entries: &[(&str, &[u8], u32)]| -> Vec<u8> {
+            let mut enc = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+            {
+                let mut b = tar::Builder::new(&mut enc);
+                for (path, data, mode) in entries {
+                    let mut h = tar::Header::new_gnu();
+                    h.set_size(data.len() as u64);
+                    h.set_mode(*mode);
+                    h.set_entry_type(tar::EntryType::Regular);
+                    b.append_data(&mut h, path, *data).unwrap();
+                }
+                b.finish().unwrap();
+            }
+            enc.finish().unwrap()
+        };
+
+        let globs = vec!["build/**/*.apk".to_string(), "link.apk".to_string()];
+        let offered = [
+            "build/out/app.apk",
+            ".git/hooks/pre-commit",
+            "link.apk",
+            "../x.apk",
+        ]
+        .map(String::from)
+        .to_vec();
+        let (filter, refused) = FetchFilter::new(&globs, offered).unwrap();
+        assert_eq!(refused, vec![".git/hooks/pre-commit", "../x.apk"]);
+        assert_eq!(filter.paths(), vec!["build/out/app.apk", "link.apk"]);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&dest).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("target.apk"), "untouched").unwrap();
+        symlink(outside.join("target.apk"), dest.join("link.apk")).unwrap();
+
+        let archive = archive_of(&[
+            ("build/out/app.apk", b"apk", 0o6755),
+            ("build/out/extra.apk", b"extra", 0o644),
+            (".git/hooks/pre-commit", b"#!/bin/sh", 0o755),
+            ("link.apk", b"fetched", 0o644),
+        ]);
+        let report =
+            unpack_zstd_tar_reader_filtered(&dest, archive.as_slice(), None, Some(&filter))
+                .unwrap();
+        assert_eq!(report.written, 2);
+        assert_eq!(
+            report.skipped,
+            vec!["build/out/extra.apk", ".git/hooks/pre-commit"]
+        );
+        assert!(!dest.join("build/out/extra.apk").exists());
+        assert!(!dest.join(".git").exists());
+        let mode = fs::metadata(dest.join("build/out/app.apk"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o755);
+        // The link is replaced by the fetched file; what it pointed to is not touched.
+        assert!(
+            fs::symlink_metadata(dest.join("link.apk"))
+                .unwrap()
+                .is_file()
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("link.apk")).unwrap(),
+            "fetched"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("target.apk")).unwrap(),
+            "untouched"
         );
     }
 

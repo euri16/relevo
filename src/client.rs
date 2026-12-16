@@ -32,8 +32,8 @@ use crate::runs::{
 use crate::security::{current_uid, verify_dir_ownership};
 use crate::shard::{ShardBy, TestShardPlan, plan_test_shards, summarize_junit_xml};
 use crate::sync::{
-    ChannelReader, ChannelWriter, LinkPolicy, build_fetch_manifest_with, build_manifest_with,
-    pack_zstd_tar_writer_with, unpack_zstd_tar_reader_with,
+    ChannelReader, ChannelWriter, FetchFilter, LinkPolicy, UnpackReport, build_fetch_manifest_with,
+    build_manifest_with, pack_zstd_tar_writer_with, unpack_zstd_tar_reader_filtered,
 };
 use crate::tls;
 
@@ -1557,18 +1557,26 @@ async fn upload_stream(
 
 /// Read a zstd tar response and unpack it into `dir` as it arrives, so memory stays
 /// bounded whatever the outputs' size. Fails when no byte arrives for `idle`.
+/// Stream a fetch download into `dir`, writing only the entries `only` allows (all of
+/// them when `None`).
 async fn download_unpack(
     mut resp: reqwest::Response,
     dir: &Path,
     links: Option<LinkPolicy>,
     idle: Duration,
-) -> Result<usize> {
+    only: Option<FetchFilter>,
+) -> Result<UnpackReport> {
     let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<bytes::Bytes, String>>(
         TRANSFER_CHANNEL_CHUNKS,
     );
     let dir_extract = dir.to_path_buf();
     let unpack = tokio::task::spawn_blocking(move || {
-        unpack_zstd_tar_reader_with(&dir_extract, ChannelReader::new(rx), links.as_ref())
+        unpack_zstd_tar_reader_filtered(
+            &dir_extract,
+            ChannelReader::new(rx),
+            links.as_ref(),
+            only.as_ref(),
+        )
     });
     let fed: Result<()> = async {
         loop {
@@ -1635,14 +1643,19 @@ async fn sync_down(
     }
     let diff: FetchManifestResponse = fm_resp.json().await?;
 
-    if !diff.needed.is_empty() {
+    // Only paths that match the fetch globs are asked for, and only those are written.
+    let (filter, refused) = FetchFilter::new(globs, diff.needed)?;
+    warn_unrequested("offered", &refused);
+    if !filter.is_empty() {
         let idle = transfer_idle(cfg);
         let request = http
             .post(format!(
                 "{base}/v1/workspaces/{workspace_hash}/fetch-download"
             ))
             .bearer_auth(job_token)
-            .json(&FetchDownloadRequest { paths: diff.needed })
+            .json(&FetchDownloadRequest {
+                paths: filter.paths(),
+            })
             .send();
         let dl_resp = tokio::time::timeout(idle, request)
             .await
@@ -1651,11 +1664,38 @@ async fn sync_down(
         if !dl_resp.status().is_success() {
             anyhow::bail!("fetch-download returned HTTP {}", dl_resp.status());
         }
-        download_unpack(dl_resp, dir, link_policy(cfg), idle).await?;
+        let report = download_unpack(dl_resp, dir, link_policy(cfg), idle, Some(filter)).await?;
+        warn_unrequested("sent", &report.skipped);
     }
 
     // Never delete pre-existing local files on fetch (for example a release artifact built locally).
     Ok(())
+}
+
+/// Warn about files a worker `verb` (offered or sent) that the fetch did not ask for and
+/// so did not write.
+fn warn_unrequested(verb: &str, paths: &[String]) {
+    if paths.is_empty() {
+        return;
+    }
+    const SHOWN: usize = 5;
+    let mut list = paths
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > SHOWN {
+        list.push_str(&format!(" and {} more", paths.len() - SHOWN));
+    }
+    warn!(
+        count = paths.len(),
+        "worker {verb} files the fetch did not ask for"
+    );
+    eprintln!(
+        "[relevo] warning: the worker {verb} {} file(s) outside the fetch request, not written: {list}",
+        paths.len()
+    );
 }
 
 /// Run a sharded test suite concurrently across multiple workers using
@@ -2826,7 +2866,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let err = download_unpack(resp, dest.path(), None, idle)
+        let err = download_unpack(resp, dest.path(), None, idle, None)
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("no progress for 1s"), "{err:#}");
@@ -2834,9 +2874,10 @@ mod tests {
         // A slow transfer that keeps moving is not cut, and arrives whole.
         let resp = http.post(format!("{base}/download")).send().await.unwrap();
         assert_eq!(
-            download_unpack(resp, dest.path(), None, idle)
+            download_unpack(resp, dest.path(), None, idle, None)
                 .await
-                .unwrap(),
+                .unwrap()
+                .written,
             1
         );
         assert_eq!(
