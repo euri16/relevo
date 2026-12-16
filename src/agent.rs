@@ -400,7 +400,7 @@ pub fn format_explain_text(p: &PlacementRecord) -> String {
     ));
     s.push_str(&format!("Reason: {}\n", p.reason));
     s.push_str(&format!(
-        "Outcome: status={} exit={} actual_secs={} actual_peak_mb={}\n",
+        "Outcome: status={} exit={} actual_secs={} actual_peak_mb={}{}\n",
         p.status,
         p.exit_code
             .map(|c| c.to_string())
@@ -410,7 +410,12 @@ pub fn format_explain_text(p: &PlacementRecord) -> String {
             .unwrap_or_else(|| "-".to_string()),
         p.actual_peak_mb
             .map(|m| m.to_string())
-            .unwrap_or_else(|| "-".to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        if p.oom_killed {
+            " (killed at its memory cap)"
+        } else {
+            ""
+        }
     ));
     s.push_str("Candidates:\n");
     if p.candidates.is_empty() {

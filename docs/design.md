@@ -95,6 +95,18 @@ Free memory comes from one or more configured sources, and the lowest wins: the 
 
 A worker may also have an **admission hook**, a command that acquires, renews and releases memory from an outside accountant before a job starts there. A host that already has its own memory broker uses it to keep jobs from competing with its other work. The hook is called as `hook acquire <mb> <label>` (prints a handle), `hook renew <handle>` and `hook release <handle>`. If acquire fails or times out, the coordinator treats the worker as full.
 
+### Per-job memory caps
+
+When the worker's own cgroup is delegated to its user (systemd `Delegate=yes` on the worker's unit) and offers the memory controller, the worker caps each job's memory. At start it moves itself into the leaf `<own cgroup>/worker` and enables the memory controller for its children. Each job then runs in its own leaf `<own cgroup>/job-<id>`, which the child enters before `exec`, so nothing the job starts escapes it:
+
+- `memory.max` is the peak the coordinator reserved for the job times `1 + job_memory_margin` (default 0.25), and `memory.high` sits 5% below it so the kernel reclaims and throttles before it kills;
+- `memory.oom.group = 1`, so an OOM kill takes down the whole job rather than one process of it;
+- the job's peak comes from the leaf's `memory.peak`, and an OOM kill from its `memory.events`.
+
+A killed job ends with `oom_killed` in its exit event and a peak of at least its cap. The client prints a line saying so and passes `oom_killed` when it finishes the ticket, and the coordinator records it on the placement and raises the learned peak for that key to at least the reported peak, so the next placement reserves more instead of hitting the same cap. relevo does not retry the killed job.
+
+When the job ends, processes still in its leaf (a build daemon it started) move to `<own cgroup>/daemons`, which has no cap, and the leaf is removed. A later job that reuses such a daemon does its work outside its own leaf, so warm daemon builds are measured by sampling but not capped. The service's own memory limits cover the job leaves too, so size them for the jobs. `job_cgroups = false` (or `RELEVO_JOB_CGROUPS=0`) turns this off. Without delegation, the worker keeps measuring jobs as before and caps nothing.
+
 ## Sync
 
 Service mode needs no SSH accounts. The client talks to the worker's HTTP API, through the coordinator's address book, with a per-job token the coordinator hands out.
@@ -105,7 +117,7 @@ Service mode needs no SSH accounts. The client talks to the worker's HTTP API, t
   3. The client sends those files as a zstd-compressed tar stream.
 
   Workspaces live at `<worker data>/<tenant>/<hash of client worker + dir>` and persist between jobs. That keeps remote incremental builds incremental.
-- **Run:** the worker runs the command in the workspace with the job's environment: the client's relevant variables plus the tenant's configured environment on that worker (proxies, CA bundles, SDK paths). It streams stdout and stderr as JSON lines and measures the job's peak memory (cgroup v2 when it can create one, else sampling the process tree's anonymous memory every second).
+- **Run:** the worker runs the command in the workspace with the job's environment: the client's relevant variables plus the tenant's configured environment on that worker (proxies, CA bundles, SDK paths). It streams stdout and stderr as JSON lines and measures the job's peak memory (cgroup v2 when it can create one, else sampling the process tree's anonymous memory every second). With a delegated cgroup the job also runs under a memory cap (see Per-job memory caps).
 - **Down:** after the command ends, the worker sends back the files matching the kind's fetch globs (Gradle: `**/build/outputs/**`, `**/build/reports/**`, `**/build/test-results/**`) the same way. Only then does the client exit with the command's code.
 - **Cancel:** if the client goes away, the worker cancels the job 30 s later unless the client reattaches (`GET /v1/jobs/<id>/follow`). `DELETE /v1/jobs/<id>` kills the whole process tree.
 

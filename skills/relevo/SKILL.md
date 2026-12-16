@@ -61,6 +61,7 @@ relevo status --json
    relevo logs <run-id> --tail 120
    ```
 4. Only open the `full_log` file directly if `--errors` and `--tail` do not show the root cause.
+5. If stderr says `[relevo] the worker killed the job at its memory cap`, the build ran out of the memory reserved for it on that worker, not out of a compile error. Run it again: relevo reserves more memory for that build the next time.
 
 ## Long builds with `--detach`
 

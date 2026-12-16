@@ -385,6 +385,7 @@ Give coding agents a tenant **client key** (`client_token_hashes` in `coordinato
 | `RELEVO_WORKER_BIND`, `RELEVO_WORKER_ADVERTISE_URL`, `RELEVO_WORKER_DATA_DIR` | Worker | Listen address, advertised URL, workspace storage root |
 | `RELEVO_MEMORY_SOURCES`, `RELEVO_MEMORY_COMMAND`, `RELEVO_CGROUP_PATH` | Worker | Free memory sources (lowest wins) |
 | `RELEVO_ADMISSION_HOOK`, `RELEVO_MAX_JOBS`, `RELEVO_WORKSPACE_TTL_DAYS`, `RELEVO_MIN_FREE_GB` | Worker | External memory broker hook, concurrency and cleanup limits |
+| `RELEVO_JOB_CGROUPS`, `RELEVO_JOB_MEMORY_MARGIN` | Worker | Per-job memory caps under a delegated cgroup (on by default) and the margin over the reserved peak (default `0.25`) |
 | `RELEVO_COORDINATOR_URL`, `RELEVO_TOKEN`, `RELEVO_ADMIN_TOKEN`, `RELEVO_CLIENT_WORKER` | Client | Coordinator URL, tenant client token, admin token and local worker name |
 | `RELEVO_STATE_DIR`, `RELEVO_LIFELINE_SECS` | Client | Detached run metadata/log root and waiting lifeline interval |
 | `RELEVO_WHERE`, `RELEVO_CONFIG`, `RELEVO_BIN`, `RELEVO_DISABLE` | Client / Gradle | Placement override, config file path, binary path, disable init script |
@@ -413,6 +414,7 @@ Worker:
 - **Hashed tokens and client/admin separation:** the coordinator stores only `blake3:` hashes of admin keys, tenant client keys and worker tokens and verifies them in constant time. Client keys (including keys issued to coding agents) cannot touch `/v1/admin/*` endpoints (`403 Forbidden`). Ephemeral per-job tokens are created per placement and validated by workers against the coordinator.
 - **Tenant isolation:** every placement, status query, worker pool, ticket operation and SQLite lookup is scoped strictly to the authenticated tenant.
 - **OS-user isolation on workers:** run one worker process per tenant as that tenant's OS user. Nothing runs as root. Workspaces live under `<data_dir>/<tenant>/<workspace_hash>`.
+- **Per-job memory caps:** with `Delegate=yes` on the worker's systemd unit, each job runs in its own cgroup with `memory.max` at its reserved peak plus 25%. A job killed at its cap is reported, and the coordinator reserves more for that job the next time.
 - **Directory ownership without following links:** clients and coordinators verify that a job directory is a real directory owned by the tenant's UID (using `lstat`) and reject symlinks and path traversal. Tar extraction rejects absolute paths, `..`, symlinks and non-regular files.
 - **Private network transport and optional TLS:** coordinator and workers bind to `127.0.0.1` by default for loopback, VPN, or tailnet deployments, and support optional native `rustls` TLS (`tls_cert`, `tls_key`, `tls_ca_cert`).
 - **Synced secrets:** untracked files inside a workspace that are not excluded (such as a properties file with API keys) are synced to the chosen worker like any other file. Treat every worker configured for a tenant as equally trusted as the client machine for that tenant's files.

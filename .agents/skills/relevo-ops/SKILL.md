@@ -31,6 +31,7 @@ Never pass plaintext tokens on a command line or commit them to git.
     { kind = "command", command = ["/usr/local/bin/host-free-mb"] },
   ]
   ```
+- To cap each job's memory, add `Delegate=yes` to the worker's systemd unit and size the unit's own `MemoryMax`/`MemoryHigh` for the jobs it runs, since they cover the job cgroups too. The worker then runs each job in `<unit cgroup>/job-<id>` with `memory.max` at the reserved peak times `1 + job_memory_margin` (default 0.25) and logs `per-job memory cgroups on`; without delegation it logs why they are off and only measures. `job_cgroups = false` turns them off.
 - If the host uses an external memory broker, set `admission_hook` to a script implementing:
   - `hook acquire <mb> <label>` (prints a lease handle on stdout, exits 0 if granted)
   - `hook renew <handle>` (called every 20 s)

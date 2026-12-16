@@ -684,6 +684,17 @@ pub struct WorkerConfig {
     pub tls_ca_cert: Option<PathBuf>,
     #[serde(default)]
     pub job_env: HashMap<String, String>,
+    /// Run each job in its own memory-capped cgroup when the worker's cgroup is
+    /// delegated (systemd `Delegate=yes`). Without delegation this does nothing.
+    #[serde(default = "default_true")]
+    pub job_cgroups: bool,
+    /// A job's `memory.max` is its reserved peak times `1 + job_memory_margin`.
+    #[serde(default = "default_job_memory_margin")]
+    pub job_memory_margin: f64,
+}
+
+fn default_job_memory_margin() -> f64 {
+    0.25
 }
 
 fn default_worker_bind() -> String {
@@ -745,6 +756,8 @@ impl Default for WorkerConfig {
             tls_key: None,
             tls_ca_cert: None,
             job_env: HashMap::new(),
+            job_cgroups: true,
+            job_memory_margin: default_job_memory_margin(),
         }
     }
 }
@@ -857,6 +870,20 @@ impl WorkerConfig {
         }
         if let Ok(v) = std::env::var("RELEVO_CACHE") {
             self.enable_build_cache = matches!(v.as_str(), "1" | "true" | "TRUE");
+        }
+        if let Ok(v) = std::env::var("RELEVO_JOB_CGROUPS") {
+            match v.to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => self.job_cgroups = true,
+                "0" | "false" | "no" | "off" => self.job_cgroups = false,
+                _ => {}
+            }
+        }
+        if let Ok(v) = std::env::var("RELEVO_JOB_MEMORY_MARGIN")
+            && let Ok(parsed) = v.parse::<f64>()
+            && parsed.is_finite()
+            && parsed >= 0.0
+        {
+            self.job_memory_margin = parsed;
         }
         if let Ok(v) = std::env::var("RELEVO_TLS_CERT")
             && !v.is_empty()
@@ -1120,6 +1147,8 @@ mod tests {
         let worker = WorkerConfig::load(Some(&root.join("worker.toml"))).unwrap();
         assert_eq!(worker.name, "builder-1");
         assert_eq!(worker.tenant, "dev");
+        assert!(worker.job_cgroups);
+        assert!((worker.job_memory_margin - 0.25).abs() < 1e-9);
         assert_eq!(
             worker.effective_memory_sources(),
             vec![MemorySourceSpec::Simple(MemorySource::Machine)]

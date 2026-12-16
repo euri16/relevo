@@ -29,8 +29,8 @@ use tracing::{info, warn};
 use crate::admission::AdmissionManager;
 use crate::config::WorkerConfig;
 use crate::memory::{
-    JobCgroup, cpu_cores, detect_live_daemons, free_disk_bytes, read_load_1m,
-    read_memory_sources_mb, sample_job_and_daemons_anon_mb,
+    DelegatedJobCgroup, JobCgroup, JobCgroupRoot, cpu_cores, detect_live_daemons, free_disk_bytes,
+    job_memory_cap_mb, read_load_1m, read_memory_sources_mb, sample_job_and_daemons_anon_mb,
 };
 use crate::protocol::{
     AdmitRequest, AdmitResponse, FetchDownloadRequest, FetchManifestRequest, FetchManifestResponse,
@@ -52,6 +52,8 @@ const MAX_JOB_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 struct VerifiedJobToken {
     ticket_id: String,
     workspace_hash: String,
+    /// Peak memory the coordinator reserved for this job (MB).
+    expected_peak_mb: u64,
     expires_at: i64,
 }
 
@@ -190,6 +192,8 @@ pub struct WorkerState {
     workspace_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Enforces `max_jobs` concurrency on this worker.
     job_slots: Arc<Semaphore>,
+    /// Delegated cgroup under which each job gets its own memory-capped leaf.
+    job_cgroup_root: Option<JobCgroupRoot>,
 }
 
 impl WorkerState {
@@ -203,6 +207,24 @@ impl WorkerState {
         ensure_private_tenant_dir(&tenant_dir)?;
 
         let max_slots = config.max_jobs.max(1);
+        let job_cgroup_root = if config.job_cgroups {
+            match JobCgroupRoot::setup() {
+                Ok(root) => {
+                    info!(
+                        cgroup = %root.path().display(),
+                        margin = config.job_memory_margin,
+                        "per-job memory cgroups on"
+                    );
+                    Some(root)
+                }
+                Err(reason) => {
+                    info!(%reason, "per-job memory cgroups off; measuring jobs only");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok(Arc::new(Self {
             config,
             http,
@@ -215,6 +237,7 @@ impl WorkerState {
             active_workspaces: RwLock::new(HashMap::new()),
             workspace_locks: Mutex::new(HashMap::new()),
             job_slots: Arc::new(Semaphore::new(max_slots)),
+            job_cgroup_root,
         }))
     }
 
@@ -309,6 +332,7 @@ impl WorkerState {
         let entry = VerifiedJobToken {
             ticket_id: verified.ticket_id,
             workspace_hash: verified.workspace_hash,
+            expected_peak_mb: verified.expected_peak_mb,
             expires_at,
         };
         {
@@ -900,6 +924,19 @@ async fn start_job(
     #[cfg(unix)]
     cmd.process_group(0);
 
+    // With a delegated cgroup, the job gets its own capped leaf. The child moves itself
+    // in before `exec`, so nothing it starts escapes the cap.
+    let job_cgroup: Option<DelegatedJobCgroup> = state.job_cgroup_root.as_ref().and_then(|root| {
+        let cap = job_memory_cap_mb(tok.expected_peak_mb, state.config.job_memory_margin);
+        root.create_job(&job_id, cap)
+            .map_err(|err| warn!(error = %err, job_id = %job_id, "cannot create job cgroup"))
+            .ok()
+    });
+    #[cfg(target_os = "linux")]
+    if let Some(cg) = &job_cgroup {
+        enter_cgroup_before_exec(&mut cmd, &cg.procs_file());
+    }
+
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
@@ -916,6 +953,12 @@ async fn start_job(
 
     let pid = child.id().unwrap_or(0);
     handle.child_pid.store(pid, Ordering::SeqCst);
+    if let Some(cg) = &job_cgroup
+        && pid != 0
+    {
+        // Normally a no-op: the child already moved itself in before `exec`.
+        let _ = cg.add_pid(pid);
+    }
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -939,11 +982,23 @@ async fn start_job(
         let _ws_guard = ws_guard;
         let start = Instant::now();
         let uid = current_uid();
-        let cgroup = JobCgroup::try_create(
-            run_state.config.cgroup_path.as_deref(),
-            &run_handle.job_id,
-            pid,
-        );
+        let job_cgroup = job_cgroup;
+        // Without per-job cgroups, measure through a plain child cgroup when possible.
+        let measure_cgroup = if job_cgroup.is_none() {
+            JobCgroup::try_create(
+                run_state.config.cgroup_path.as_deref(),
+                &run_handle.job_id,
+                pid,
+            )
+        } else {
+            None
+        };
+        let cgroup_current_mb = || {
+            job_cgroup
+                .as_ref()
+                .and_then(|cg| cg.current_mb())
+                .or_else(|| measure_cgroup.as_ref().and_then(|cg| cg.current_mb()))
+        };
 
         let out_handle = Arc::clone(&run_handle);
         let out_task = tokio::spawn(async move {
@@ -975,7 +1030,7 @@ async fn start_job(
                     break status;
                 }
                 _ = mem_ticker.tick() => {
-                    let cg_mb = cgroup.as_ref().and_then(|cg| cg.current_mb()).unwrap_or(0);
+                    let cg_mb = cgroup_current_mb().unwrap_or(0);
                     let sampled_mb = sample_job_and_daemons_anon_mb(pid, uid, &kind_owned);
                     let mb = cg_mb.max(sampled_mb);
                     run_handle.live_mb.store(mb, Ordering::Relaxed);
@@ -991,9 +1046,23 @@ async fn start_job(
         let _ = err_task.await;
 
         let final_daemon_mb = sample_job_and_daemons_anon_mb(pid, uid, &kind_owned);
-        let cgroup_peak = cgroup.as_ref().and_then(|cg| cg.peak_mb()).unwrap_or(0);
+        let cgroup_peak = job_cgroup
+            .as_ref()
+            .and_then(|cg| cg.peak_mb())
+            .or_else(|| measure_cgroup.as_ref().and_then(|cg| cg.peak_mb()))
+            .unwrap_or(0);
         let sampled_peak = run_handle.peak_mb.load(Ordering::Relaxed);
-        let peak_mb = cgroup_peak.max(sampled_peak).max(final_daemon_mb);
+        let mut peak_mb = cgroup_peak.max(sampled_peak).max(final_daemon_mb);
+        let memory_cap_mb = job_cgroup.as_ref().and_then(|cg| cg.cap_mb());
+        let oom_killed = job_cgroup.as_ref().is_some_and(|cg| cg.oom_killed());
+        if oom_killed && let Some(cap) = memory_cap_mb {
+            // The job needed more than the cap; report at least the cap so the coordinator
+            // reserves more next time.
+            peak_mb = peak_mb.max(cap);
+        }
+        // Moves a daemon the job started out of the capped leaf and removes the leaf.
+        drop(job_cgroup);
+        drop(measure_cgroup);
         let seconds = start.elapsed().as_secs_f64();
         let code = match exit_status {
             Ok(s) => s.code().unwrap_or(137),
@@ -1013,6 +1082,8 @@ async fn start_job(
                 code,
                 seconds,
                 peak_mb,
+                oom_killed,
+                memory_cap_mb,
             })
             .await;
 
@@ -1030,6 +1101,7 @@ async fn start_job(
             code,
             seconds,
             peak_mb,
+            oom_killed,
             "job finished"
         );
 
@@ -1054,6 +1126,29 @@ async fn start_job(
         .header(header::CONTENT_TYPE, "application/x-ndjson")
         .body(Body::from_stream(stream))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// Make the spawned child write `0` (itself) into `procs_file` between `fork` and `exec`,
+/// so the job and everything it starts live in its cgroup from the first instruction.
+/// Failures are ignored here; the parent also moves the pid after `spawn`.
+#[cfg(target_os = "linux")]
+fn enter_cgroup_before_exec(cmd: &mut Command, procs_file: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(procs_file.as_os_str().as_bytes()) else {
+        return;
+    };
+    // SAFETY: the closure runs in the forked child and only calls `open`, `write` and
+    // `close`, which are async-signal-safe, on memory allocated before the fork.
+    unsafe {
+        cmd.pre_exec(move || {
+            let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+            if fd >= 0 {
+                let _ = libc::write(fd, b"0\n".as_ptr().cast(), 2);
+                libc::close(fd);
+            }
+            Ok(())
+        });
+    }
 }
 
 /// Environment variables of the worker process that jobs never inherit: relevo's own
@@ -1332,7 +1427,7 @@ mod tests {
     use super::*;
     use crate::config::{CoordinatorConfig, CoordinatorWorkerConfig, TenantConfig};
     use crate::coordinator::{CoordinatorState, start_server_with_state};
-    use crate::protocol::{JobKey, PlacementRequest, PlacementResponse};
+    use crate::protocol::{JobKey, PlacementRequest, PlacementResponse, TicketFinishRequest};
     use crate::security::hash_token;
     use crate::store::Store;
 
@@ -1479,6 +1574,183 @@ mod tests {
                 .unwrap_or(true)
         };
         assert!(finished, "cancelled job should terminate promptly");
+    }
+
+    /// Run one remote job through the worker API and return its stream events.
+    async fn run_remote_job(
+        http: &reqwest::Client,
+        coord: &str,
+        worker: &str,
+        tasks: &str,
+        script: &str,
+    ) -> (PlacementResponse, Vec<JobStreamEvent>) {
+        let place: PlacementResponse = http
+            .post(format!("{coord}/v1/placements"))
+            .bearer_auth("tenant-tok")
+            .json(&PlacementRequest {
+                kind: "default".to_string(),
+                key: JobKey {
+                    repo: "cgroup-test".to_string(),
+                    tasks: vec![tasks.to_string()],
+                },
+                dir: "/tmp/cgroup-test".to_string(),
+                client_worker: "client".to_string(),
+                args: vec![tasks.to_string()],
+                dir_size_bytes: Some(10),
+                where_override: Some("w1".to_string()),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let body = http
+            .post(format!("{worker}/v1/jobs"))
+            .bearer_auth(place.job_token.as_ref().unwrap())
+            .json(&JobStartRequest {
+                ticket_id: place.ticket.clone(),
+                workspace_hash: place.workspace_hash.clone(),
+                kind: "default".to_string(),
+                command: vec!["sh".to_string(), "-c".to_string(), script.to_string()],
+                env: HashMap::new(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let events = body
+            .lines()
+            .filter_map(|l| serde_json::from_str::<JobStreamEvent>(l).ok())
+            .collect();
+        (place, events)
+    }
+
+    /// Needs a delegated cgroup v2 subtree with the memory controller, so it is ignored by
+    /// default. Run it alone, in its own process, for example:
+    /// `systemd-run --user --scope -p Delegate=yes target/debug/deps/relevo-<hash>
+    ///   --ignored --exact worker::tests::delegated_job_cgroup_caps_memory_and_reports_oom`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a delegated cgroup (systemd-run --user --scope -p Delegate=yes)"]
+    async fn delegated_job_cgroup_caps_memory_and_reports_oom() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut coord_cfg = CoordinatorConfig::default();
+        coord_cfg.kinds.get_mut("default").unwrap().default_peak_mb = 100;
+        coord_cfg.tenants.push(TenantConfig {
+            name: "t1".to_string(),
+            token_hash: hash_token("tenant-tok"),
+            client_token_hashes: Vec::new(),
+            clients: Vec::new(),
+            client_uid: None,
+        });
+        coord_cfg.workers.push(CoordinatorWorkerConfig {
+            name: "w1".to_string(),
+            tenant: "t1".to_string(),
+            token_hash: hash_token("worker-tok"),
+            speed: 1.0,
+            max_jobs: 2,
+            priority: 10,
+            last_resort: false,
+            kinds: Vec::new(),
+            max_job_mb: None,
+            machine: None,
+            url: None,
+            client_url: None,
+        });
+        let c_state = CoordinatorState::new(coord_cfg, Store::open_in_memory().unwrap()).unwrap();
+        let (c_addr, _) = start_server_with_state(c_state, "127.0.0.1:0")
+            .await
+            .unwrap();
+        let coord = format!("http://{c_addr}");
+        let (w_addr, w_state, _) = start_server(WorkerConfig {
+            name: "w1".to_string(),
+            tenant: "t1".to_string(),
+            coordinator_url: coord.clone(),
+            token: "worker-tok".to_string(),
+            bind: "127.0.0.1:0".to_string(),
+            data_dir: tmp.path().join("wdata"),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let worker = format!("http://{w_addr}");
+        w_state.send_heartbeat(&worker).await.unwrap();
+        let root = w_state
+            .job_cgroup_root
+            .clone()
+            .expect("per-job cgroups did not set up; is this cgroup delegated?");
+        let own_cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+        assert!(own_cgroup.trim_end().ends_with("/worker"), "{own_cgroup}");
+
+        let http = reqwest::Client::new();
+        let exit_of = |events: &[JobStreamEvent]| {
+            events
+                .iter()
+                .find_map(|e| match e {
+                    JobStreamEvent::Exit {
+                        code,
+                        peak_mb,
+                        oom_killed,
+                        memory_cap_mb,
+                        ..
+                    } => Some((*code, *peak_mb, *oom_killed, *memory_cap_mb)),
+                    _ => None,
+                })
+                .expect("no exit event")
+        };
+
+        // A small job runs under a 125 MB cap (100 MB reserved, 25% margin) and its leaf
+        // is gone afterwards.
+        let (_, events) = run_remote_job(&http, &coord, &worker, "small", "echo ok").await;
+        let (code, _, oom, cap) = exit_of(&events);
+        assert_eq!((code, oom, cap), (0, false, Some(125)));
+        let job_id = events
+            .iter()
+            .find_map(|e| match e {
+                JobStreamEvent::Started { job_id } => Some(job_id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!root.path().join(format!("job-{job_id}")).exists());
+
+        // A job that needs 400 MB is OOM-killed at the cap and reports at least the cap.
+        let (place, events) = run_remote_job(
+            &http,
+            &coord,
+            &worker,
+            "hog",
+            "head -c 400000000 /dev/zero | tail > /dev/null",
+        )
+        .await;
+        let (code, peak, oom, cap) = exit_of(&events);
+        assert!(oom, "expected an OOM kill, got code={code} peak={peak}");
+        assert_ne!(code, 0);
+        assert_eq!(cap, Some(125));
+        assert!(peak >= 125, "peak {peak}");
+
+        // Finishing the ticket with the OOM flag makes the next placement reserve more.
+        let r = http
+            .delete(format!("{coord}/v1/tickets/{}", place.ticket))
+            .bearer_auth("tenant-tok")
+            .json(&TicketFinishRequest {
+                exit: code,
+                seconds: 1.0,
+                peak_mb: peak,
+                upload_seconds: None,
+                oom_killed: true,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+        let (next, _) = run_remote_job(&http, &coord, &worker, "hog", "true").await;
+        assert!(
+            next.expected_peak_mb > 125,
+            "next reservation {} should exceed the old cap",
+            next.expected_peak_mb
+        );
     }
 
     #[tokio::test]

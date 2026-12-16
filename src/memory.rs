@@ -261,23 +261,32 @@ fn read_cgroup_memory_mb(_configured_path: Option<&Path>) -> Option<(u64, u64)> 
     None
 }
 
+/// The worker's own cgroup v2 directory with memory accounting. Once per-job cgroups are
+/// set up the process lives in the `worker` leaf, so this answers the delegated root
+/// (the service's cgroup), which is the one whose limits and usage matter.
 #[cfg(target_os = "linux")]
 fn detect_self_cgroup_v2_dir() -> Option<PathBuf> {
-    let raw = fs::read_to_string("/proc/self/cgroup").ok()?;
-    for line in raw.lines() {
-        if let Some(rel) = line.strip_prefix("0::") {
-            let rel = rel.trim().trim_start_matches('/');
-            let dir = if rel.is_empty() {
-                PathBuf::from("/sys/fs/cgroup")
-            } else {
-                PathBuf::from("/sys/fs/cgroup").join(rel)
-            };
-            if dir.join("memory.current").exists() {
-                return Some(dir);
-            }
-        }
+    if let Some(Ok(root)) = JOB_CGROUP_ROOT.get()
+        && root.root.join("memory.current").exists()
+    {
+        return Some(root.root.clone());
     }
-    None
+    let dir = self_cgroup_v2_path()?;
+    dir.join("memory.current").exists().then_some(dir)
+}
+
+/// The cgroup v2 directory this process belongs to, from `/proc/self/cgroup`.
+#[cfg(target_os = "linux")]
+fn self_cgroup_v2_path() -> Option<PathBuf> {
+    let raw = fs::read_to_string("/proc/self/cgroup").ok()?;
+    raw.lines().find_map(|line| {
+        let rel = line.strip_prefix("0::")?.trim().trim_start_matches('/');
+        Some(if rel.is_empty() {
+            PathBuf::from("/sys/fs/cgroup")
+        } else {
+            PathBuf::from("/sys/fs/cgroup").join(rel)
+        })
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -605,8 +614,9 @@ fn read_proc_anon_kb(pid: u32) -> u64 {
     rss_anon.or(vm_rss).unwrap_or(0)
 }
 
-/// Optional per-job cgroup v2 guard. Created only when the worker has write permissions
-/// to create a child cgroup; otherwise returns `None` and the worker falls back to sampling.
+/// Measurement-only per-job cgroup v2, used when per-job cgroups are not delegated. Created
+/// only when the worker may create a child cgroup; otherwise returns `None` and the worker
+/// falls back to sampling.
 pub struct JobCgroup {
     path: PathBuf,
 }
@@ -632,20 +642,266 @@ impl JobCgroup {
     }
 
     pub fn current_mb(&self) -> Option<u64> {
-        let raw = fs::read_to_string(self.path.join("memory.current")).ok()?;
-        let bytes = raw.trim().parse::<u64>().ok()?;
-        Some(bytes.div_ceil(1024 * 1024))
+        read_cgroup_file_mb(&self.path, "memory.current")
     }
 
     pub fn peak_mb(&self) -> Option<u64> {
-        let raw = fs::read_to_string(self.path.join("memory.peak")).ok()?;
-        let bytes = raw.trim().parse::<u64>().ok()?;
-        Some(bytes.div_ceil(1024 * 1024))
+        read_cgroup_file_mb(&self.path, "memory.peak")
     }
 }
 
 impl Drop for JobCgroup {
     fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.path);
+    }
+}
+
+const MB: u64 = 1024 * 1024;
+
+fn read_cgroup_file_mb(dir: &Path, file: &str) -> Option<u64> {
+    let raw = fs::read_to_string(dir.join(file)).ok()?;
+    let bytes = raw.trim().parse::<u64>().ok()?;
+    Some(bytes.div_ceil(MB))
+}
+
+/// Move `pid` into the cgroup at `dir`. One `write` per pid, as cgroupfs requires.
+fn write_cgroup_pid(dir: &Path, pid: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("cgroup.procs"))?;
+    f.write_all(format!("{pid}\n").as_bytes())
+}
+
+fn read_cgroup_pids(dir: &Path) -> Vec<u32> {
+    fs::read_to_string(dir.join("cgroup.procs"))
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect()
+}
+
+/// Memory cap for a job that reserved `reserved_mb`: the reservation plus `margin`
+/// (a fraction, such as 0.25). `None` when nothing was reserved.
+pub fn job_memory_cap_mb(reserved_mb: u64, margin: f64) -> Option<u64> {
+    if reserved_mb == 0 {
+        return None;
+    }
+    let margin = if margin.is_finite() {
+        margin.max(0.0)
+    } else {
+        0.25
+    };
+    Some(((reserved_mb as f64) * (1.0 + margin)).ceil() as u64)
+}
+
+/// Whether `memory.events` records an OOM kill (`oom_kill` or `oom_group_kill` above 0).
+pub fn memory_events_record_oom_kill(raw: &str) -> bool {
+    raw.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        matches!(
+            (parts.next(), parts.next().and_then(|v| v.parse::<u64>().ok())),
+            (Some("oom_kill" | "oom_group_kill"), Some(n)) if n > 0
+        )
+    })
+}
+
+/// Per-process result of setting up per-job cgroups; set up at most once because the
+/// layout moves the whole process.
+static JOB_CGROUP_ROOT: std::sync::OnceLock<Result<JobCgroupRoot, String>> =
+    std::sync::OnceLock::new();
+
+/// Per-job memory cgroups under a delegated cgroup v2 subtree (systemd `Delegate=yes`).
+///
+/// Layout under the worker's own cgroup `<own>`:
+/// - `<own>/worker`: the worker process, since cgroup v2 allows no processes in a
+///   cgroup whose children have controllers enabled;
+/// - `<own>/job-<id>`: one leaf per running job, with `memory.max`, `memory.high` and
+///   `memory.oom.group = 1`;
+/// - `<own>/daemons`: build daemons a job leaves behind, moved out of the job leaf when
+///   the job ends so they are never killed by, or counted against, a later job's cap.
+#[derive(Debug, Clone)]
+pub struct JobCgroupRoot {
+    root: PathBuf,
+}
+
+impl JobCgroupRoot {
+    /// Set up the layout in this process's own cgroup, once per process. Fails (and
+    /// changes nothing) when the cgroup is not delegated to this user or lacks the
+    /// memory controller.
+    pub fn setup() -> Result<Self, String> {
+        JOB_CGROUP_ROOT
+            .get_or_init(|| {
+                #[cfg(target_os = "linux")]
+                {
+                    let own = self_cgroup_v2_path().ok_or_else(|| {
+                        "this process is not in a cgroup v2 hierarchy".to_string()
+                    })?;
+                    Self::setup_at(&own, std::process::id())
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Err("per-job cgroups need Linux cgroup v2".to_string())
+                }
+            })
+            .clone()
+    }
+
+    /// Lay out `own` for per-job cgroups, moving `self_pid` (and anything else in `own`)
+    /// into the `worker` leaf.
+    pub fn setup_at(own: &Path, self_pid: u32) -> Result<Self, String> {
+        let controllers = fs::read_to_string(own.join("cgroup.controllers"))
+            .map_err(|e| format!("cannot read {}/cgroup.controllers: {e}", own.display()))?;
+        if !controllers.split_whitespace().any(|c| c == "memory") {
+            return Err(format!(
+                "the memory controller is not available in {}",
+                own.display()
+            ));
+        }
+        let worker_leaf = own.join("worker");
+        match fs::create_dir(&worker_leaf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(format!(
+                    "cannot create {} ({e}); is the cgroup delegated to this user?",
+                    worker_leaf.display()
+                ));
+            }
+        }
+        let mut pids = read_cgroup_pids(own);
+        if !pids.contains(&self_pid) {
+            pids.push(self_pid);
+        }
+        for pid in pids {
+            if let Err(e) = write_cgroup_pid(&worker_leaf, pid)
+                && pid == self_pid
+            {
+                let _ = fs::remove_dir(&worker_leaf);
+                return Err(format!(
+                    "cannot move the worker into {}: {e}",
+                    worker_leaf.display()
+                ));
+            }
+        }
+        let subtree = fs::read_to_string(own.join("cgroup.subtree_control")).unwrap_or_default();
+        if !subtree.split_whitespace().any(|c| c == "memory")
+            && let Err(e) = fs::write(own.join("cgroup.subtree_control"), "+memory")
+        {
+            // Leave the process where it started so nothing else sees the half-done layout.
+            let _ = write_cgroup_pid(own, self_pid);
+            return Err(format!(
+                "cannot enable the memory controller for children of {}: {e}",
+                own.display()
+            ));
+        }
+        let _ = fs::create_dir(own.join("daemons"));
+        let root = Self {
+            root: own.to_path_buf(),
+        };
+        root.remove_stale_jobs();
+        Ok(root)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.root
+    }
+
+    /// Remove job leaves an earlier run of the worker left behind.
+    fn remove_stale_jobs(&self) {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return;
+        };
+        for ent in entries.flatten() {
+            if ent.file_name().to_string_lossy().starts_with("job-") {
+                drop(DelegatedJobCgroup {
+                    path: ent.path(),
+                    daemons: self.root.join("daemons"),
+                    cap_mb: None,
+                });
+            }
+        }
+    }
+
+    /// Create the leaf for one job, capped at `cap_mb` when given.
+    pub fn create_job(
+        &self,
+        job_id: &str,
+        cap_mb: Option<u64>,
+    ) -> std::io::Result<DelegatedJobCgroup> {
+        let path = self.root.join(format!("job-{job_id}"));
+        fs::create_dir(&path)?;
+        let cg = DelegatedJobCgroup {
+            path,
+            daemons: self.root.join("daemons"),
+            cap_mb,
+        };
+        if let Some(cap) = cap_mb {
+            let max_bytes = cap.saturating_mul(MB);
+            // Throttle and reclaim a little before the hard cap.
+            let high_bytes = max_bytes - max_bytes / 20;
+            fs::write(cg.path.join("memory.max"), max_bytes.to_string())?;
+            fs::write(cg.path.join("memory.high"), high_bytes.to_string())?;
+        }
+        // An OOM kill takes the whole job down instead of leaving a half-dead build.
+        fs::write(cg.path.join("memory.oom.group"), "1")?;
+        Ok(cg)
+    }
+}
+
+/// One job's leaf under a [`JobCgroupRoot`]. Dropping it moves any process still inside
+/// (a build daemon the job started) to `<own>/daemons` and removes the leaf.
+pub struct DelegatedJobCgroup {
+    path: PathBuf,
+    daemons: PathBuf,
+    cap_mb: Option<u64>,
+}
+
+impl DelegatedJobCgroup {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn cap_mb(&self) -> Option<u64> {
+        self.cap_mb
+    }
+
+    /// The `cgroup.procs` file a child writes `0` to, to move itself in before `exec`.
+    pub fn procs_file(&self) -> PathBuf {
+        self.path.join("cgroup.procs")
+    }
+
+    pub fn add_pid(&self, pid: u32) -> std::io::Result<()> {
+        write_cgroup_pid(&self.path, pid)
+    }
+
+    pub fn current_mb(&self) -> Option<u64> {
+        read_cgroup_file_mb(&self.path, "memory.current")
+    }
+
+    pub fn peak_mb(&self) -> Option<u64> {
+        read_cgroup_file_mb(&self.path, "memory.peak")
+    }
+
+    /// Whether the kernel OOM-killed anything in this job's cgroup.
+    pub fn oom_killed(&self) -> bool {
+        fs::read_to_string(self.path.join("memory.events"))
+            .map(|raw| memory_events_record_oom_kill(&raw))
+            .unwrap_or(false)
+    }
+}
+
+impl Drop for DelegatedJobCgroup {
+    fn drop(&mut self) {
+        for _ in 0..3 {
+            let pids = read_cgroup_pids(&self.path);
+            if pids.is_empty() {
+                break;
+            }
+            for pid in pids {
+                let _ = write_cgroup_pid(&self.daemons, pid);
+            }
+        }
         let _ = fs::remove_dir(&self.path);
     }
 }
@@ -720,6 +976,90 @@ pub fn free_disk_bytes(_path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_cap_adds_the_margin_and_memory_events_report_oom_kills() {
+        assert_eq!(job_memory_cap_mb(0, 0.25), None);
+        assert_eq!(job_memory_cap_mb(7000, 0.25), Some(8750));
+        assert_eq!(job_memory_cap_mb(1001, 0.1), Some(1102));
+        assert_eq!(job_memory_cap_mb(1000, -1.0), Some(1000));
+        assert_eq!(job_memory_cap_mb(1000, f64::NAN), Some(1250));
+
+        assert!(!memory_events_record_oom_kill(
+            "low 0\nhigh 12\nmax 3\noom 0\noom_kill 0\noom_group_kill 0\n"
+        ));
+        assert!(memory_events_record_oom_kill(
+            "low 0\nhigh 12\nmax 3\noom 1\noom_kill 2\noom_group_kill 0\n"
+        ));
+        assert!(memory_events_record_oom_kill(
+            "oom_kill 0\noom_group_kill 1\n"
+        ));
+    }
+
+    /// A plain directory standing in for a delegated cgroup: checks which files the layout
+    /// writes, not kernel behavior (`delegated_job_cgroup_caps_memory_and_reports_oom`
+    /// in the worker tests covers that on a real delegated cgroup).
+    #[test]
+    fn job_cgroup_layout_writes_caps_and_moves_leftovers_to_daemons() {
+        let own = tempfile::tempdir().unwrap();
+        let own = own.path();
+        fs::write(own.join("cgroup.controllers"), "cpu pids\n").unwrap();
+        fs::write(own.join("cgroup.procs"), "4242\n").unwrap();
+        fs::write(own.join("cgroup.subtree_control"), "").unwrap();
+        let err = JobCgroupRoot::setup_at(own, 4242).unwrap_err();
+        assert!(err.contains("memory controller"), "{err}");
+        assert!(!own.join("worker").exists());
+
+        fs::write(own.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        fs::create_dir(own.join("worker")).unwrap();
+        fs::write(own.join("worker/cgroup.procs"), "").unwrap();
+        let root = JobCgroupRoot::setup_at(own, 4242).unwrap();
+        assert_eq!(
+            fs::read_to_string(own.join("worker/cgroup.procs")).unwrap(),
+            "4242\n"
+        );
+        assert_eq!(
+            fs::read_to_string(own.join("cgroup.subtree_control")).unwrap(),
+            "+memory"
+        );
+        assert!(own.join("daemons").is_dir());
+
+        let job = root.create_job("abc", Some(1000)).unwrap();
+        let leaf = own.join("job-abc");
+        assert_eq!(job.path(), leaf.as_path());
+        assert_eq!(job.cap_mb(), Some(1000));
+        let max: u64 = fs::read_to_string(leaf.join("memory.max"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let high: u64 = fs::read_to_string(leaf.join("memory.high"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(max, 1000 * 1024 * 1024);
+        assert!(high < max && high >= max * 9 / 10);
+        assert_eq!(
+            fs::read_to_string(leaf.join("memory.oom.group")).unwrap(),
+            "1"
+        );
+        assert_eq!(job.procs_file(), leaf.join("cgroup.procs"));
+
+        // A daemon left in the leaf moves to `daemons` when the job ends.
+        fs::write(leaf.join("cgroup.procs"), "777\n").unwrap();
+        fs::write(own.join("daemons/cgroup.procs"), "").unwrap();
+        fs::write(leaf.join("memory.events"), "oom_kill 1\n").unwrap();
+        assert!(job.oom_killed());
+        drop(job);
+        assert_eq!(
+            fs::read_to_string(own.join("daemons/cgroup.procs")).unwrap(),
+            "777\n"
+        );
+
+        // Without a reservation there is no cap, only the OOM grouping.
+        let uncapped = root.create_job("def", None).unwrap();
+        assert!(!own.join("job-def/memory.max").exists());
+        assert_eq!(uncapped.cap_mb(), None);
+    }
 
     #[test]
     fn machine_memory_and_self_process_sampling_work() {

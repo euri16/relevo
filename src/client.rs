@@ -69,6 +69,53 @@ pub struct TestOptions {
     pub command: Vec<String>,
 }
 
+/// How a remote job ended, from its `exit` stream event.
+#[derive(Debug, Clone, Copy)]
+struct JobExit {
+    code: i32,
+    seconds: f64,
+    peak_mb: u64,
+    oom_killed: bool,
+    memory_cap_mb: Option<u64>,
+}
+
+impl JobExit {
+    /// A job that ended without an exit event (cancelled, interrupted or lost).
+    fn interrupted(code: i32) -> Self {
+        Self {
+            code,
+            seconds: 0.0,
+            peak_mb: 0,
+            oom_killed: false,
+            memory_cap_mb: None,
+        }
+    }
+
+    fn finish_request(&self, upload_seconds: Option<f64>) -> TicketFinishRequest {
+        TicketFinishRequest {
+            exit: self.code,
+            seconds: self.seconds,
+            peak_mb: self.peak_mb,
+            upload_seconds,
+            oom_killed: self.oom_killed,
+        }
+    }
+
+    /// The line printed when the worker killed the job at its memory cap.
+    fn oom_note(&self) -> Option<String> {
+        if !self.oom_killed {
+            return None;
+        }
+        let cap = self
+            .memory_cap_mb
+            .map(|mb| format!(" of {mb} MB"))
+            .unwrap_or_default();
+        Some(format!(
+            "[relevo] the worker killed the job at its memory cap{cap}; relevo will reserve more memory for it next time"
+        ))
+    }
+}
+
 fn build_http_client(cfg: &ClientConfig) -> Result<reqwest::Client> {
     tls::build_http_client(cfg.connect_timeout_secs, None, cfg.tls_ca_cert.as_deref())
 }
@@ -685,6 +732,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 seconds,
                 peak_mb,
                 upload_seconds: Some(0.0),
+                oom_killed: false,
             },
         )
         .await;
@@ -921,7 +969,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
 
     let mut started_job_id: Option<String> = None;
     let mut last_seq: u64 = 0;
-    let mut exit_info: Option<(i32, f64, u64)> = None;
+    let mut exit_info: Option<JobExit> = None;
 
     let stream_outcome = consume_job_stream(
         start_resp,
@@ -1040,17 +1088,13 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
 
     renewer.abort();
 
-    let (code, seconds, peak_mb) = exit_info.unwrap_or((1, 0.0, 0));
+    let exit = exit_info.unwrap_or(JobExit::interrupted(1));
+    let code = exit.code;
     let _ = finish_ticket(
         &http,
         cfg,
         &placement.ticket,
-        TicketFinishRequest {
-            exit: code,
-            seconds,
-            peak_mb,
-            upload_seconds,
-        },
+        exit.finish_request(upload_seconds),
     )
     .await;
 
@@ -1074,7 +1118,7 @@ async fn consume_job_stream(
     resp: reqwest::Response,
     job_id_out: &mut Option<String>,
     last_seq: &mut u64,
-    exit_info: &mut Option<(i32, f64, u64)>,
+    exit_info: &mut Option<JobExit>,
     http: &reqwest::Client,
     worker_url: &str,
     job_token: &str,
@@ -1107,7 +1151,7 @@ async fn consume_job_stream(
                     let del_url = format!("{}/v1/jobs/{}", worker_url.trim_end_matches('/'), jid);
                     let _ = http.delete(del_url).bearer_auth(job_token).timeout(Duration::from_secs(5)).send().await;
                 }
-                *exit_info = Some((130, 0.0, 0));
+                *exit_info = Some(JobExit::interrupted(130));
                 return Ok(());
             }
             _ = term_fut => {
@@ -1115,7 +1159,7 @@ async fn consume_job_stream(
                     let del_url = format!("{}/v1/jobs/{}", worker_url.trim_end_matches('/'), jid);
                     let _ = http.delete(del_url).bearer_auth(job_token).timeout(Duration::from_secs(5)).send().await;
                 }
-                *exit_info = Some((143, 0.0, 0));
+                *exit_info = Some(JobExit::interrupted(143));
                 return Ok(());
             }
             timed = tokio::time::timeout(idle_timeout, stream.next()) => {
@@ -1176,7 +1220,7 @@ fn handle_stream_event(
     ev: JobStreamEvent,
     job_id_out: &mut Option<String>,
     last_seq: &mut u64,
-    exit_info: &mut Option<(i32, f64, u64)>,
+    exit_info: &mut Option<JobExit>,
     log_path: Option<&Path>,
     suppress_raw_stdio: bool,
 ) -> Result<()> {
@@ -1225,9 +1269,26 @@ fn handle_stream_event(
             code,
             seconds,
             peak_mb,
+            oom_killed,
+            memory_cap_mb,
         } => {
             *last_seq = seq;
-            *exit_info = Some((code, seconds, peak_mb));
+            let exit = JobExit {
+                code,
+                seconds,
+                peak_mb,
+                oom_killed,
+                memory_cap_mb,
+            };
+            if let Some(note) = exit.oom_note() {
+                if let Some(lp) = log_path {
+                    append_log_bytes(lp, format!("{note}\n").as_bytes());
+                }
+                if !suppress_raw_stdio {
+                    eprintln!("{note}");
+                }
+            }
+            *exit_info = Some(exit);
         }
         JobStreamEvent::Error { message } => {
             if let Some(lp) = log_path {
@@ -1635,6 +1696,7 @@ async fn execute_one_shard(
                 seconds,
                 peak_mb,
                 upload_seconds: Some(0.0),
+                oom_killed: false,
             },
         )
         .await;
@@ -1724,7 +1786,7 @@ async fn execute_one_shard(
         }
     };
 
-    let mut exit_info: Option<(i32, f64, u64)> = None;
+    let mut exit_info: Option<JobExit> = None;
     let mut stream = start_resp.bytes_stream();
     let mut pending = Vec::new();
     while let Some(Ok(chunk)) = stream.next().await {
@@ -1758,9 +1820,21 @@ async fn execute_one_shard(
                         code,
                         seconds,
                         peak_mb,
+                        oom_killed,
+                        memory_cap_mb,
                         ..
                     } => {
-                        exit_info = Some((code, seconds, peak_mb));
+                        let exit = JobExit {
+                            code,
+                            seconds,
+                            peak_mb,
+                            oom_killed,
+                            memory_cap_mb,
+                        };
+                        if let Some(note) = exit.oom_note() {
+                            eprintln!("{prefix}{note}");
+                        }
+                        exit_info = Some(exit);
                     }
                     _ => {}
                 }
@@ -1783,17 +1857,13 @@ async fn execute_one_shard(
     }
 
     renewer.abort();
-    let (code, seconds, peak_mb) = exit_info.unwrap_or((1, 0.0, 0));
+    let exit = exit_info.unwrap_or(JobExit::interrupted(1));
+    let code = exit.code;
     let _ = finish_ticket(
         &http,
         &cfg,
         &placement.ticket,
-        TicketFinishRequest {
-            exit: code,
-            seconds,
-            peak_mb,
-            upload_seconds: upload_secs,
-        },
+        exit.finish_request(upload_secs),
     )
     .await;
 
@@ -2013,6 +2083,7 @@ pub async fn ticket_finish_once(
             seconds,
             peak_mb,
             upload_seconds: Some(0.0),
+            oom_killed: false,
         })
         .send()
         .await

@@ -1226,12 +1226,19 @@ async fn finish_ticket(
             if !found && removed.is_none() {
                 return Err(StatusCode::NOT_FOUND);
             }
+            if req.oom_killed && (found || removed.is_some()) {
+                state
+                    .store
+                    .record_oom_kill(&id, &tenant_cfg.name, req.peak_mb, now)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            }
             info!(
                 ticket = %id,
                 tenant = %tenant_cfg.name,
                 exit = req.exit,
                 seconds = req.seconds,
                 peak_mb = req.peak_mb,
+                oom_killed = req.oom_killed,
                 "ticket finished"
             );
         }
