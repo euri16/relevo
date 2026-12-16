@@ -160,6 +160,42 @@ pub fn generate_random_token() -> String {
     blake3::hash(&bytes).to_hex().to_string()
 }
 
+/// Create `dir` and its parents (mode 0700), or check the one there: it must be a
+/// directory, not a link, owned by this user. One whose mode gives others any access is
+/// set to 0700, and the answer is `true`. An error says why `dir` cannot be used.
+#[cfg(unix)]
+pub fn private_dir(dir: &Path) -> Result<bool, String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("cannot create it ({e})"))?;
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("cannot read it ({e})"))?;
+    if !meta.file_type().is_dir() {
+        return Err("it is not a directory".to_string());
+    }
+    let uid = current_uid();
+    if meta.uid() != uid {
+        return Err(format!(
+            "it belongs to uid {}, not to you (uid {uid})",
+            meta.uid()
+        ));
+    }
+    if meta.mode() & 0o077 == 0 {
+        return Ok(false);
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("it cannot be made private ({e})"))?;
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+pub fn private_dir(dir: &Path) -> Result<bool, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create it ({e})"))?;
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +253,30 @@ mod tests {
         std::fs::write(&file, "hi").unwrap();
         let err = verify_dir_ownership(&file, uid).unwrap_err();
         assert!(matches!(err, SecurityError::NotADirectory(_)));
+    }
+
+    /// A private directory is created with mode 0700, one that gives others any access is
+    /// set to 0700, and one that is a link or not this user's is refused.
+    #[cfg(unix)]
+    #[test]
+    fn private_directories_are_this_users_and_mode_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state/turns");
+        assert_eq!(private_dir(&dir), Ok(false));
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        for wide in [0o755, 0o777] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(wide)).unwrap();
+            assert_eq!(private_dir(&dir), Ok(true));
+            assert_eq!(mode(&dir), 0o700);
+        }
+        if current_uid() != 0 {
+            let refused = private_dir(Path::new("/")).unwrap_err();
+            assert!(refused.contains("belongs to uid 0"), "{refused}");
+        }
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert_eq!(private_dir(&link), Err("it is not a directory".to_string()));
     }
 }

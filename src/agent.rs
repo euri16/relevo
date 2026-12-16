@@ -399,8 +399,11 @@ pub fn format_explain_text(p: &PlacementRecord) -> String {
         p.expected_peak_mb
     ));
     s.push_str(&format!("Reason: {}\n", p.reason));
+    if let Some(admission) = &p.admission {
+        s.push_str(&format!("Admission: {admission}\n"));
+    }
     s.push_str(&format!(
-        "Outcome: status={} exit={} actual_secs={} actual_peak_mb={}\n",
+        "Outcome: status={} exit={} actual_secs={} actual_peak_mb={}{}\n",
         p.status,
         p.exit_code
             .map(|c| c.to_string())
@@ -410,7 +413,14 @@ pub fn format_explain_text(p: &PlacementRecord) -> String {
             .unwrap_or_else(|| "-".to_string()),
         p.actual_peak_mb
             .map(|m| m.to_string())
-            .unwrap_or_else(|| "-".to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        if p.cap_killed {
+            " (killed at its memory cap)"
+        } else if p.oom_killed {
+            " (OOM-killed by a memory limit above its cap or the machine running out)"
+        } else {
+            ""
+        }
     ));
     s.push_str("Candidates:\n");
     if p.candidates.is_empty() {
@@ -533,6 +543,7 @@ pub async fn admin_mutate_tenant_key(
     cfg: &ClientConfig,
     tenant: &str,
     token_hash: &str,
+    client_worker: Option<&str>,
     revoke: bool,
 ) -> Result<serde_json::Value> {
     let tok = require_admin_token(cfg)?;
@@ -552,6 +563,7 @@ pub async fn admin_mutate_tenant_key(
         .timeout(Duration::from_secs(cfg.request_timeout_secs.max(1)))
         .json(&AdminTenantKeyRequest {
             token_hash: token_hash.to_string(),
+            client_worker: client_worker.map(str::to_string),
         })
         .send()
         .await

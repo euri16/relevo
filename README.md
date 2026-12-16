@@ -60,7 +60,7 @@ finish(w) = wait(w) + upload(w) + duration(w) * contention(w)
 ```mermaid
 flowchart TD
     Start["POST /v1/placements"] --> CheckLocal{"local_only pattern,<br/>RELEVO_WHERE=local,<br/>or no other healthy worker?"}
-    CheckLocal -- Yes --> Local["Run on client_worker"]
+    CheckLocal -- Yes --> Local["Run on client_worker<br/>(client takes its turn via<br/>POST /v1/tickets/{id}/admit)"]
     CheckLocal -- No --> Filter["Filter by healthy, kinds,<br/>max_job_mb, and total capacity"]
     Filter --> Policy{"Coordinator policy"}
 
@@ -76,9 +76,9 @@ flowchart TD
     Tier1 --> Admit
     Tier2 --> Admit
     Admit -- No --> Done["Issue ticket + job_token"]
-    Admit -- Yes --> Hook["POST /v1/admit -> hook acquire"]
+    Admit -- Yes --> Hook["Reserve, release the placement lock,<br/>POST /v1/admit -> hook acquire"]
     Hook -- Admitted --> Done
-    Hook -- Rejected/Timeout --> Next["Try next ranked worker<br/>or fall back to local"]
+    Hook -- Rejected/Timeout --> Next["Leave that worker out and evaluate again,<br/>or fall back to local"]
 ```
 
 ## Sync, streaming and fetch lifecycle
@@ -110,6 +110,8 @@ sequenceDiagram
 ```
 
 If any step fails before the `started` event arrives from the worker, the client cancels the ticket and runs the command locally.
+
+A failed fetch fails the run with exit `74` (or the command's own code when it failed). One common cause: an output directory, such as `build/`, that is a symlink `follow_links` does not allow. The fetch never writes through such a link, so it stops there and a remote run exits `74` even when the command succeeded. Add the directory it points into to `follow_links` (or `RELEVO_FOLLOW_LINKS`), or stop symlinking it. A directory link `follow_links` allows but that points where you cannot write stops the fetch the same way.
 
 ## Build
 
@@ -145,7 +147,7 @@ Copy [examples/coordinator.toml](examples/coordinator.toml), fill in the three `
 relevo coordinator --config coordinator.toml
 ```
 
-Check health (no token required):
+Check health (no token required; the answer carries only aggregate worker counts):
 
 ```sh
 curl http://127.0.0.1:7420/health
@@ -218,6 +220,8 @@ Useful Gradle controls:
 - `RELEVO_DISABLE=1` bypasses `relevo.gradle` completely.
 - `RELEVO_BIN=/path/to/relevo` sets the binary path if `relevo` is not on `PATH`.
 - Tasks matching `local_only` (`install*`, `uninstall*`, `connected*`, `device*`, `run`, `bootRun`) always stay local.
+- A task that runs `gradlew` builds under its own build's memory turn instead of waiting for a second one: `Exec` tasks of a local build (and of its included builds and `buildSrc`) get `RELEVO_ACTIVE=1`, and `relevo place` recognises a build started from a process inside one that holds a turn.
+- Other init scripts that take a memory turn of their own read the system property `relevo.turn`: `held` when relevo holds the build's turn on this machine, `remote` when the build runs on a worker, unset otherwise.
 - Optional wrapper: `relevo gradlew-wrapper > ~/bin/gradlew-relevo && chmod +x ~/bin/gradlew-relevo` skips the ~1-2 s local Gradle JVM startup before routing remote builds through `relevo run`.
 
 Full lifecycle notes are in [docs/design.md](docs/design.md) and [docs/design-v2.md](docs/design-v2.md).
@@ -263,7 +267,7 @@ relevo run --kind kotlin --fetch "build/**" -- kotlinc src -include-runtime -d b
 relevo run --kind cargo --fetch "target/release/**" -- cargo build --release
 ```
 
-Define custom `[kinds.<name>]` sections in `coordinator.toml` and `client.toml` to configure `default_peak_mb`, `excludes`, `fetch` globs and `local_only` patterns per toolchain.
+Define custom `[kinds.<name>]` sections in `coordinator.toml` and `client.toml` to configure `default_peak_mb`, `excludes`, `fetch` globs and `local_only` patterns per toolchain. In `client.toml`, `rerun_after_cap_kill = true` lets a job of that kind run again on your machine when a worker kills it at its memory cap; set it only for commands that are safe to run twice (the built-in `gradle` kind has it on).
 
 ## Using relevo with coding agents
 
@@ -297,9 +301,12 @@ While waiting for a busy worker slot or a detached build, non-JSON `relevo run` 
 | `65` | Authentication or authorization failure (bad token, or client key used on admin API) |
 | `66` | Requested run ID or placement ticket not found |
 | `69` | Coordinator unavailable when local fallback does not apply |
+| `74` | The command succeeded but fetching its outputs failed (a failed command keeps its own code) |
 | `124` | `relevo wait --timeout` expired while the build is still running |
-| `130` | Cancelled by `SIGINT` |
+| `130` | Cancelled by `SIGINT` (Ctrl-C) |
 | `143` | Cancelled by `SIGTERM` or `relevo cancel` |
+
+`relevo run`, `relevo test` and `relevo place` stop on Ctrl-C or SIGTERM in any phase: a memory turn wait or an upload cancels its ticket, a remote job is cancelled on its worker, and a local command gets the signal. At a terminal the command keeps job control and relevo waits for it to stop; without one its whole process group gets the signal and 3 s to end. relevo then dies of that signal (shells report `130` or `143`) so a script looping over builds stops, unless a local command handled the signal and exited with a code of its own, which relevo then exits with; a second signal ends the command and relevo at once.
 
 ### Agent Skill
 
@@ -340,6 +347,13 @@ Give coding agents a tenant **client key** (`client_token_hashes` in `coordinato
   printf '%s' "$AGENT_TOKEN" | relevo hash-token | relevo admin add-key --tenant dev
   printf '%s' "$OLD_TOKEN"   | relevo hash-token | relevo admin revoke-key --tenant dev
   ```
+- A client key can be bound to one client worker, so whoever holds it can only place jobs as that machine (`403` for any other `client_worker`) and only sees that machine's tickets and placements (`404` for the rest of the tenant's):
+  ```toml
+  [[tenants.clients]]
+  token_hash = "blake3:..."
+  client_worker = "workstation"
+  ```
+  At runtime: `printf '%s' "$TOKEN" | relevo hash-token | relevo admin add-key --tenant dev --client-worker workstation`.
 
 ## Subcommands, configuration and API
 
@@ -373,20 +387,30 @@ Give coding agents a tenant **client key** (`client_token_hashes` in `coordinato
 | `RELEVO_TLS_CERT`, `RELEVO_TLS_KEY`, `RELEVO_TLS_CA_CERT` | Coordinator / Worker / Client | Optional native rustls TLS server cert/key and custom CA cert |
 | `RELEVO_CACHE`, `RELEVO_CACHE_PUSH` | Worker / Client / Gradle | Enable Gradle `HttpBuildCache` and push behavior |
 | `RELEVO_ALPHA`, `RELEVO_EWMA_ALPHA`, `RELEVO_MEMORY_MARGIN_MB` | Coordinator | Contention factor, EWMA weight, memory safety margin |
+| `RELEVO_ADMIN_TOKEN_HASH`, `RELEVO_METRICS_TOKEN_HASH` | Coordinator | Extra admin key hashes and metrics-only key hashes (comma-separated `blake3:` hashes) |
 | `RELEVO_WORKER_NAME`, `RELEVO_TENANT`, `RELEVO_WORKER_TOKEN` | Worker | Identity and worker authentication token |
 | `RELEVO_WORKER_BIND`, `RELEVO_WORKER_ADVERTISE_URL`, `RELEVO_WORKER_DATA_DIR` | Worker | Listen address, advertised URL, workspace storage root |
 | `RELEVO_MEMORY_SOURCES`, `RELEVO_MEMORY_COMMAND`, `RELEVO_CGROUP_PATH` | Worker | Free memory sources (lowest wins) |
 | `RELEVO_ADMISSION_HOOK`, `RELEVO_MAX_JOBS`, `RELEVO_WORKSPACE_TTL_DAYS`, `RELEVO_MIN_FREE_GB` | Worker | External memory broker hook, concurrency and cleanup limits |
+| `RELEVO_KEEP_DAEMONS` | Worker | `0` kills everything a job leaves running (warm build daemons) when it ends, through its cgroup or else its process group and the processes that carry its id; it needs `max_jobs = 1` (default `1`, daemons stay warm) |
+| `RELEVO_JOB_CGROUPS`, `RELEVO_JOB_MEMORY_MARGIN`, `RELEVO_JOB_MEMORY_FLOOR_MB` | Worker | Per-job memory caps under a delegated cgroup (off by default), the margin over the reserved peak (default `0.5`) and the lowest cap per kind (`gradle=8000,default=2048`; Gradle 8000 and others 1024 unless set) |
 | `RELEVO_COORDINATOR_URL`, `RELEVO_TOKEN`, `RELEVO_ADMIN_TOKEN`, `RELEVO_CLIENT_WORKER` | Client | Coordinator URL, tenant client token, admin token and local worker name |
-| `RELEVO_STATE_DIR`, `RELEVO_LIFELINE_SECS` | Client | Detached run metadata/log root and waiting lifeline interval |
+| `RELEVO_STATE_DIR`, `RELEVO_LIFELINE_SECS` | Client | Root for run logs, detached run metadata and memory turn records (default `$XDG_STATE_HOME/relevo`, `~/.cache/relevo`, without `HOME` `$XDG_RUNTIME_DIR/relevo`, else a private `/tmp/relevo-<uid>`), and waiting lifeline interval |
+| `RELEVO_FORWARD_ENV` | Client | `:`-separated names of client variables a remote job gets; when set (even empty) it replaces `forward_env`. The values go only to that job: they are not logged, not sent to the coordinator and not shown by `relevo explain` |
+| `RELEVO_FOLLOW_LINKS` | Client | `:`-separated directories that workspace symlinks may point into; such links are synced as their targets (default: none, links are skipped) |
+| `RELEVO_SYNC_TIMEOUT_SECS` | Client | Seconds an upload or fetch may go without moving a byte before it fails (default `300`) |
+| `RELEVO_ADMISSION_WAIT_SECS` | Client | Longest a local job waits for its memory turn on the client's own worker (default `1800`) |
+| `RELEVO_PLACE_TIMEOUT_SECS` | Gradle | Seconds `relevo place` may go without printing a line before the init script builds locally without it (default `120`) |
 | `RELEVO_WHERE`, `RELEVO_CONFIG`, `RELEVO_BIN`, `RELEVO_DISABLE` | Client / Gradle | Placement override, config file path, binary path, disable init script |
 
 ### HTTP API
 
 Coordinator:
-- `GET /health`, `GET /metrics` (unauthenticated; `/metrics` exports aggregate Prometheus counters only)
+- `GET /health` (unauthenticated; returns `status`, `workers_total` and `workers_healthy` only)
+- `GET /metrics` (admin key or metrics key from `metrics_token_hashes`; aggregate Prometheus counters only)
 - `POST /v1/placements`, `POST /v1/placements/batch`, `GET /v1/placements?days=N`, `GET /v1/placements/{id}` (tenant client token)
 - `GET /v1/tickets/{id}`, `POST /v1/tickets/{id}/renew`, `DELETE /v1/tickets/{id}` (tenant client token)
+- `POST /v1/tickets/{id}/admit` (tenant client token; takes a local job's memory turn on the client's own worker, answering `waiting` until it comes)
 - `GET /v1/status` (tenant client token)
 - `GET /v1/cache/{key}`, `HEAD /v1/cache/{key}`, `PUT /v1/cache/{key}` (tenant Bearer/Basic or per-job Basic token)
 - `POST /v1/workers/heartbeat`, `POST /v1/workers/verify-job-token` (worker token)
@@ -404,6 +428,7 @@ Worker:
 - **Hashed tokens and client/admin separation:** the coordinator stores only `blake3:` hashes of admin keys, tenant client keys and worker tokens and verifies them in constant time. Client keys (including keys issued to coding agents) cannot touch `/v1/admin/*` endpoints (`403 Forbidden`). Ephemeral per-job tokens are created per placement and validated by workers against the coordinator.
 - **Tenant isolation:** every placement, status query, worker pool, ticket operation and SQLite lookup is scoped strictly to the authenticated tenant.
 - **OS-user isolation on workers:** run one worker process per tenant as that tenant's OS user. Nothing runs as root. Workspaces live under `<data_dir>/<tenant>/<workspace_hash>`.
+- **Per-job memory caps (opt-in):** with `job_cgroups = true` and `Delegate=yes` on the worker's systemd unit, each job runs in its own cgroup with `memory.max` at 1.5 times its reserved peak and at least its kind's floor (Gradle 8000 MB). A job killed at its own cap runs again on the client's machine, once, only when its kind sets `rerun_after_cap_kill` (true for `gradle`), it was not forced onto that worker with `--where`, and the client holds a memory turn on its own worker; otherwise the run fails with the command's code and says why. A run that may run again is not fetched, since the kill cut its outputs short. The coordinator reserves more for it the next time. The caps guard against accidents, not against the job: it runs as the worker's user and can raise its own cap or leave its cgroup.
 - **Directory ownership without following links:** clients and coordinators verify that a job directory is a real directory owned by the tenant's UID (using `lstat`) and reject symlinks and path traversal. Tar extraction rejects absolute paths, `..`, symlinks and non-regular files.
 - **Private network transport and optional TLS:** coordinator and workers bind to `127.0.0.1` by default for loopback, VPN, or tailnet deployments, and support optional native `rustls` TLS (`tls_cert`, `tls_key`, `tls_ca_cert`).
 - **Synced secrets:** untracked files inside a workspace that are not excluded (such as a properties file with API keys) are synced to the chosen worker like any other file. Treat every worker configured for a tenant as equally trusted as the client machine for that tenant's files.

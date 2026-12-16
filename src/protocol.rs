@@ -87,6 +87,13 @@ pub struct TicketFinishRequest {
     pub peak_mb: u64,
     #[serde(default)]
     pub upload_seconds: Option<f64>,
+    /// The kernel OOM-killed the job on its worker, whatever limit ran out.
+    #[serde(default)]
+    pub oom_killed: bool,
+    /// The kill came from the job's own memory cap; `peak_mb` is then at least that cap,
+    /// and the coordinator raises the learned peak to it.
+    #[serde(default)]
+    pub cap_killed: bool,
 }
 
 /// Response for `POST /v1/tickets/<id>/renew`.
@@ -161,6 +168,58 @@ pub struct AdmitRequest {
     pub ticket_id: String,
     pub memory_mb: u64,
     pub label: String,
+    /// How long the hook may wait for a turn. `None` is the short check of a remote
+    /// placement (`admission_timeout_secs`); `Some` is a local job waiting its turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_secs: Option<u64>,
+    /// Keep the lease until it is released, instead of dropping it when no job starts on
+    /// this worker (local jobs run on the client, not through the worker).
+    #[serde(default)]
+    pub hold: bool,
+}
+
+/// How an admission request ended.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionOutcome {
+    /// The hook granted a lease.
+    Admitted,
+    /// The hook refused or failed.
+    Rejected,
+    /// The hook did not answer within its wait.
+    TimedOut,
+    /// The request was withdrawn (ticket finished or expired) before the hook answered.
+    Cancelled,
+    /// The worker has no admission hook, so there is nothing to wait for.
+    NoHook,
+    /// The worker that should admit the job is not reachable or not known.
+    Unavailable,
+    /// The turn has not come yet; ask again.
+    Waiting,
+    /// The hook admitted the job, but the worker did not keep the lease for it (a worker
+    /// that predates held leases treats every admit as a short check), so the job runs
+    /// without a held turn.
+    NotHeld,
+}
+
+impl AdmissionOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Admitted => "admitted",
+            Self::Rejected => "rejected",
+            Self::TimedOut => "timed_out",
+            Self::Cancelled => "cancelled",
+            Self::NoHook => "no_hook",
+            Self::Unavailable => "unavailable",
+            Self::Waiting => "waiting",
+            Self::NotHeld => "not_held",
+        }
+    }
+
+    /// Whether the job may run with the memory it reserved.
+    pub fn grants(self) -> bool {
+        matches!(self, Self::Admitted | Self::NoHook | Self::NotHeld)
+    }
 }
 
 /// Worker response to `/v1/admit`.
@@ -169,6 +228,36 @@ pub struct AdmitResponse {
     pub admitted: bool,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<AdmissionOutcome>,
+    /// The worker keeps the lease until it is released (the request asked to `hold` and
+    /// was admitted). Absent from older workers, which only ever run a short check.
+    #[serde(default)]
+    pub held: bool,
+}
+
+/// Request to `POST /v1/tickets/{id}/admit`: take the job's memory turn on the worker it
+/// was placed on (the client's own worker for a local placement). The first request
+/// starts the wait, of up to `wait_secs`; each request answers within
+/// `answer_within_secs` with the outcome or `waiting`, and the client asks again.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TicketAdmitRequest {
+    #[serde(default)]
+    pub wait_secs: Option<u64>,
+    #[serde(default)]
+    pub answer_within_secs: Option<u64>,
+}
+
+/// Response to `POST /v1/tickets/{id}/admit`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketAdmitResponse {
+    pub worker: String,
+    pub outcome: AdmissionOutcome,
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Seconds spent waiting for the turn.
+    #[serde(default)]
+    pub waited_secs: f64,
 }
 
 /// File entry in a sync manifest.
@@ -253,6 +342,16 @@ pub enum JobStreamEvent {
         code: i32,
         seconds: f64,
         peak_mb: u64,
+        /// The kernel OOM-killed the job, whatever limit ran out.
+        #[serde(default)]
+        oom_killed: bool,
+        /// The kill came from the job's own cap (`memory_cap_mb`), not from a limit
+        /// above it or the machine running out of memory.
+        #[serde(default)]
+        cap_killed: bool,
+        /// The job's `memory.max` in MB, when the worker capped it.
+        #[serde(default)]
+        memory_cap_mb: Option<u64>,
     },
     Error {
         message: String,
@@ -304,6 +403,15 @@ pub struct PlacementRecord {
     pub actual_seconds: Option<f64>,
     pub actual_peak_mb: Option<u64>,
     pub actual_upload_seconds: Option<f64>,
+    /// The kernel OOM-killed the job on its worker.
+    #[serde(default)]
+    pub oom_killed: bool,
+    /// It was killed at its own memory cap.
+    #[serde(default)]
+    pub cap_killed: bool,
+    /// How the job's admission turn went (`admitted after 12s`, `rejected`, `no_hook`...).
+    #[serde(default)]
+    pub admission: Option<String>,
 }
 
 /// Response returned by `GET /v1/status`.
@@ -365,6 +473,9 @@ pub struct AdminTenantSummary {
     pub name: String,
     pub client_key_count: usize,
     pub client_uid: Option<u32>,
+    /// Client worker names that bound client keys are fixed to (no hashes).
+    #[serde(default)]
+    pub bound_client_workers: Vec<String>,
 }
 
 /// Sanitized worker summary returned by `GET /v1/admin/config`.
@@ -379,6 +490,12 @@ pub struct AdminWorkerSummary {
     pub kinds: Vec<String>,
     pub max_job_mb: Option<u64>,
     pub machine: Option<String>,
+    /// Pinned coordinator-side worker URL, when the coordinator config sets one.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Pinned client-side worker URL, when the coordinator config sets one.
+    #[serde(default)]
+    pub client_url: Option<String>,
 }
 
 /// Response returned by `GET /v1/admin/config` (requires admin key).
@@ -394,6 +511,9 @@ pub struct AdminConfigResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminTenantKeyRequest {
     pub token_hash: String,
+    /// On add: bind the key to this client worker name. Ignored on revoke.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_worker: Option<String>,
 }
 
 /// Compute the deterministic workspace directory hash for `(client_worker, dir)`.

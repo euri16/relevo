@@ -46,14 +46,14 @@ Coordinator and worker configs accept optional `tls_cert` and `tls_key` PEM file
 
 ### Prometheus metrics (`GET /metrics`)
 
-The coordinator exposes unauthenticated aggregate Prometheus text metrics at `GET /metrics`:
+The coordinator exposes aggregate Prometheus text metrics at `GET /metrics`. The scrape needs a Bearer key: an admin key or a dedicated metrics key (`metrics_token_hashes`, or `RELEVO_METRICS_TOKEN_HASH` as a comma-separated list). A metrics key can read `/metrics` and nothing else. Tenant client keys and worker tokens get `403`, and a missing or unknown key gets `401`.
 - `relevo_placements_total{policy,outcome}`
 - `relevo_active_tickets`
 - `relevo_workers_healthy` and `relevo_workers_total`
 - `relevo_cache_hits_total`, `relevo_cache_misses_total`, `relevo_cache_puts_total`
 - `relevo_cache_bytes_served_total`, `relevo_cache_bytes_stored_total`
 
-No tenant names, tokens, or directory paths appear in `/metrics`.
+No tenant names, tokens, or directory paths appear in `/metrics`. `GET /health` stays open for monitors and reports only `{"status":"ok","workers_total":N,"workers_healthy":M}` (configured workers across all tenants, and how many of them heartbeated within `worker_timeout_secs`).
 
 ## 3. Distributed test sharding (`relevo test`)
 

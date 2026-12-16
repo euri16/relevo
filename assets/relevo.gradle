@@ -21,10 +21,47 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
-// Apply only to the root build and honor explicit disable.
+// `relevo.turn` tells other init scripts that relevo took care of this build's memory
+// turn: `held` (a turn held on this machine, its own or that of the build it runs inside)
+// or `remote` (it runs on a worker). It is unset when relevo stepped aside or holds no
+// turn. A reused daemon must not carry it over from an earlier build, so every root build
+// starts without it; included builds share their root build's.
+if (gradle.parent == null) {
+    System.clearProperty('relevo.turn')
+}
+
+// A gradlew that a task of a build placed locally runs builds inside that build, under its
+// turn: RELEVO_ACTIVE keeps it from placing itself or waiting for a turn of its own, which
+// it would wait for until this build ends. Such a gradlew may connect to an idle daemon
+// that descends from no process of this build, where `relevo place` could not find the
+// build among its ancestors, so the variable is the only way to tell it. This is the one
+// change relevo.gradle makes to tasks: lazily, on Exec tasks, through the isolated
+// projects safe hook where Gradle has it (8.8 and later).
+def relevoActiveOnExec(def g) {
+    try {
+        g.lifecycle.beforeProject {
+            tasks.withType(org.gradle.api.tasks.Exec).configureEach { it.environment('RELEVO_ACTIVE', '1') }
+        }
+    } catch (Throwable ignored) {
+        g.allprojects { p ->
+            p.tasks.withType(org.gradle.api.tasks.Exec).configureEach { it.environment('RELEVO_ACTIVE', '1') }
+        }
+    }
+}
+
+// Included builds and buildSrc belong to the root build: they place nothing themselves,
+// and their Exec tasks run inside the root build when it was placed locally.
 if (gradle.parent != null) {
+    def root = gradle
+    while (root.parent != null) {
+        root = root.parent
+    }
+    if (root.extensions.extraProperties.has('relevoLocal')) {
+        relevoActiveOnExec(gradle)
+    }
     return
 }
 if (System.getenv('RELEVO_DISABLE') == '1') {
@@ -199,13 +236,22 @@ abstract class RelevoPlaceValueSource implements ValueSource<String, RelevoPlace
 
         // Reuse an in-flight decision made milliseconds ago during the CC fingerprint check
         // of the same build invocation so we never double-place or leak a ticket.
+        // On a configuration cache hit only this runs, not the script, so `relevo.turn`
+        // is cleared and set here too.
+        System.clearProperty('relevo.turn')
         Map<String, Object> cached = RelevoEphemeralState.PENDING_DECISION.get()
         if (cached != null
             && cached.invKey == invKey
             && (nowNanos - (cached.createdNanos as long)) < TimeUnit.SECONDS.toNanos(15L)) {
+            if (cached.turn != null) {
+                System.setProperty('relevo.turn', cached.turn as String)
+            }
             return cached.decision as String
         }
 
+        // `relevo place` is given up on only when it goes this long without printing a
+        // line: while it waits for a memory turn or uploads it prints progress, so a long
+        // wait keeps going and a stuck one ends.
         long timeoutSecs = 120L
         try {
             String envTimeout = System.getenv('RELEVO_PLACE_TIMEOUT_SECS')
@@ -232,21 +278,39 @@ abstract class RelevoPlaceValueSource implements ValueSource<String, RelevoPlace
             Process proc = pb.start()
             StringBuilder outBuf = new StringBuilder()
             StringBuilder errBuf = new StringBuilder()
+            AtomicLong lastLineNanos = new AtomicLong(System.nanoTime())
             Thread tOut = new Thread({
                 try { outBuf.append(proc.inputStream.getText('UTF-8')) } catch (Throwable ignored) {}
             }, 'relevo-place-out')
+            // Progress lines (`[relevo] waiting for a memory turn ...`) reach the console as
+            // they come; the rest is kept for the failure message.
             Thread tErr = new Thread({
-                try { errBuf.append(proc.errorStream.getText('UTF-8')) } catch (Throwable ignored) {}
+                try {
+                    proc.errorStream.newReader('UTF-8').eachLine { String line ->
+                        lastLineNanos.set(System.nanoTime())
+                        if (line.startsWith('[relevo]')) {
+                            System.err.println(line)
+                        } else {
+                            errBuf.append(line).append('\n')
+                        }
+                    }
+                } catch (Throwable ignored) {}
             }, 'relevo-place-err')
             tOut.setDaemon(true)
             tErr.setDaemon(true)
             tOut.start()
             tErr.start()
 
-            boolean finished = proc.waitFor(timeoutSecs, TimeUnit.SECONDS)
+            boolean finished = false
+            while (!finished) {
+                finished = proc.waitFor(1L, TimeUnit.SECONDS)
+                if (!finished && System.nanoTime() - lastLineNanos.get() > TimeUnit.SECONDS.toNanos(timeoutSecs)) {
+                    break
+                }
+            }
             if (!finished) {
                 proc.destroyForcibly()
-                System.err.println("[relevo] placement timed out after ${timeoutSecs}s; running locally")
+                System.err.println("[relevo] placement printed nothing for ${timeoutSecs}s; running locally")
             } else {
                 tOut.join(2000)
                 tErr.join(2000)
@@ -280,12 +344,20 @@ abstract class RelevoPlaceValueSource implements ValueSource<String, RelevoPlace
         if (isLocal) {
             System.err.println("[relevo] running locally on ${workerName} (${reason})")
             if (ticketId != null && !ticketId.isEmpty()) {
-                RelevoEphemeralState.startLocalLease(bin, ticketId, nowNanos)
+                // The build's time starts now, after any wait for its memory turn.
+                RelevoEphemeralState.startLocalLease(bin, ticketId, System.nanoTime())
+            }
+            // `admitted`: the worker holds this build's turn; `inherited`: the build runs
+            // inside another build that holds one.
+            String turn = (placement.admission in ['admitted', 'inherited']) ? 'held' : null
+            if (turn != null) {
+                System.setProperty('relevo.turn', turn)
             }
             RelevoEphemeralState.PENDING_DECISION.set([
                 invKey: invKey,
                 decision: 'local',
                 placement: placement,
+                turn: turn,
                 createdNanos: System.nanoTime()
             ])
             return 'local'
@@ -304,10 +376,12 @@ abstract class RelevoPlaceValueSource implements ValueSource<String, RelevoPlace
         ]), 'UTF-8')
         System.err.println("[relevo] running on ${workerName} (${reason})")
         String decision = "remote:${workerName}"
+        System.setProperty('relevo.turn', 'remote')
         RelevoEphemeralState.PENDING_DECISION.set([
             invKey: invKey,
             decision: decision,
             placement: placement,
+            turn: 'remote',
             createdNanos: System.nanoTime()
         ])
         return decision
@@ -458,6 +532,10 @@ Map<String, Object> pending = RelevoEphemeralState.PENDING_DECISION.getAndSet(nu
 Map<String, Object> placement = (pending != null) ? (pending.placement as Map<String, Object>) : null
 
 if (decision == 'local' || placement == null) {
+    // Exec tasks of this build and of its included builds and buildSrc run inside it.
+    // Builds started otherwise (a plain child process) are recognised by `relevo place`.
+    gradle.extensions.extraProperties.set('relevoLocal', true)
+    relevoActiveOnExec(gradle)
     // Register AutoCloseable BuildService with BuildServiceParameters.None so it closes
     // cleanly in Gradle 7, 8, and 9 with configuration cache enabled.
     def provider = gradle.sharedServices.registerIfAbsent(

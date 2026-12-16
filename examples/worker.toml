@@ -29,12 +29,30 @@ disconnect_grace_secs = 30
 workspace_ttl_days = 7
 min_free_gb = 5
 
-# Optional external memory broker hook (`hook acquire <mb> <label>`, `renew`, `release`):
+# Optional external memory broker hook (`hook acquire <mb> <label>`, `renew`, `release`).
+# A local job's acquire may wait for room: it gets RELEVO_ADMISSION_WAIT seconds, plus
+# admission_timeout_secs, to answer.
 # admission_hook = "/usr/local/bin/mem-broker-hook"
 # admission_timeout_secs = 10
 
 # Enable automatic per-job Remote Build Cache credentials for Gradle jobs
 enable_build_cache = false
+
+# Per-job memory caps, off by default and active only when the worker's cgroup is delegated
+# (systemd Delegate=yes). They guard against accidents, not against the job, which runs as
+# this worker's user. Each job's memory.max is its reserved peak times (1 + job_memory_margin),
+# never below its kind's floor in MB (Gradle 8000 unless set here; kinds not listed use
+# `default`, or 1024).
+# job_cgroups = true
+job_memory_margin = 0.5
+job_memory_floor_mb = { default = 2048, lint = 3000 }
+
+# Whether processes a job leaves behind (warm Gradle or Kotlin daemons) may outlive it. Set
+# false on a machine that shares its memory with other work: everything left in the job's
+# cgroup (without job cgroups, its process group and the processes carrying its id) is
+# killed when the job ends, so every build starts cold. It needs max_jobs = 1, since a
+# daemon one job starts serves every build of the user.
+# keep_daemons = false
 
 # Optional native TLS (rustls)
 # tls_cert = "/etc/relevo/worker.pem"

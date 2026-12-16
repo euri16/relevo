@@ -90,6 +90,7 @@ async fn run_gradle_suite(gradle_version: &str) {
             name: "dev".to_string(),
             token_hash: hash_token(tenant_tok),
             client_token_hashes: Vec::new(),
+            clients: Vec::new(),
             client_uid: None,
         }],
         workers: vec![CoordinatorWorkerConfig {
@@ -103,6 +104,8 @@ async fn run_gradle_suite(gradle_version: &str) {
             kinds: vec!["gradle".to_string()],
             max_job_mb: None,
             machine: None,
+            url: None,
+            client_url: None,
         }],
         ..Default::default()
     };
@@ -544,11 +547,13 @@ tasks.register('test') {{
         db_path: tmp.path().join("coord-v2.db"),
         cache_dir: Some(tmp.path().join("remote-cache")),
         max_cache_gb: 1,
+        metrics_token_hashes: vec![hash_token("gradle-metrics-secret")],
         policy: PlacementPolicy::Fastest,
         tenants: vec![TenantConfig {
             name: "v2dev".to_string(),
             token_hash: hash_token(tenant_tok),
             client_token_hashes: Vec::new(),
+            clients: Vec::new(),
             client_uid: None,
         }],
         workers: vec![
@@ -563,6 +568,8 @@ tasks.register('test') {{
                 kinds: vec!["gradle".to_string()],
                 max_job_mb: None,
                 machine: None,
+                url: None,
+                client_url: None,
             },
             CoordinatorWorkerConfig {
                 name: "w2".to_string(),
@@ -575,6 +582,8 @@ tasks.register('test') {{
                 kinds: vec!["gradle".to_string()],
                 max_job_mb: None,
                 machine: None,
+                url: None,
+                client_url: None,
             },
         ],
         ..Default::default()
@@ -680,6 +689,7 @@ tasks.register('test') {{
     // Verify Prometheus /metrics recorded both cache PUT and cache HIT!
     let metrics = reqwest::Client::new()
         .get(format!("{coord_url}/metrics"))
+        .bearer_auth("gradle-metrics-secret")
         .send()
         .await
         .unwrap()
@@ -741,4 +751,334 @@ async fn gradle_8_remote_build_cache_and_sharded_tests() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gradle_9_remote_build_cache_and_sharded_tests() {
     run_gradle_v2_cache_and_sharding("9.0.0").await;
+}
+
+/// Stops the Gradle daemons of a test's own Gradle user home when the test ends.
+struct StopDaemons {
+    project_dir: PathBuf,
+    gradle_home: PathBuf,
+}
+
+impl Drop for StopDaemons {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("./gradlew")
+            .arg("--stop")
+            .current_dir(&self.project_dir)
+            .env("GRADLE_USER_HOME", &self.gradle_home)
+            .output();
+    }
+}
+
+/// A build whose task runs gradlew builds the inner build under the outer build's memory
+/// turn instead of asking for a second one, which the worker would hold back until the
+/// outer build ended: through an Exec task the inner build steps aside (RELEVO_ACTIVE),
+/// and from a plain child process `relevo place` finds the outer build among its
+/// ancestors. `relevo.turn` says `held` in both builds, and a reused daemon starts every
+/// build without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gradle_a_task_that_runs_gradlew_builds_under_its_builds_turn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gradle-sample");
+    let tasks = r#"
+abstract class PrintTurnTask extends DefaultTask {
+    @Input
+    abstract Property<String> getLabel()
+
+    @TaskAction
+    void report() {
+        println("TURN ${label.get()}=${System.getProperty('relevo.turn')}")
+    }
+}
+
+tasks.register('printTurn', PrintTurnTask) {
+    label.set(rootProject.name)
+}
+
+tasks.register('innerViaExec', Exec) {
+    workingDir = file(providers.gradleProperty('inner').get())
+    commandLine './gradlew', 'printTurn', '--no-daemon', '-q'
+}
+
+tasks.register('innerViaExecDaemon', Exec) {
+    workingDir = file(providers.gradleProperty('inner').get())
+    commandLine './gradlew', 'printTurn', '--daemon'
+}
+
+tasks.register('innerViaProcess') {
+    def innerDir = providers.gradleProperty('inner')
+    doLast {
+        def pb = new ProcessBuilder('./gradlew', 'printTurn', '--no-daemon')
+            .directory(new File(innerDir.get()))
+            .redirectErrorStream(true)
+        pb.environment().remove('RELEVO_ACTIVE')
+        def p = pb.start()
+        p.inputStream.eachLine { line -> println("INNER: ${line}") }
+        if (p.waitFor() != 0) {
+            throw new GradleException('the inner build failed')
+        }
+    }
+}
+"#;
+    let outer = tmp.path().join("outer");
+    let inner = tmp.path().join("inner");
+    for (dir, name) in [(&outer, "outer"), (&inner, "inner")] {
+        copy_dir_recursive(&fixture, dir);
+        let build = dir.join("build.gradle");
+        let text = fs::read_to_string(&build).unwrap();
+        fs::write(&build, text + tasks).unwrap();
+        fs::write(
+            dir.join("settings.gradle"),
+            format!("rootProject.name = '{name}'\n"),
+        )
+        .unwrap();
+    }
+
+    let gradle_home = tmp.path().join("gradle-home");
+    fs::create_dir_all(gradle_home.join("init.d")).unwrap();
+    let shared_wrapper = shared_gradle_user_home_for_wrapper().join("wrapper");
+    if shared_wrapper.exists() {
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&shared_wrapper, gradle_home.join("wrapper"));
+    }
+    let init_out = Command::new(relevo_bin())
+        .arg("gradle-init")
+        .output()
+        .await
+        .unwrap();
+    assert!(init_out.status.success());
+    fs::write(gradle_home.join("init.d/relevo.gradle"), &init_out.stdout).unwrap();
+    let _stop = StopDaemons {
+        project_dir: outer.clone(),
+        gradle_home: gradle_home.clone(),
+    };
+
+    // The client's own worker grants one memory turn at a time: a second request waits
+    // until the first turn is released, up to 40 seconds, and is then refused.
+    let log = tmp.path().join("hook.log");
+    let hook = tmp.path().join("hook.sh");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nlog={log}\nheld={held}\ncase \"$1\" in\n  acquire)\n    echo \"ask $3\" >> \"$log\"\n    n=0\n    while ! mkdir \"$held\" 2>/dev/null; do\n      n=$((n+1)); [ $n -ge 400 ] && exit 3\n      sleep 0.1\n    done\n    echo lease-$$ ;;\n  release) rmdir \"$held\"; echo \"release $2\" >> \"$log\" ;;\nesac\nexit 0\n",
+            log = log.display(),
+            held = tmp.path().join("held").display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let tenant_tok = "nested-tenant-secret";
+    let worker_tok = "nested-worker-secret";
+    let coord_cfg = CoordinatorConfig {
+        db_path: tmp.path().join("coord.db"),
+        policy: PlacementPolicy::Fastest,
+        tenants: vec![TenantConfig {
+            name: "dev".to_string(),
+            token_hash: hash_token(tenant_tok),
+            client_token_hashes: Vec::new(),
+            clients: Vec::new(),
+            client_uid: None,
+        }],
+        workers: vec![CoordinatorWorkerConfig {
+            name: "dev-laptop".to_string(),
+            tenant: "dev".to_string(),
+            token_hash: hash_token(worker_tok),
+            speed: 1.0,
+            max_jobs: 4,
+            priority: 1,
+            last_resort: false,
+            kinds: vec!["gradle".to_string()],
+            max_job_mb: None,
+            machine: None,
+            url: None,
+            client_url: None,
+        }],
+        ..Default::default()
+    };
+    let c_state = CoordinatorState::new(
+        coord_cfg,
+        Store::open(&tmp.path().join("coord.db")).unwrap(),
+    )
+    .unwrap();
+    let (c_addr, _c_handle) = start_server_with_state(c_state, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let coord_url = format!("http://{c_addr}");
+    let w_cfg = WorkerConfig {
+        name: "dev-laptop".to_string(),
+        tenant: "dev".to_string(),
+        coordinator_url: coord_url.clone(),
+        token: worker_tok.to_string(),
+        bind: "127.0.0.1:0".to_string(),
+        data_dir: tmp.path().join("worker-data"),
+        admission_hook: Some(hook.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let (w_addr, w_state, _w_handle) = worker::start_server(w_cfg).await.unwrap();
+    w_state
+        .send_heartbeat(&format!("http://{w_addr}"))
+        .await
+        .unwrap();
+
+    let state_dir = tmp.path().join("state");
+    let inner_arg = format!("-Pinner={}", inner.display());
+    let gradle = |args: &[&str], disable: bool| {
+        let mut cmd = Command::new("./gradlew");
+        cmd.args(args)
+            .current_dir(&outer)
+            .env("GRADLE_USER_HOME", &gradle_home)
+            .env("RELEVO_BIN", relevo_bin())
+            .env("RELEVO_COORDINATOR_URL", &coord_url)
+            .env("RELEVO_TOKEN", tenant_tok)
+            .env("RELEVO_CLIENT_WORKER", "dev-laptop")
+            .env("RELEVO_STATE_DIR", &state_dir)
+            .env_remove("RELEVO_ACTIVE");
+        if disable {
+            cmd.env("RELEVO_DISABLE", "1");
+        } else {
+            cmd.env_remove("RELEVO_DISABLE");
+        }
+        async move {
+            let out = tokio::time::timeout(Duration::from_secs(300), cmd.output())
+                .await
+                .expect("the build finished in time")
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "build failed:\n{text}");
+            text
+        }
+    };
+    let asks = || {
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("ask "))
+            .count()
+    };
+
+    // 1. Through an Exec task: the inner build steps aside, the outer build holds the turn.
+    let out = gradle(
+        &["innerViaExec", "printTurn", "--no-daemon", &inner_arg],
+        false,
+    )
+    .await;
+    assert!(out.contains("TURN outer=held"), "{out}");
+    assert!(out.contains("TURN inner=null"), "{out}");
+    assert_eq!(out.matches("[relevo] running locally").count(), 1, "{out}");
+    assert_eq!(asks(), 1, "only the outer build asks for a turn");
+    // The same with isolated projects on.
+    let out = gradle(
+        &[
+            "innerViaExec",
+            "printTurn",
+            "--no-daemon",
+            "-Dorg.gradle.unsafe.isolated-projects=true",
+            &inner_arg,
+        ],
+        false,
+    )
+    .await;
+    assert!(out.contains("TURN inner=null"), "{out}");
+    assert!(!out.contains("problems were found"), "{out}");
+    assert!(!out.contains("problem was found"), "{out}");
+    assert_eq!(asks(), 2, "only the outer build asks for a turn");
+
+    // 2. Through a plain child process: the inner build finds the outer build's turn.
+    let out = gradle(
+        &["innerViaProcess", "printTurn", "--no-daemon", &inner_arg],
+        false,
+    )
+    .await;
+    assert!(
+        out.contains("INNER: [relevo] running locally on dev-laptop (inside a build that holds a memory turn on dev-laptop; using its turn)"),
+        "{out}"
+    );
+    assert!(out.contains("INNER: TURN inner=held"), "{out}");
+    assert!(out.contains("TURN outer=held"), "{out}");
+    assert_eq!(asks(), 3, "only the outer build asks for a turn");
+
+    // 2b. An Exec task whose gradlew finds an idle daemon: that daemon descends from no
+    //     process of the outer build, so the process walk cannot find the outer build's
+    //     turn, and only RELEVO_ACTIVE tells the inner build that it runs inside it.
+    let warm = Command::new("./gradlew")
+        .args(["help", "--daemon", "-q"])
+        .current_dir(&inner)
+        .env("GRADLE_USER_HOME", &gradle_home)
+        .env("RELEVO_DISABLE", "1")
+        .output()
+        .await
+        .unwrap();
+    assert!(warm.status.success());
+    let out = gradle(
+        &["innerViaExecDaemon", "printTurn", "--no-daemon", &inner_arg],
+        false,
+    )
+    .await;
+    assert!(!out.contains("Starting a Gradle Daemon"), "{out}");
+    assert!(out.contains("TURN inner=null"), "{out}");
+    assert!(out.contains("TURN outer=held"), "{out}");
+    assert_eq!(asks(), 4, "only the outer build asks for a turn");
+
+    // 2c. An Exec task of an included build runs inside the build that includes it.
+    let incl = tmp.path().join("incl");
+    fs::create_dir_all(&incl).unwrap();
+    fs::write(incl.join("settings.gradle"), "rootProject.name = 'incl'\n").unwrap();
+    fs::write(
+        incl.join("build.gradle"),
+        format!(
+            "tasks.register('innerViaExec', Exec) {{\n    workingDir = file('{}')\n    commandLine './gradlew', 'printTurn', '--no-daemon', '-q'\n}}\n",
+            inner.display()
+        ),
+    )
+    .unwrap();
+    let settings = outer.join("settings.gradle");
+    let plain_settings = fs::read_to_string(&settings).unwrap();
+    fs::write(
+        &settings,
+        format!("{plain_settings}includeBuild('../incl')\n"),
+    )
+    .unwrap();
+    let out = gradle(&[":incl:innerViaExec", "printTurn", "--no-daemon"], false).await;
+    fs::write(&settings, &plain_settings).unwrap();
+    assert!(out.contains("TURN inner=null"), "{out}");
+    assert!(out.contains("TURN outer=held"), "{out}");
+    assert_eq!(asks(), 5, "only the outer build asks for a turn");
+
+    // 3. A reused daemon: `relevo.turn` is set on a configuration cache hit too, and a
+    //    build in which relevo steps aside does not see the previous build's value.
+    let out = gradle(&["printTurn", "--daemon", "--configuration-cache"], false).await;
+    assert!(out.contains("TURN outer=held"), "{out}");
+    let out = gradle(&["printTurn", "--daemon", "--configuration-cache"], false).await;
+    assert!(out.contains("Reusing configuration cache"), "{out}");
+    assert!(!out.contains("Starting a Gradle Daemon"), "{out}");
+    assert!(out.contains("TURN outer=held"), "{out}");
+    let out = gradle(&["printTurn", "--daemon"], true).await;
+    assert!(!out.contains("Starting a Gradle Daemon"), "{out}");
+    assert!(!out.contains("[relevo]"), "{out}");
+    assert!(out.contains("TURN outer=null"), "{out}");
+    assert_eq!(asks(), 7);
+
+    // Every ticket was finished and no record of a held turn is left behind.
+    let status: StatusResponse = reqwest::Client::new()
+        .get(format!("{coord_url}/v1/status"))
+        .bearer_auth(tenant_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status.active_tickets, 0);
+    let left: Vec<_> = fs::read_dir(state_dir.join("turns"))
+        .map(|d| d.flatten().map(|e| e.file_name()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "turn records left: {left:?}");
 }

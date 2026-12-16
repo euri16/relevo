@@ -161,12 +161,14 @@ async fn finding_2_concurrent_placements_and_cross_tenant_machine_capacity() {
                 name: "alice".to_string(),
                 token_hash: hash_token("alice-tok"),
                 client_token_hashes: Vec::new(),
+                clients: Vec::new(),
                 client_uid: None,
             },
             TenantConfig {
                 name: "bob".to_string(),
                 token_hash: hash_token("bob-tok"),
                 client_token_hashes: Vec::new(),
+                clients: Vec::new(),
                 client_uid: None,
             },
         ],
@@ -182,6 +184,8 @@ async fn finding_2_concurrent_placements_and_cross_tenant_machine_capacity() {
                 kinds: Vec::new(),
                 max_job_mb: None,
                 machine: None,
+                url: None,
+                client_url: None,
             },
             CoordinatorWorkerConfig {
                 name: "other-a".to_string(),
@@ -194,6 +198,8 @@ async fn finding_2_concurrent_placements_and_cross_tenant_machine_capacity() {
                 kinds: Vec::new(),
                 max_job_mb: None,
                 machine: None,
+                url: None,
+                client_url: None,
             },
             CoordinatorWorkerConfig {
                 name: "shared-b".to_string(),
@@ -206,6 +212,8 @@ async fn finding_2_concurrent_placements_and_cross_tenant_machine_capacity() {
                 kinds: Vec::new(),
                 max_job_mb: None,
                 machine: None,
+                url: None,
+                client_url: None,
             },
             CoordinatorWorkerConfig {
                 name: "other-b".to_string(),
@@ -218,6 +226,8 @@ async fn finding_2_concurrent_placements_and_cross_tenant_machine_capacity() {
                 kinds: Vec::new(),
                 max_job_mb: None,
                 machine: None,
+                url: None,
+                client_url: None,
             },
         ],
         ..Default::default()
@@ -354,6 +364,7 @@ async fn findings_7_8_10_11_security_fetch_fallback_and_token_expiry() {
             name: "t1".to_string(),
             token_hash: hash_token(tenant_tok),
             client_token_hashes: Vec::new(),
+            clients: Vec::new(),
             client_uid: None,
         }],
         workers: vec![CoordinatorWorkerConfig {
@@ -367,6 +378,8 @@ async fn findings_7_8_10_11_security_fetch_fallback_and_token_expiry() {
             kinds: Vec::new(),
             max_job_mb: None,
             machine: None,
+            url: None,
+            client_url: None,
         }],
         ..Default::default()
     };
@@ -519,6 +532,8 @@ async fn findings_7_8_10_11_security_fetch_fallback_and_token_expiry() {
             seconds: 0.1,
             peak_mb: 10,
             upload_seconds: None,
+            oom_killed: false,
+            cap_killed: false,
         })
         .send()
         .await
@@ -592,6 +607,7 @@ async fn findings_4_and_5_gradle_subproject_and_valuesource_dedupe() {
             name: "dev".to_string(),
             token_hash: hash_token(tenant_tok),
             client_token_hashes: Vec::new(),
+            clients: Vec::new(),
             client_uid: None,
         }],
         workers: vec![CoordinatorWorkerConfig {
@@ -605,6 +621,8 @@ async fn findings_4_and_5_gradle_subproject_and_valuesource_dedupe() {
             kinds: vec!["gradle".to_string()],
             max_job_mb: None,
             machine: None,
+            url: None,
+            client_url: None,
         }],
         ..Default::default()
     };

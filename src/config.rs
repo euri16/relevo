@@ -84,6 +84,11 @@ pub struct KindConfig {
     pub excludes: Vec<String>,
     #[serde(default)]
     pub fetch: Vec<String>,
+    /// Run a job of this kind again on the client, once and with a held memory turn, when a
+    /// worker killed it at its memory cap. Only for kinds whose commands are safe to run
+    /// twice, since the killed run already did part of its work.
+    #[serde(default)]
+    pub rerun_after_cap_kill: bool,
 }
 
 fn default_duration_secs() -> f64 {
@@ -108,6 +113,7 @@ impl Default for KindConfig {
             local_only: Vec::new(),
             excludes: default_generic_excludes(),
             fetch: Vec::new(),
+            rerun_after_cap_kill: false,
         }
     }
 }
@@ -161,6 +167,8 @@ pub fn default_gradle_kind() -> KindConfig {
             "build/reports/**".to_string(),
             "build/test-results/**".to_string(),
         ],
+        // A Gradle build is safe to run twice: its tasks are incremental and idempotent.
+        rerun_after_cap_kill: true,
     }
 }
 
@@ -173,7 +181,7 @@ pub fn default_kinds() -> HashMap<String, KindConfig> {
 
 /// Partial kind overrides used during TOML parsing so overriding one field (such as
 /// `default_peak_mb`) on a built-in kind like `gradle` preserves default `excludes`,
-/// `local_only`, `fetch`, and `has_daemon`.
+/// `local_only`, `fetch`, `has_daemon` and `rerun_after_cap_kill`.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct PartialKindConfig {
     default_duration_secs: Option<f64>,
@@ -183,6 +191,7 @@ struct PartialKindConfig {
     local_only: Option<Vec<String>>,
     excludes: Option<Vec<String>>,
     fetch: Option<Vec<String>>,
+    rerun_after_cap_kill: Option<bool>,
 }
 
 impl PartialKindConfig {
@@ -207,6 +216,9 @@ impl PartialKindConfig {
         }
         if let Some(v) = self.fetch {
             base.fetch = v;
+        }
+        if let Some(v) = self.rerun_after_cap_kill {
+            base.rerun_after_cap_kill = v;
         }
         base
     }
@@ -233,24 +245,72 @@ pub struct TenantConfig {
     pub name: String,
     #[serde(default)]
     pub token_hash: String,
+    /// Client keys that may declare any `client_worker` name.
     #[serde(default)]
     pub client_token_hashes: Vec<String>,
+    /// Client keys with their own settings (`[[tenants.clients]]`), such as a fixed
+    /// `client_worker`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clients: Vec<TenantClientKey>,
     #[serde(default)]
     pub client_uid: Option<u32>,
 }
 
+/// One tenant client key declared under `[[tenants.clients]]`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TenantClientKey {
+    pub token_hash: String,
+    /// When set, placements made with this key always come from this client worker: a
+    /// request that declares another `client_worker` is refused with `403`.
+    #[serde(default)]
+    pub client_worker: Option<String>,
+}
+
+/// What a client token is allowed to do within its tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientKeyMatch {
+    /// The client worker this key is bound to, if any.
+    pub client_worker: Option<String>,
+}
+
 impl TenantConfig {
-    pub fn matches_client_token(&self, token: &str) -> bool {
-        if !self.token_hash.is_empty() && crate::security::verify_token(token, &self.token_hash) {
-            return true;
+    /// Match `token` against this tenant's client keys. A key listed both bound and
+    /// unbound counts as bound, so a binding can never be bypassed.
+    pub fn match_client_token(&self, token: &str) -> Option<ClientKeyMatch> {
+        let verify = |h: &str| !h.is_empty() && crate::security::verify_token(token, h);
+        if let Some(c) = self.clients.iter().find(|c| verify(&c.token_hash)) {
+            return Some(ClientKeyMatch {
+                client_worker: c
+                    .client_worker
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_string),
+            });
         }
-        self.client_token_hashes
-            .iter()
-            .any(|h| !h.is_empty() && crate::security::verify_token(token, h))
+        if verify(&self.token_hash) || self.client_token_hashes.iter().any(|h| verify(h)) {
+            return Some(ClientKeyMatch {
+                client_worker: None,
+            });
+        }
+        None
+    }
+
+    pub fn matches_client_token(&self, token: &str) -> bool {
+        self.match_client_token(token).is_some()
     }
 
     pub fn key_count(&self) -> usize {
-        usize::from(!self.token_hash.is_empty()) + self.client_token_hashes.len()
+        usize::from(!self.token_hash.is_empty())
+            + self.client_token_hashes.len()
+            + self.clients.len()
+    }
+
+    /// Whether `hash` is already one of this tenant's client keys, bound or not.
+    pub fn has_key_hash(&self, hash: &str) -> bool {
+        self.token_hash == hash
+            || self.client_token_hashes.iter().any(|h| h == hash)
+            || self.clients.iter().any(|c| c.token_hash == hash)
     }
 }
 
@@ -273,9 +333,58 @@ pub struct CoordinatorWorkerConfig {
     #[serde(default)]
     pub max_job_mb: Option<u64>,
     /// Optional physical machine identifier shared across tenants running on the same host.
-    /// Defaults to the host extracted from the worker's heartbeat URL.
+    /// Defaults to the host extracted from the worker's URL.
     #[serde(default)]
     pub machine: Option<String>,
+    /// Pinned URL the coordinator itself uses to reach the worker (`url` or
+    /// `advertise_url`), for admission calls. When set, the URL in heartbeats is ignored.
+    /// Set it whenever jobs run as the worker's OS user, since a job could read the worker
+    /// token and heartbeat a URL it controls.
+    #[serde(
+        default,
+        alias = "advertise_url",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub url: Option<String>,
+    /// Pinned URL the coordinator hands to clients in placements and ticket lookups, for
+    /// uploads, jobs and fetches. Defaults to `url`. Clients reach it through the
+    /// `HTTP_PROXY`/`HTTPS_PROXY` of their environment when one is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_url: Option<String>,
+}
+
+impl CoordinatorWorkerConfig {
+    /// Check fields an operator can get wrong in a way that would only show at runtime.
+    pub fn validate(&self) -> Result<()> {
+        for (field, value) in [("url", &self.url), ("client_url", &self.client_url)] {
+            if let Some(url) = value {
+                let u = url.trim();
+                if !(u.starts_with("http://") || u.starts_with("https://")) || u.len() <= 8 {
+                    anyhow::bail!(
+                        "worker {}/{}: {field} must be an http:// or https:// URL, got {url:?}",
+                        self.tenant,
+                        self.name
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The pinned coordinator-side URL without a trailing slash, if one is configured.
+    pub fn pinned_url(&self) -> Option<String> {
+        clean_url(self.url.as_deref())
+    }
+
+    /// The pinned client-side URL without a trailing slash, if one is configured.
+    pub fn pinned_client_url(&self) -> Option<String> {
+        clean_url(self.client_url.as_deref())
+    }
+}
+
+fn clean_url(raw: Option<&str>) -> Option<String> {
+    raw.map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
 }
 
 fn default_speed() -> f64 {
@@ -317,6 +426,10 @@ pub struct CoordinatorConfig {
     pub default_upload_overhead_secs: f64,
     #[serde(default = "default_admission_timeout_secs")]
     pub admission_timeout_secs: u64,
+    /// Longest a local job may wait for its memory turn on its own worker
+    /// (`POST /v1/tickets/{id}/admit`); longer client requests are cut to this.
+    #[serde(default = "default_admission_max_wait_secs")]
+    pub admission_max_wait_secs: u64,
     #[serde(default)]
     pub cache_dir: Option<PathBuf>,
     #[serde(default = "default_max_cache_gb")]
@@ -333,6 +446,9 @@ pub struct CoordinatorConfig {
     pub kinds: HashMap<String, KindConfig>,
     #[serde(default)]
     pub admin_token_hashes: Vec<String>,
+    /// Keys that may only scrape `GET /metrics` (for Prometheus). Admin keys work too.
+    #[serde(default)]
+    pub metrics_token_hashes: Vec<String>,
     #[serde(default)]
     pub tenants: Vec<TenantConfig>,
     #[serde(default)]
@@ -383,6 +499,14 @@ fn default_admission_timeout_secs() -> u64 {
     10
 }
 
+fn default_admission_max_wait_secs() -> u64 {
+    3600
+}
+
+fn default_admission_wait_secs() -> u64 {
+    1800
+}
+
 fn default_max_cache_gb() -> u64 {
     10
 }
@@ -402,6 +526,7 @@ impl Default for CoordinatorConfig {
             default_upload_bytes_per_sec: default_upload_bytes_per_sec(),
             default_upload_overhead_secs: default_upload_overhead_secs(),
             admission_timeout_secs: default_admission_timeout_secs(),
+            admission_max_wait_secs: default_admission_max_wait_secs(),
             cache_dir: None,
             max_cache_gb: default_max_cache_gb(),
             max_cache_bytes: None,
@@ -410,6 +535,7 @@ impl Default for CoordinatorConfig {
             tls_ca_cert: None,
             kinds: default_kinds(),
             admin_token_hashes: Vec::new(),
+            metrics_token_hashes: Vec::new(),
             tenants: Vec::new(),
             workers: Vec::new(),
         }
@@ -503,15 +629,11 @@ impl CoordinatorConfig {
         {
             self.tls_ca_cert = Some(PathBuf::from(v));
         }
-        if let Ok(v) = std::env::var("RELEVO_ADMIN_TOKEN_HASH")
-            && !v.trim().is_empty()
-        {
-            for part in v.split(',') {
-                let h = part.trim();
-                if !h.is_empty() && !self.admin_token_hashes.iter().any(|x| x == h) {
-                    self.admin_token_hashes.push(h.to_string());
-                }
-            }
+        if let Ok(v) = std::env::var("RELEVO_ADMIN_TOKEN_HASH") {
+            append_hash_list(&mut self.admin_token_hashes, &v);
+        }
+        if let Ok(v) = std::env::var("RELEVO_METRICS_TOKEN_HASH") {
+            append_hash_list(&mut self.metrics_token_hashes, &v);
         }
     }
 
@@ -526,6 +648,16 @@ impl CoordinatorConfig {
             .cloned()
             .or_else(|| self.kinds.get("default").cloned())
             .unwrap_or_default()
+    }
+}
+
+/// Append each comma-separated hash in `raw` to `list`, skipping blanks and duplicates.
+fn append_hash_list(list: &mut Vec<String>, raw: &str) {
+    for part in raw.split(',') {
+        let h = part.trim();
+        if !h.is_empty() && !list.iter().any(|x| x == h) {
+            list.push(h.to_string());
+        }
     }
 }
 
@@ -577,7 +709,41 @@ pub struct WorkerConfig {
     pub tls_ca_cert: Option<PathBuf>,
     #[serde(default)]
     pub job_env: HashMap<String, String>,
+    /// Run each job in its own memory-capped cgroup when the worker's cgroup is
+    /// delegated (systemd `Delegate=yes`). Off by default; without delegation it does
+    /// nothing. The cap guards against accidents, not against the job, which runs as
+    /// the worker's user.
+    #[serde(default)]
+    pub job_cgroups: bool,
+    /// Whether processes a job leaves behind (warm build daemons) may outlive it. When
+    /// false, everything left in the job's cgroup is killed when the job ends (without job
+    /// cgroups, its process group). On by default.
+    #[serde(default = "default_true")]
+    pub keep_daemons: bool,
+    /// A job's `memory.max` is its reserved peak times `1 + job_memory_margin`, and never
+    /// below its kind's floor (`job_memory_floor_mb`).
+    #[serde(default = "default_job_memory_margin")]
+    pub job_memory_margin: f64,
+    /// The lowest cap in MB per job kind. A kind not listed uses its built-in floor
+    /// (Gradle: 8000), then the `default` entry, then 1024.
+    #[serde(default)]
+    pub job_memory_floor_mb: HashMap<String, u64>,
 }
+
+fn default_job_memory_margin() -> f64 {
+    0.5
+}
+
+/// The built-in cap floor of a job kind, in MB, when `job_memory_floor_mb` does not set it.
+fn builtin_job_memory_floor_mb(kind: &str) -> Option<u64> {
+    match kind {
+        "gradle" => Some(8000),
+        _ => None,
+    }
+}
+
+/// The cap floor of a kind that neither `job_memory_floor_mb` nor the built-in floors set.
+const DEFAULT_JOB_MEMORY_FLOOR_MB: u64 = 1024;
 
 fn default_worker_bind() -> String {
     "127.0.0.1:7421".to_string()
@@ -638,11 +804,25 @@ impl Default for WorkerConfig {
             tls_key: None,
             tls_ca_cert: None,
             job_env: HashMap::new(),
+            job_cgroups: false,
+            keep_daemons: true,
+            job_memory_margin: default_job_memory_margin(),
+            job_memory_floor_mb: HashMap::new(),
         }
     }
 }
 
 impl WorkerConfig {
+    /// The lowest memory cap of a job of `kind`, in MB.
+    pub fn job_memory_floor_mb(&self, kind: &str) -> u64 {
+        self.job_memory_floor_mb
+            .get(kind)
+            .copied()
+            .or_else(|| builtin_job_memory_floor_mb(kind))
+            .or_else(|| self.job_memory_floor_mb.get("default").copied())
+            .unwrap_or(DEFAULT_JOB_MEMORY_FLOOR_MB)
+    }
+
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let mut cfg = match path {
             Some(p) => {
@@ -654,7 +834,22 @@ impl WorkerConfig {
             None => Self::default(),
         };
         cfg.apply_env();
+        cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Settings that cannot work together.
+    pub fn validate(&self) -> Result<()> {
+        // What a job leaves running dies with it, and a daemon a job starts serves the
+        // whole user: with two jobs at once, the end of one would kill a daemon (the
+        // Kotlin daemon, an adb server, sccache) the other one uses.
+        if !self.keep_daemons && self.max_jobs > 1 {
+            anyhow::bail!(
+                "keep_daemons = false needs max_jobs = 1 (it is {}): what a job leaves running is killed when it ends, and a daemon one job starts (the Kotlin daemon, an adb server, sccache) serves every build of the user, so it would die while another job uses it; run one job at a time per worker user, or keep daemons",
+                self.max_jobs
+            );
+        }
+        Ok(())
     }
 
     pub fn apply_env(&mut self) {
@@ -751,6 +946,38 @@ impl WorkerConfig {
         if let Ok(v) = std::env::var("RELEVO_CACHE") {
             self.enable_build_cache = matches!(v.as_str(), "1" | "true" | "TRUE");
         }
+        if let Ok(v) = std::env::var("RELEVO_KEEP_DAEMONS") {
+            match v.to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => self.keep_daemons = true,
+                "0" | "false" | "no" | "off" => self.keep_daemons = false,
+                _ => {}
+            }
+        }
+        if let Ok(v) = std::env::var("RELEVO_JOB_CGROUPS") {
+            match v.to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => self.job_cgroups = true,
+                "0" | "false" | "no" | "off" => self.job_cgroups = false,
+                _ => {}
+            }
+        }
+        if let Ok(v) = std::env::var("RELEVO_JOB_MEMORY_MARGIN")
+            && let Ok(parsed) = v.parse::<f64>()
+            && parsed.is_finite()
+            && parsed >= 0.0
+        {
+            self.job_memory_margin = parsed;
+        }
+        if let Ok(v) = std::env::var("RELEVO_JOB_MEMORY_FLOOR_MB") {
+            // `kind=mb` pairs separated by commas, such as `gradle=8000,default=2048`.
+            for pair in v.split(',') {
+                if let Some((kind, mb)) = pair.split_once('=')
+                    && let Ok(mb) = mb.trim().parse::<u64>()
+                    && !kind.trim().is_empty()
+                {
+                    self.job_memory_floor_mb.insert(kind.trim().to_string(), mb);
+                }
+            }
+        }
         if let Ok(v) = std::env::var("RELEVO_TLS_CERT")
             && !v.is_empty()
         {
@@ -805,10 +1032,15 @@ pub struct ClientConfig {
     pub connect_timeout_secs: u64,
     #[serde(default = "default_request_timeout_secs")]
     pub request_timeout_secs: u64,
+    /// An upload or fetch fails when no byte moves for this many seconds.
     #[serde(default = "default_sync_timeout_secs")]
     pub sync_timeout_secs: u64,
     #[serde(default = "default_stream_idle_timeout_secs")]
     pub stream_idle_timeout_secs: u64,
+    /// Longest a local job waits for its memory turn on the client's own worker before it
+    /// runs anyway (the coordinator may cut it to its `admission_max_wait_secs`).
+    #[serde(default = "default_admission_wait_secs")]
+    pub admission_wait_secs: u64,
     #[serde(default)]
     pub enable_build_cache: bool,
     #[serde(default = "default_true")]
@@ -817,8 +1049,15 @@ pub struct ClientConfig {
     pub tls_ca_cert: Option<PathBuf>,
     #[serde(default = "default_kinds", deserialize_with = "deserialize_kinds")]
     pub kinds: HashMap<String, KindConfig>,
+    /// Names of client environment variables a remote job gets. `RELEVO_FORWARD_ENV` (a
+    /// `:`-separated list), when set, replaces it.
     #[serde(default)]
     pub forward_env: Vec<String>,
+    /// Directories outside the workspace that symlinks in it may point into. Such a link,
+    /// owned by the user and pointing at something the user owns, is synced as what it
+    /// points to, and fetched outputs are written through it. Other links are skipped.
+    #[serde(default)]
+    pub follow_links: Vec<PathBuf>,
 }
 
 fn default_coordinator_url() -> String {
@@ -861,6 +1100,7 @@ impl Default for ClientConfig {
             request_timeout_secs: default_request_timeout_secs(),
             sync_timeout_secs: default_sync_timeout_secs(),
             stream_idle_timeout_secs: default_stream_idle_timeout_secs(),
+            admission_wait_secs: default_admission_wait_secs(),
             enable_build_cache: false,
             build_cache_push: true,
             tls_ca_cert: None,
@@ -871,6 +1111,7 @@ impl Default for ClientConfig {
                 "JAVA_OPTS".to_string(),
                 "TERM".to_string(),
             ],
+            follow_links: Vec::new(),
         }
     }
 }
@@ -940,6 +1181,24 @@ impl ClientConfig {
         {
             self.stream_idle_timeout_secs = parsed;
         }
+        if let Ok(v) = std::env::var("RELEVO_ADMISSION_WAIT_SECS")
+            && let Ok(parsed) = v.parse()
+        {
+            self.admission_wait_secs = parsed;
+        }
+        if let Ok(v) = std::env::var("RELEVO_FORWARD_ENV") {
+            self.forward_env = v
+                .split(':')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(String::from)
+                .collect();
+        }
+        if let Some(v) = std::env::var_os("RELEVO_FOLLOW_LINKS") {
+            self.follow_links = std::env::split_paths(&v)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+        }
         if let Ok(v) = std::env::var("RELEVO_CACHE") {
             self.enable_build_cache = matches!(v.as_str(), "1" | "true" | "TRUE");
         }
@@ -1002,12 +1261,43 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
         let coord = CoordinatorConfig::load(Some(&root.join("coordinator.toml"))).unwrap();
         assert_eq!(coord.tenants.len(), 1);
+        assert_eq!(coord.tenants[0].clients.len(), 1);
+        assert_eq!(
+            coord.tenants[0].clients[0].client_worker.as_deref(),
+            Some("workstation")
+        );
         assert_eq!(coord.workers.len(), 2);
         assert!(coord.workers.iter().any(|w| w.last_resort));
+        assert_eq!(coord.admission_max_wait_secs, 3600);
 
         let worker = WorkerConfig::load(Some(&root.join("worker.toml"))).unwrap();
         assert_eq!(worker.name, "builder-1");
         assert_eq!(worker.tenant, "dev");
+        assert!(!worker.job_cgroups);
+        assert!((worker.job_memory_margin - 0.5).abs() < 1e-9);
+        assert_eq!(worker.job_memory_floor_mb("gradle"), 8000);
+        assert_eq!(worker.job_memory_floor_mb("lint"), 3000);
+        assert_eq!(worker.job_memory_floor_mb("cargo"), 2048);
+        assert_eq!(WorkerConfig::default().job_memory_floor_mb("cargo"), 1024);
+        assert!(worker.keep_daemons && WorkerConfig::default().keep_daemons);
+        // Killing what a job leaves running needs one job at a time.
+        let lone = WorkerConfig {
+            keep_daemons: false,
+            max_jobs: 1,
+            ..Default::default()
+        };
+        assert!(lone.validate().is_ok());
+        let err = WorkerConfig {
+            max_jobs: 2,
+            ..lone
+        }
+        .validate()
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("keep_daemons = false needs max_jobs = 1"),
+            "{err}"
+        );
         assert_eq!(
             worker.effective_memory_sources(),
             vec![MemorySourceSpec::Simple(MemorySource::Machine)]
@@ -1028,5 +1318,102 @@ memory_sources = [
 
         let client = ClientConfig::load(Some(&root.join("client.toml"))).unwrap();
         assert_eq!(client.client_worker, "workstation");
+        assert_eq!(client.admission_wait_secs, 1800);
+        assert_eq!(client.sync_timeout_secs, 300);
+        assert_eq!(
+            client.follow_links,
+            vec![PathBuf::from("~/src/shared-libs")]
+        );
+        // Kind settings merge over the built-in kinds; only Gradle reruns by default.
+        assert!(client.kind_config("cargo").rerun_after_cap_kill);
+        assert_eq!(client.kind_config("cargo").fetch, vec!["target/release/**"]);
+        assert!(client.kind_config("gradle").rerun_after_cap_kill);
+        assert!(!client.kind_config("kotlin").rerun_after_cap_kill);
+    }
+
+    #[test]
+    fn tenant_clients_bind_keys_and_keep_unbound_keys_working() {
+        let raw = r#"
+[[tenants]]
+name = "ua"
+client_token_hashes = ["HASH_FREE"]
+
+[[tenants.clients]]
+token_hash = "HASH_BOUND"
+client_worker = "sanson-ua"
+"#
+        .replace("HASH_FREE", &crate::security::hash_token("free-key"))
+        .replace("HASH_BOUND", &crate::security::hash_token("bound-key"));
+        let cfg: CoordinatorConfig = toml::from_str(&raw).unwrap();
+        let t = &cfg.tenants[0];
+        assert_eq!(t.key_count(), 2);
+        assert_eq!(
+            t.match_client_token("bound-key"),
+            Some(ClientKeyMatch {
+                client_worker: Some("sanson-ua".to_string())
+            })
+        );
+        assert_eq!(
+            t.match_client_token("free-key"),
+            Some(ClientKeyMatch {
+                client_worker: None
+            })
+        );
+        assert_eq!(t.match_client_token("other"), None);
+
+        // A key listed both bound and unbound counts as bound.
+        let mut both = t.clone();
+        both.client_token_hashes
+            .push(crate::security::hash_token("bound-key"));
+        assert_eq!(
+            both.match_client_token("bound-key").unwrap().client_worker,
+            Some("sanson-ua".to_string())
+        );
+    }
+
+    #[test]
+    fn worker_url_pins_accept_url_advertise_url_and_client_url_and_reject_non_http() {
+        let toml_url = r#"
+[[workers]]
+name = "a"
+tenant = "dev"
+token_hash = "blake3:00"
+url = "http://10.0.0.2:7421/"
+
+[[workers]]
+name = "b"
+tenant = "dev"
+token_hash = "blake3:00"
+advertise_url = "https://b.example:7421"
+
+[[workers]]
+name = "c"
+tenant = "dev"
+token_hash = "blake3:00"
+client_url = "http://relevo-c.pasarela.internal:7512/"
+"#;
+        let cfg: CoordinatorConfig = toml::from_str(toml_url).unwrap();
+        assert_eq!(
+            cfg.workers[0].pinned_url().as_deref(),
+            Some("http://10.0.0.2:7421")
+        );
+        assert_eq!(
+            cfg.workers[1].pinned_url().as_deref(),
+            Some("https://b.example:7421")
+        );
+        assert_eq!(cfg.workers[2].pinned_url(), None);
+        assert_eq!(
+            cfg.workers[2].pinned_client_url().as_deref(),
+            Some("http://relevo-c.pasarela.internal:7512")
+        );
+        assert_eq!(cfg.workers[0].pinned_client_url(), None);
+        assert!(cfg.workers.iter().all(|w| w.validate().is_ok()));
+
+        let mut bad = cfg.workers[0].clone();
+        bad.url = Some("10.0.0.2:7421".to_string());
+        assert!(bad.validate().is_err());
+        let mut bad_client = cfg.workers[0].clone();
+        bad_client.client_url = Some("relevo-c.pasarela.internal:7512".to_string());
+        assert!(bad_client.validate().is_err());
     }
 }

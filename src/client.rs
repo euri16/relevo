@@ -3,7 +3,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -13,24 +12,29 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::agent::{RelevoCliError, append_log_bytes};
 use crate::config::ClientConfig;
+use crate::interrupt::{Interrupted, or_signal};
 use crate::memory::sample_process_tree_anon_mb;
 use crate::protocol::{
-    BatchPlacementRequest, BatchPlacementResponse, BatchShardSpec, FetchDownloadRequest,
-    FetchManifestRequest, FetchManifestResponse, JobKey, JobStartRequest, JobStreamEvent,
-    ManifestEntry, ManifestRequest, ManifestResponse, PlacementRequest, PlacementResponse,
-    StatusResponse, TicketFinishRequest,
+    AdmissionOutcome, BatchPlacementRequest, BatchPlacementResponse, BatchShardSpec,
+    FetchDownloadRequest, FetchManifestRequest, FetchManifestResponse, JobKey, JobStartRequest,
+    JobStreamEvent, ManifestEntry, ManifestRequest, ManifestResponse, PlacementRequest,
+    PlacementResponse, StatusResponse, TicketAdmitRequest, TicketAdmitResponse,
+    TicketFinishRequest,
 };
 use crate::runs::{
-    RunMeta, RunResultOutput, ensure_run_dir, extract_errors_and_failures, format_summary_text,
-    generate_run_id, load_run_meta, now_epoch, read_log_text, save_run_meta,
+    RunMeta, RunResultOutput, ensure_run_dir, exit_code, extract_errors_and_failures,
+    format_summary_text, generate_run_id, load_run_meta, now_epoch, read_log_text, save_run_meta,
 };
 use crate::security::{current_uid, verify_dir_ownership};
 use crate::shard::{ShardBy, TestShardPlan, plan_test_shards, summarize_junit_xml};
-use crate::sync::{build_fetch_manifest, build_manifest, pack_zstd_tar, unpack_zstd_tar};
+use crate::sync::{
+    ChannelReader, ChannelWriter, FetchFilter, LinkPolicy, UnpackReport, build_fetch_manifest_with,
+    build_manifest_with, pack_zstd_tar_writer_with, unpack_zstd_tar_reader_filtered,
+};
 use crate::tls;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +45,9 @@ pub struct PlaceOutput {
     pub reason: String,
     pub prepared: bool,
     pub upload_seconds: Option<f64>,
+    /// How a prepared local job's memory turn went (`admitted`, `rejected`, `timed_out`...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +74,115 @@ pub struct TestOptions {
     pub extra_fetch: Vec<String>,
     pub json_output: bool,
     pub command: Vec<String>,
+}
+
+/// How a remote job ended, from its `exit` stream event.
+#[derive(Debug, Clone, Copy)]
+struct JobExit {
+    code: i32,
+    seconds: f64,
+    peak_mb: u64,
+    oom_killed: bool,
+    cap_killed: bool,
+    memory_cap_mb: Option<u64>,
+}
+
+impl JobExit {
+    /// A job that ended without an exit event (cancelled, interrupted or lost).
+    fn interrupted(code: i32) -> Self {
+        Self {
+            code,
+            seconds: 0.0,
+            peak_mb: 0,
+            oom_killed: false,
+            cap_killed: false,
+            memory_cap_mb: None,
+        }
+    }
+
+    fn finish_request(&self, upload_seconds: Option<f64>) -> TicketFinishRequest {
+        TicketFinishRequest {
+            exit: self.code,
+            seconds: self.seconds,
+            peak_mb: self.peak_mb,
+            upload_seconds,
+            oom_killed: self.oom_killed,
+            cap_killed: self.cap_killed,
+        }
+    }
+
+    /// The line printed when the kernel OOM-killed the job on its worker. Whether a job
+    /// killed at its own cap runs again here is said after its outputs are fetched (see
+    /// `rerun_after_cap_kill`).
+    fn oom_note(&self) -> Option<String> {
+        let cap = self
+            .memory_cap_mb
+            .map(|mb| format!(" of {mb} MB"))
+            .unwrap_or_default();
+        if self.cap_killed {
+            Some(format!(
+                "[relevo] the worker killed the job at its memory cap{cap}; relevo will reserve more memory for it next time"
+            ))
+        } else if self.oom_killed {
+            Some(
+                "[relevo] the job was OOM-killed on the worker by a memory limit above its own cap or by the machine running out of memory"
+                    .to_string(),
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Whether the job may run again on this machine: it was killed at its own cap, so the
+    /// worker could not give it the memory it needs this time. [`no_rerun_reason`] and
+    /// [`rerun_with_held_turn`] decide whether it does.
+    fn rerun_after_cap_kill(&self) -> bool {
+        self.cap_killed && self.code != 0
+    }
+}
+
+/// Why a job killed at its memory cap on a worker does not run again here, or `None` when
+/// it may. The command already ran, at least partly, so only a kind that sets
+/// `rerun_after_cap_kill` (one whose commands are safe to run twice, like a Gradle build)
+/// runs again, and never when the user forced the job onto that worker.
+fn no_rerun_reason(cfg: &ClientConfig, req: &PlacementRequest) -> Option<String> {
+    if !cfg.kind_config(&req.kind).rerun_after_cap_kill {
+        return Some(format!(
+            "the {} kind does not set rerun_after_cap_kill, and the command may already have done part of its work",
+            req.kind
+        ));
+    }
+    let forced = req
+        .where_override
+        .clone()
+        .or_else(|| crate::placement::extract_gradle_where(&req.args))
+        .filter(|w| w != "local" && *w != req.client_worker);
+    forced.map(|worker| format!("the run was forced onto {worker}"))
+}
+
+/// Say that a run killed at its memory cap, which may run again here, is not fetched.
+fn note_outputs_left(worker: &str, prefix: &str, log_path: Option<&Path>, quiet: bool) {
+    let note = format!(
+        "{prefix}[relevo] not fetching the outputs of the run killed on {worker}: they are cut short, and it may run again here\n"
+    );
+    if let Some(lp) = log_path {
+        append_log_bytes(lp, note.as_bytes());
+    }
+    if !quiet {
+        eprint!("{note}");
+    }
+}
+
+/// Say why a job killed at its memory cap does not run again here.
+fn report_no_rerun(why: &str, prefix: &str, log_path: Option<&Path>, quiet: bool) -> String {
+    let note = format!("not running it again locally: {why}");
+    if let Some(lp) = log_path {
+        append_log_bytes(lp, format!("[relevo] {note}\n").as_bytes());
+    }
+    if !quiet {
+        eprintln!("{prefix}[relevo] {note}");
+    }
+    note
 }
 
 fn build_http_client(cfg: &ClientConfig) -> Result<reqwest::Client> {
@@ -188,6 +304,40 @@ pub async fn place(
         .with_context(|| format!("directory ownership check failed for {}", abs_dir.display()))?;
 
     let http = build_http_client(cfg)?;
+
+    // A build started from inside a build that holds a memory turn here (a task that runs
+    // gradlew) is part of it: it runs locally under that turn instead of asking for its
+    // own, which would wait for the outer build while the outer build waits for it. Only a
+    // prepared placement takes a turn, so only it looks. A record whose ticket the
+    // coordinator no longer has (its build could not say it ended) is dropped and the next
+    // one up is looked for, but only when this key placed it: any other key gets `404` for
+    // a live ticket too, so its record stays (until its process ends, its build finishes or
+    // it ages out) and its turn is used.
+    let key = crate::turns::key_fingerprint(&cfg.coordinator_url, &cfg.token);
+    for _ in 0..if prepare { 8 } else { 0 } {
+        let Some(turn) = crate::turns::held_by_ancestor() else {
+            break;
+        };
+        if turn.key == key
+            && ticket_is_active(&http, cfg, &turn.ticket, request_timeout(cfg)).await == Some(false)
+        {
+            crate::turns::forget(&turn.ticket);
+        } else {
+            return Ok(PlaceOutput {
+                worker: turn.worker.clone(),
+                ticket: None,
+                local: true,
+                reason: format!(
+                    "inside a build that holds a memory turn on {}; using its turn",
+                    turn.worker
+                ),
+                prepared: false,
+                upload_seconds: None,
+                admission: Some(INHERITED_TURN.to_string()),
+            });
+        }
+    }
+
     let kind_cfg = cfg.kind_config(kind);
     let repo = detect_repo_name(&abs_dir);
     let tasks = extract_tasks(kind, args);
@@ -195,8 +345,14 @@ pub async fn place(
     // Build manifest up front if we might prepare upload, or to estimate directory size.
     let abs_for_scan = abs_dir.clone();
     let excludes_for_scan = kind_cfg.excludes.clone();
+    let links_for_scan = link_policy(cfg);
     let (manifest, dir_size_bytes) = match tokio::task::spawn_blocking(move || {
-        build_manifest(&abs_for_scan, &excludes_for_scan, true)
+        build_manifest_with(
+            &abs_for_scan,
+            &excludes_for_scan,
+            true,
+            links_for_scan.as_ref(),
+        )
     })
     .await
     {
@@ -209,6 +365,7 @@ pub async fn place(
                 reason: format!("workspace scan failed ({err}); running locally"),
                 prepared: false,
                 upload_seconds: None,
+                admission: None,
             });
         }
         Err(_) => {
@@ -219,6 +376,7 @@ pub async fn place(
                 reason: "workspace scan failed; running locally".to_string(),
                 prepared: false,
                 upload_seconds: None,
+                admission: None,
             });
         }
     };
@@ -247,10 +405,48 @@ pub async fn place(
                 reason: format!("coordinator unavailable ({err}); running locally"),
                 prepared: false,
                 upload_seconds: None,
+                admission: None,
             });
         }
     };
+    if prepare {
+        tokio::spawn(forget_gone_turns_of_other_namespaces(
+            http.clone(),
+            cfg.clone(),
+            key,
+        ));
+    }
 
+    if placement.local && prepare {
+        // A prepared local job (the Gradle init script) takes its memory turn before
+        // Gradle goes on, renewing the ticket while it waits.
+        let renewer = spawn_ticket_renewer(
+            http.clone(),
+            cfg.coordinator_url.clone(),
+            cfg.token.clone(),
+            placement.ticket.clone(),
+            cfg.renew_interval_secs,
+        );
+        let admission =
+            take_local_turn(&http, cfg, &placement.ticket, &placement.worker, true).await;
+        renewer.abort();
+        let admission = admission?;
+        record_held_turn(
+            cfg,
+            &placement.ticket,
+            &placement.worker,
+            admission.as_deref(),
+        );
+        return Ok(PlaceOutput {
+            worker: placement.worker,
+            ticket: Some(placement.ticket),
+            local: true,
+            reason: placement.reason,
+            prepared: false,
+            upload_seconds: None,
+            admission,
+        });
+    }
     if placement.local || !prepare {
         return Ok(PlaceOutput {
             worker: placement.worker,
@@ -259,6 +455,7 @@ pub async fn place(
             reason: placement.reason,
             prepared: false,
             upload_seconds: None,
+            admission: None,
         });
     }
 
@@ -266,25 +463,23 @@ pub async fn place(
     // Gradle touches startParameter.
     let Some(worker_url) = placement.worker_url.as_deref() else {
         cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
-        return Ok(PlaceOutput {
-            worker: cfg.client_worker.clone(),
-            ticket: None,
-            local: true,
-            reason: "remote worker missing URL; falling back to local".to_string(),
-            prepared: false,
-            upload_seconds: None,
-        });
+        return place_local_fallback(
+            &http,
+            cfg,
+            &req,
+            "remote worker missing URL; falling back to local".to_string(),
+        )
+        .await;
     };
     let Some(job_token) = placement.job_token.as_deref() else {
         cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
-        return Ok(PlaceOutput {
-            worker: cfg.client_worker.clone(),
-            ticket: None,
-            local: true,
-            reason: "remote placement missing job token; falling back to local".to_string(),
-            prepared: false,
-            upload_seconds: None,
-        });
+        return place_local_fallback(
+            &http,
+            cfg,
+            &req,
+            "remote placement missing job token; falling back to local".to_string(),
+        )
+        .await;
     };
 
     // 1. Confirm worker is reachable via /health.
@@ -297,17 +492,11 @@ pub async fn place(
         .unwrap_or(false);
     if !health_ok {
         cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
-        return Ok(PlaceOutput {
-            worker: cfg.client_worker.clone(),
-            ticket: None,
-            local: true,
-            reason: format!(
-                "worker '{}' unreachable; falling back to local",
-                placement.worker
-            ),
-            prepared: false,
-            upload_seconds: None,
-        });
+        let reason = format!(
+            "worker '{}' unreachable; falling back to local",
+            placement.worker
+        );
+        return place_local_fallback(&http, cfg, &req, reason).await;
     }
 
     // 2. Upload workspace files while renewing the ticket so large/slow uploads (>60s)
@@ -319,7 +508,7 @@ pub async fn place(
         placement.ticket.clone(),
         cfg.renew_interval_secs,
     );
-    let upload_res = sync_up(
+    let upload_res = or_signal(sync_up(
         &http,
         cfg,
         worker_url,
@@ -328,9 +517,17 @@ pub async fn place(
         &abs_dir,
         &manifest,
         &kind_cfg.excludes,
-    )
+        Some(&placement.worker),
+    ))
     .await;
     renewer.abort();
+    let upload_res = match upload_res {
+        Ok(res) => res,
+        Err(interrupted) => {
+            cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
+            return Err(interrupted.into());
+        }
+    };
 
     match upload_res {
         Ok(upload_secs) => Ok(PlaceOutput {
@@ -340,21 +537,279 @@ pub async fn place(
             reason: placement.reason,
             prepared: true,
             upload_seconds: Some(upload_secs),
+            admission: None,
         }),
         Err(err) => {
             cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
-            Ok(PlaceOutput {
-                worker: cfg.client_worker.clone(),
-                ticket: None,
-                local: true,
-                reason: format!(
-                    "upload to '{}' failed ({err}); falling back to local",
-                    placement.worker
-                ),
-                prepared: false,
-                upload_seconds: None,
-            })
+            let reason = format!(
+                "upload to '{}' failed ({err}); falling back to local",
+                placement.worker
+            );
+            place_local_fallback(&http, cfg, &req, reason).await
         }
+    }
+}
+
+/// A local placement taken for a job whose remote path failed, with its memory turn.
+struct LocalTurn {
+    placement: PlacementResponse,
+    admission: Option<String>,
+    /// Renews the ticket until aborted.
+    renewer: JoinHandle<()>,
+}
+
+/// Get a local placement for a job whose remote path failed and take its memory turn on
+/// the client's own worker, so the fallback waits for room like any local job. `None`
+/// when the coordinator cannot give one; the job then runs without a turn.
+async fn take_fallback_turn(
+    http: &reqwest::Client,
+    cfg: &ClientConfig,
+    req: &PlacementRequest,
+    announce: bool,
+) -> Result<Option<LocalTurn>, Interrupted> {
+    if let Some(code) = crate::interrupt::received() {
+        return Err(Interrupted(code));
+    }
+    let mut local_req = req.clone();
+    local_req.where_override = Some("local".to_string());
+    let placement = match request_placement(http, cfg, &local_req).await {
+        Ok(p) if p.local => p,
+        Ok(p) => {
+            cancel_ticket_best_effort(http, cfg, &p.ticket).await;
+            return Ok(None);
+        }
+        Err(err) => {
+            warn!(error = %err, "no local placement for the fallback");
+            if announce {
+                eprintln!(
+                    "[relevo] coordinator unavailable for a local turn ({err}); running locally without one"
+                );
+            }
+            return Ok(None);
+        }
+    };
+    let renewer = spawn_ticket_renewer(
+        http.clone(),
+        cfg.coordinator_url.clone(),
+        cfg.token.clone(),
+        placement.ticket.clone(),
+        cfg.renew_interval_secs,
+    );
+    let admission =
+        take_local_turn(http, cfg, &placement.ticket, &placement.worker, announce).await;
+    if admission.is_err() {
+        renewer.abort();
+    }
+    Ok(Some(LocalTurn {
+        placement,
+        admission: admission?,
+        renewer,
+    }))
+}
+
+/// Run a job on this machine after its remote path failed: take its memory turn first
+/// (see [`take_fallback_turn`]), then await `run`, which runs the job and measures it,
+/// and finish the local ticket with the measurements. Returns the exit code and the
+/// local ticket, if one was placed.
+async fn run_with_fallback_turn(
+    http: &reqwest::Client,
+    cfg: &ClientConfig,
+    req: &PlacementRequest,
+    announce: bool,
+    run: impl std::future::Future<Output = Result<(i32, f64, u64)>>,
+) -> Result<(i32, Option<String>)> {
+    let turn = take_fallback_turn(http, cfg, req, announce).await?;
+    let Some(turn) = turn else {
+        return run.await.map(|(code, _, _)| (code, None));
+    };
+    run_with_turn(http, cfg, turn, run).await
+}
+
+/// Run a job killed at its memory cap again on this machine, once, with a memory turn
+/// held on the client's own worker (outcome `admitted`). Without one it does not run, and
+/// the answer says why.
+async fn rerun_with_held_turn(
+    http: &reqwest::Client,
+    cfg: &ClientConfig,
+    req: &PlacementRequest,
+    announce: bool,
+    run: impl std::future::Future<Output = Result<(i32, f64, u64)>>,
+) -> Result<std::result::Result<(i32, Option<String>), String>> {
+    let Some(turn) = take_fallback_turn(http, cfg, req, announce).await? else {
+        return Ok(Err(
+            "the coordinator gave no local placement to hold a memory turn with".to_string(),
+        ));
+    };
+    if turn.admission.as_deref() != Some(AdmissionOutcome::Admitted.as_str()) {
+        turn.renewer.abort();
+        cancel_ticket_best_effort(http, cfg, &turn.placement.ticket).await;
+        let outcome = turn
+            .admission
+            .unwrap_or_else(|| "no local admission".to_string());
+        return Ok(Err(format!(
+            "no memory turn is held on {} ({outcome})",
+            turn.placement.worker
+        )));
+    }
+    if announce {
+        eprintln!(
+            "[relevo] running it again locally, once, with its memory turn on {}",
+            turn.placement.worker
+        );
+    }
+    run_with_turn(http, cfg, turn, run).await.map(Ok)
+}
+
+/// Await `run` under `turn` and finish the local ticket with its measurements.
+async fn run_with_turn(
+    http: &reqwest::Client,
+    cfg: &ClientConfig,
+    turn: LocalTurn,
+    run: impl std::future::Future<Output = Result<(i32, f64, u64)>>,
+) -> Result<(i32, Option<String>)> {
+    let measured = run.await;
+    turn.renewer.abort();
+    let ticket = turn.placement.ticket;
+    match measured {
+        Ok((code, seconds, peak_mb)) => {
+            let _ = finish_ticket(
+                http,
+                cfg,
+                &ticket,
+                TicketFinishRequest {
+                    exit: code,
+                    seconds,
+                    peak_mb,
+                    upload_seconds: Some(0.0),
+                    oom_killed: false,
+                    cap_killed: false,
+                },
+            )
+            .await;
+            Ok((code, Some(ticket)))
+        }
+        Err(err) => {
+            cancel_ticket_best_effort(http, cfg, &ticket).await;
+            Err(err)
+        }
+    }
+}
+
+/// [`run_with_fallback_turn`] for `relevo run`, whose output may be captured to a log.
+#[allow(clippy::too_many_arguments)]
+async fn run_local_fallback(
+    http: &reqwest::Client,
+    cfg: &ClientConfig,
+    req: &PlacementRequest,
+    dir: &Path,
+    command: &[String],
+    log_path: Option<&Path>,
+    suppress_raw_stdio: bool,
+    announce: bool,
+) -> Result<(i32, Option<String>)> {
+    let run = run_local_measured_capture(dir, command, log_path, suppress_raw_stdio);
+    run_with_fallback_turn(http, cfg, req, announce, run).await
+}
+
+/// What `relevo place` answers when a job falls back to running locally with `reason`:
+/// a local ticket with its memory turn taken when the coordinator gives one.
+async fn place_local_fallback(
+    http: &reqwest::Client,
+    cfg: &ClientConfig,
+    req: &PlacementRequest,
+    reason: String,
+) -> Result<PlaceOutput> {
+    let turn = take_fallback_turn(http, cfg, req, true).await?;
+    let (worker, ticket, admission) = match turn {
+        Some(t) => {
+            t.renewer.abort();
+            record_held_turn(
+                cfg,
+                &t.placement.ticket,
+                &t.placement.worker,
+                t.admission.as_deref(),
+            );
+            (t.placement.worker, Some(t.placement.ticket), t.admission)
+        }
+        None => (cfg.client_worker.clone(), None, None),
+    };
+    Ok(PlaceOutput {
+        worker,
+        ticket,
+        local: true,
+        reason,
+        prepared: false,
+        upload_seconds: None,
+        admission,
+    })
+}
+
+/// The `admission` `relevo place` answers for a build inside another build that holds a
+/// memory turn here, whose turn it uses.
+pub const INHERITED_TURN: &str = "inherited";
+
+/// Record a turn `relevo place` took for the build that called it, when the worker holds
+/// it, so builds started from inside that build find it (see [`crate::turns`]).
+fn record_held_turn(cfg: &ClientConfig, ticket: &str, worker: &str, admission: Option<&str>) {
+    if admission == Some(AdmissionOutcome::Admitted.as_str()) {
+        let key = crate::turns::key_fingerprint(&cfg.coordinator_url, &cfg.token);
+        crate::turns::record(ticket, worker, &key);
+    }
+}
+
+/// Drop the records of builds in other pid namespaces (sandboxed builds) that this key
+/// placed and whose tickets the coordinator no longer has. Their processes cannot be
+/// checked from here, so the coordinator is asked. It is cleanup only (such a build is
+/// never an ancestor), so it runs beside a placement that succeeded and never delays its
+/// answer: up to four records at once, two seconds each, and what is not done when
+/// `relevo place` answers is left for a later one.
+async fn forget_gone_turns_of_other_namespaces(
+    http: reqwest::Client,
+    cfg: ClientConfig,
+    key: String,
+) {
+    let checks = crate::turns::other_namespace_turns(&key)
+        .into_iter()
+        .take(4)
+        .map(|turn| {
+            let (http, cfg) = (&http, &cfg);
+            async move {
+                let active =
+                    ticket_is_active(http, cfg, &turn.ticket, Duration::from_secs(2)).await;
+                if active == Some(false) {
+                    crate::turns::forget(&turn.ticket);
+                }
+            }
+        });
+    futures_util::future::join_all(checks).await;
+}
+
+fn request_timeout(cfg: &ClientConfig) -> Duration {
+    Duration::from_secs(cfg.request_timeout_secs.max(1))
+}
+
+/// Whether the coordinator still has `ticket`: `None` when it cannot say.
+async fn ticket_is_active(
+    http: &reqwest::Client,
+    cfg: &ClientConfig,
+    ticket: &str,
+    timeout: Duration,
+) -> Option<bool> {
+    let resp = http
+        .get(format!(
+            "{}/v1/tickets/{}",
+            cfg.coordinator_url.trim_end_matches('/'),
+            ticket
+        ))
+        .bearer_auth(&cfg.token)
+        .timeout(timeout)
+        .send()
+        .await
+        .ok()?;
+    match resp.status() {
+        s if s.is_success() => Some(true),
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE => Some(false),
+        _ => None,
     }
 }
 
@@ -509,6 +964,26 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
     let mut fetch_globs = kind_cfg.fetch.clone();
     fetch_globs.extend(opts.extra_fetch.iter().cloned());
 
+    // The job's placement request. A fallback to local asks for a local placement with
+    // it, to take the job's memory turn.
+    let mut job_req = PlacementRequest {
+        kind: opts.kind.clone(),
+        key: JobKey {
+            repo: detect_repo_name(&abs_dir),
+            tasks: extract_tasks(&opts.kind, &opts.command),
+        },
+        dir: abs_dir.to_string_lossy().into_owned(),
+        client_worker: cfg.client_worker.clone(),
+        args: opts.command.clone(),
+        dir_size_bytes: None,
+        where_override: opts.where_override.clone().or_else(|| {
+            std::env::var("RELEVO_WHERE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        }),
+    };
+    let announce = !(opts.json_output || opts.detached_id.is_some());
+
     let (placement, prebuilt_manifest) = if let Some(ticket_id) = &opts.ticket {
         match fetch_existing_ticket(&http, cfg, ticket_id).await {
             Ok(p) => (Some(p), None),
@@ -517,17 +992,21 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 if !suppress_raw_stdio {
                     eprintln!("[relevo] {reason}");
                 }
-                let code = run_local_capture(
+                let (code, ticket) = run_local_fallback(
+                    &http,
+                    cfg,
+                    &job_req,
                     &abs_dir,
                     &opts.command,
                     log_path.as_deref(),
                     suppress_raw_stdio,
+                    announce,
                 )
                 .await?;
                 return Ok(finish_output(
                     cfg.client_worker.clone(),
                     true,
-                    None,
+                    ticket,
                     reason,
                     code,
                 ));
@@ -536,8 +1015,14 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
     } else {
         let abs_for_scan = abs_dir.clone();
         let excludes_for_scan = kind_cfg.excludes.clone();
+        let links_for_scan = link_policy(cfg);
         let (manifest, dir_size_bytes) = match tokio::task::spawn_blocking(move || {
-            build_manifest(&abs_for_scan, &excludes_for_scan, true)
+            build_manifest_with(
+                &abs_for_scan,
+                &excludes_for_scan,
+                true,
+                links_for_scan.as_ref(),
+            )
         })
         .await
         {
@@ -547,17 +1032,21 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 if !suppress_raw_stdio {
                     eprintln!("[relevo] {reason}");
                 }
-                let code = run_local_capture(
+                let (code, ticket) = run_local_fallback(
+                    &http,
+                    cfg,
+                    &job_req,
                     &abs_dir,
                     &opts.command,
                     log_path.as_deref(),
                     suppress_raw_stdio,
+                    announce,
                 )
                 .await?;
                 return Ok(finish_output(
                     cfg.client_worker.clone(),
                     true,
-                    None,
+                    ticket,
                     reason,
                     code,
                 ));
@@ -567,42 +1056,29 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 if !suppress_raw_stdio {
                     eprintln!("[relevo] {reason}");
                 }
-                let code = run_local_capture(
+                let (code, ticket) = run_local_fallback(
+                    &http,
+                    cfg,
+                    &job_req,
                     &abs_dir,
                     &opts.command,
                     log_path.as_deref(),
                     suppress_raw_stdio,
+                    announce,
                 )
                 .await?;
                 return Ok(finish_output(
                     cfg.client_worker.clone(),
                     true,
-                    None,
+                    ticket,
                     reason,
                     code,
                 ));
             }
         };
 
-        let repo = detect_repo_name(&abs_dir);
-        let tasks = extract_tasks(&opts.kind, &opts.command);
-        let where_override = opts.where_override.clone().or_else(|| {
-            std::env::var("RELEVO_WHERE")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        });
-
-        let req = PlacementRequest {
-            kind: opts.kind.clone(),
-            key: JobKey { repo, tasks },
-            dir: abs_dir.to_string_lossy().into_owned(),
-            client_worker: cfg.client_worker.clone(),
-            args: opts.command.clone(),
-            dir_size_bytes: Some(dir_size_bytes),
-            where_override,
-        };
-
-        match request_placement(&http, cfg, &req).await {
+        job_req.dir_size_bytes = Some(dir_size_bytes);
+        match request_placement(&http, cfg, &job_req).await {
             Ok(p) => (Some(p), Some(manifest)),
             Err(err) => {
                 let reason = format!("coordinator unavailable ({err}); running locally");
@@ -668,6 +1144,15 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
     );
 
     if placement.local {
+        take_local_turn(
+            &http,
+            cfg,
+            &placement.ticket,
+            &placement.worker,
+            !(opts.json_output || opts.detached_id.is_some()),
+        )
+        .await
+        .inspect_err(|_| renewer.abort())?;
         let (code, seconds, peak_mb) = run_local_measured_capture(
             &abs_dir,
             &opts.command,
@@ -685,6 +1170,8 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 seconds,
                 peak_mb,
                 upload_seconds: Some(0.0),
+                oom_killed: false,
+                cap_killed: false,
             },
         )
         .await;
@@ -704,17 +1191,21 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         if !suppress_raw_stdio {
             eprintln!("[relevo] {reason}");
         }
-        let code = run_local_capture(
+        let (code, ticket) = run_local_fallback(
+            &http,
+            cfg,
+            &job_req,
             &abs_dir,
             &opts.command,
             log_path.as_deref(),
             suppress_raw_stdio,
+            announce,
         )
         .await?;
         return Ok(finish_output(
             cfg.client_worker.clone(),
             true,
-            None,
+            ticket,
             reason,
             code,
         ));
@@ -726,17 +1217,21 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         if !suppress_raw_stdio {
             eprintln!("[relevo] {reason}");
         }
-        let code = run_local_capture(
+        let (code, ticket) = run_local_fallback(
+            &http,
+            cfg,
+            &job_req,
             &abs_dir,
             &opts.command,
             log_path.as_deref(),
             suppress_raw_stdio,
+            announce,
         )
         .await?;
         return Ok(finish_output(
             cfg.client_worker.clone(),
             true,
-            None,
+            ticket,
             reason,
             code,
         ));
@@ -751,12 +1246,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         if lifeline_silent {
             return;
         }
-        let lifeline_secs = std::env::var("RELEVO_LIFELINE_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(10)
-            .max(1);
-        let mut interval = tokio::time::interval(Duration::from_secs(lifeline_secs));
+        let mut interval = tokio::time::interval(Duration::from_secs(lifeline_secs()));
         interval.tick().await;
         let t0 = Instant::now();
         loop {
@@ -783,8 +1273,14 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             None => {
                 let abs_for_scan = abs_dir.clone();
                 let excludes_for_scan = kind_cfg.excludes.clone();
+                let links_for_scan = link_policy(cfg);
                 tokio::task::spawn_blocking(move || {
-                    build_manifest(&abs_for_scan, &excludes_for_scan, true)
+                    build_manifest_with(
+                        &abs_for_scan,
+                        &excludes_for_scan,
+                        true,
+                        links_for_scan.as_ref(),
+                    )
                 })
                 .await
                 .context("manifest scan panicked")??
@@ -792,7 +1288,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             }
         };
 
-        match sync_up(
+        let uploaded = or_signal(sync_up(
             &http,
             cfg,
             &worker_url,
@@ -801,9 +1297,19 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             &abs_dir,
             &manifest,
             &kind_cfg.excludes,
-        )
-        .await
-        {
+            None,
+        ))
+        .await;
+        let uploaded = match uploaded {
+            Ok(uploaded) => uploaded,
+            Err(interrupted) => {
+                lifeline_task.abort();
+                renewer.abort();
+                cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
+                return Err(interrupted.into());
+            }
+        };
+        match uploaded {
             Ok(secs) => Some(secs),
             Err(err) => {
                 lifeline_task.abort();
@@ -816,17 +1322,21 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 if !suppress_raw_stdio {
                     eprintln!("[relevo] {reason}");
                 }
-                let code = run_local_capture(
+                let (code, ticket) = run_local_fallback(
+                    &http,
+                    cfg,
+                    &job_req,
                     &abs_dir,
                     &opts.command,
                     log_path.as_deref(),
                     suppress_raw_stdio,
+                    announce,
                 )
                 .await?;
                 return Ok(finish_output(
                     cfg.client_worker.clone(),
                     true,
-                    None,
+                    ticket,
                     reason,
                     code,
                 ));
@@ -877,17 +1387,21 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             if !suppress_raw_stdio {
                 eprintln!("[relevo] {reason}");
             }
-            let code = run_local_capture(
+            let (code, ticket) = run_local_fallback(
+                &http,
+                cfg,
+                &job_req,
                 &abs_dir,
                 &opts.command,
                 log_path.as_deref(),
                 suppress_raw_stdio,
+                announce,
             )
             .await?;
             return Ok(finish_output(
                 cfg.client_worker.clone(),
                 true,
-                None,
+                ticket,
                 reason,
                 code,
             ));
@@ -902,17 +1416,21 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             if !suppress_raw_stdio {
                 eprintln!("[relevo] {reason}");
             }
-            let code = run_local_capture(
+            let (code, ticket) = run_local_fallback(
+                &http,
+                cfg,
+                &job_req,
                 &abs_dir,
                 &opts.command,
                 log_path.as_deref(),
                 suppress_raw_stdio,
+                announce,
             )
             .await?;
             return Ok(finish_output(
                 cfg.client_worker.clone(),
                 true,
-                None,
+                ticket,
                 reason,
                 code,
             ));
@@ -921,7 +1439,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
 
     let mut started_job_id: Option<String> = None;
     let mut last_seq: u64 = 0;
-    let mut exit_info: Option<(i32, f64, u64)> = None;
+    let mut exit_info: Option<JobExit> = None;
 
     let stream_outcome = consume_job_stream(
         start_resp,
@@ -958,17 +1476,21 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             if !suppress_raw_stdio {
                 eprintln!("[relevo] {reason}");
             }
-            let code = run_local_capture(
+            let (code, ticket) = run_local_fallback(
+                &http,
+                cfg,
+                &job_req,
                 &abs_dir,
                 &opts.command,
                 log_path.as_deref(),
                 suppress_raw_stdio,
+                announce,
             )
             .await?;
             return Ok(finish_output(
                 cfg.client_worker.clone(),
                 true,
-                None,
+                ticket,
                 reason,
                 code,
             ));
@@ -1020,7 +1542,23 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         );
     }
 
+    let exit = exit_info.unwrap_or(JobExit::interrupted(1));
+    let mut code = exit.code;
+    let mut reason = placement.reason.clone();
+    let mut interrupted = false;
+    // A run that will run again here leaves its outputs on the worker: a kill at the cap
+    // cut them short, and fetched they would come first, newer than the workspace.
+    let may_rerun = exit.rerun_after_cap_kill() && no_rerun_reason(cfg, &job_req).is_none();
+    if may_rerun {
+        note_outputs_left(
+            &placement.worker,
+            "",
+            log_path.as_deref(),
+            suppress_raw_stdio,
+        );
+    }
     if !fetch_globs.is_empty()
+        && !may_rerun
         && let Err(err) = sync_down(
             &http,
             cfg,
@@ -1032,37 +1570,93 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         )
         .await
     {
-        warn!(error = %err, "artifact fetch failed");
-        if !suppress_raw_stdio {
-            eprintln!("[relevo] warning: failed to fetch artifacts: {err}");
+        let failure = fetch_failure(&placement.worker, exit.code, &err);
+        warn!(error = %format!("{err:#}"), command_exit = exit.code, "output fetch failed");
+        if let Some(lp) = &log_path {
+            append_log_bytes(lp, format!("[relevo] error: {failure}\n").as_bytes());
         }
+        if !suppress_raw_stdio {
+            eprintln!("[relevo] error: {failure}");
+        }
+        reason = format!("{reason}; {failure}");
+        code = fetch_failed_code(exit.code, &err);
+        interrupted = err.downcast_ref::<Interrupted>().is_some();
     }
 
     renewer.abort();
 
-    let (code, seconds, peak_mb) = exit_info.unwrap_or((1, 0.0, 0));
     let _ = finish_ticket(
         &http,
         cfg,
         &placement.ticket,
-        TicketFinishRequest {
-            exit: code,
-            seconds,
-            peak_mb,
-            upload_seconds,
-        },
+        exit.finish_request(upload_seconds),
     )
     .await;
+
+    if exit.rerun_after_cap_kill() && !interrupted {
+        let rerun = match no_rerun_reason(cfg, &job_req) {
+            Some(why) => Err(why),
+            None => {
+                let run = run_local_measured_capture(
+                    &abs_dir,
+                    &opts.command,
+                    log_path.as_deref(),
+                    suppress_raw_stdio,
+                );
+                rerun_with_held_turn(&http, cfg, &job_req, announce, run).await?
+            }
+        };
+        match rerun {
+            Ok((code, ticket)) => {
+                let reason = format!(
+                    "killed at its memory cap on {}; ran again locally",
+                    placement.worker
+                );
+                return Ok(finish_output(
+                    cfg.client_worker.clone(),
+                    true,
+                    ticket,
+                    reason,
+                    code,
+                ));
+            }
+            Err(why) => {
+                let note = report_no_rerun(&why, "", log_path.as_deref(), suppress_raw_stdio);
+                reason = format!("{reason}; killed at its memory cap; {note}");
+            }
+        }
+    }
 
     Ok(finish_output(
         placement.worker,
         false,
         Some(placement.ticket),
-        placement.reason,
+        reason,
         code,
     ))
 }
 
+/// What to say when fetching a remote command's outputs failed.
+fn fetch_failure(worker: &str, command_exit: i32, err: &anyhow::Error) -> String {
+    format!(
+        "the command exited {command_exit} on {worker}, but fetching its outputs failed ({err:#}); \
+         outputs fetched before the failure are whole, the others were left as they were"
+    )
+}
+
+/// The run's exit code when the fetch failed: 130 or 143 when Ctrl-C or SIGTERM stopped
+/// it, else the command's own when it failed, else [`exit_code::FETCH_FAILED`].
+fn fetch_failed_code(command_exit: i32, err: &anyhow::Error) -> i32 {
+    if let Some(Interrupted(code)) = err.downcast_ref::<Interrupted>() {
+        *code
+    } else if command_exit != 0 {
+        command_exit
+    } else {
+        exit_code::FETCH_FAILED
+    }
+}
+
+/// A fetch stopped by Ctrl-C (130) or SIGTERM (143).
 /// Run a command through relevo and return its exit code.
 pub async fn run(cfg: &ClientConfig, opts: RunOptions) -> Result<i32> {
     let out = run_detailed(cfg, opts).await?;
@@ -1074,7 +1668,7 @@ async fn consume_job_stream(
     resp: reqwest::Response,
     job_id_out: &mut Option<String>,
     last_seq: &mut u64,
-    exit_info: &mut Option<(i32, f64, u64)>,
+    exit_info: &mut Option<JobExit>,
     http: &reqwest::Client,
     worker_url: &str,
     job_token: &str,
@@ -1084,38 +1678,17 @@ async fn consume_job_stream(
 ) -> Result<()> {
     let mut stream = resp.bytes_stream();
     let mut pending = Vec::new();
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
-
-    #[cfg(unix)]
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let signal = crate::interrupt::signal();
+    tokio::pin!(signal);
 
     loop {
-        let term_fut = async {
-            #[cfg(unix)]
-            if let Some(s) = sigterm.as_mut() {
-                s.recv().await;
-                return;
-            }
-            std::future::pending::<()>().await;
-        };
-
         tokio::select! {
-            _ = &mut ctrl_c => {
+            code = &mut signal => {
                 if let Some(jid) = job_id_out.as_deref() {
                     let del_url = format!("{}/v1/jobs/{}", worker_url.trim_end_matches('/'), jid);
                     let _ = http.delete(del_url).bearer_auth(job_token).timeout(Duration::from_secs(5)).send().await;
                 }
-                *exit_info = Some((130, 0.0, 0));
-                return Ok(());
-            }
-            _ = term_fut => {
-                if let Some(jid) = job_id_out.as_deref() {
-                    let del_url = format!("{}/v1/jobs/{}", worker_url.trim_end_matches('/'), jid);
-                    let _ = http.delete(del_url).bearer_auth(job_token).timeout(Duration::from_secs(5)).send().await;
-                }
-                *exit_info = Some((143, 0.0, 0));
+                *exit_info = Some(JobExit::interrupted(code));
                 return Ok(());
             }
             timed = tokio::time::timeout(idle_timeout, stream.next()) => {
@@ -1176,7 +1749,7 @@ fn handle_stream_event(
     ev: JobStreamEvent,
     job_id_out: &mut Option<String>,
     last_seq: &mut u64,
-    exit_info: &mut Option<(i32, f64, u64)>,
+    exit_info: &mut Option<JobExit>,
     log_path: Option<&Path>,
     suppress_raw_stdio: bool,
 ) -> Result<()> {
@@ -1225,9 +1798,28 @@ fn handle_stream_event(
             code,
             seconds,
             peak_mb,
+            oom_killed,
+            cap_killed,
+            memory_cap_mb,
         } => {
             *last_seq = seq;
-            *exit_info = Some((code, seconds, peak_mb));
+            let exit = JobExit {
+                code,
+                seconds,
+                peak_mb,
+                oom_killed,
+                cap_killed,
+                memory_cap_mb,
+            };
+            if let Some(note) = exit.oom_note() {
+                if let Some(lp) = log_path {
+                    append_log_bytes(lp, format!("{note}\n").as_bytes());
+                }
+                if !suppress_raw_stdio {
+                    eprintln!("{note}");
+                }
+            }
+            *exit_info = Some(exit);
         }
         JobStreamEvent::Error { message } => {
             if let Some(lp) = log_path {
@@ -1241,6 +1833,9 @@ fn handle_stream_event(
     Ok(())
 }
 
+/// Bring the worker's copy of the workspace up to date: send the manifest, then stream
+/// the files the worker lacks as a zstd tar. `announce` names the worker in progress
+/// lines printed while the upload runs (for callers whose stderr is read as progress).
 #[allow(clippy::too_many_arguments)]
 async fn sync_up(
     http: &reqwest::Client,
@@ -1251,6 +1846,7 @@ async fn sync_up(
     dir: &Path,
     manifest: &[ManifestEntry],
     excludes: &[String],
+    announce: Option<&str>,
 ) -> Result<f64> {
     let start = Instant::now();
     let base = worker_url.trim_end_matches('/');
@@ -1280,27 +1876,211 @@ async fn sync_up(
     );
 
     if !diff.needed.is_empty() {
-        let dir_owned = dir.to_path_buf();
-        let needed = diff.needed.clone();
-        let compressed = tokio::task::spawn_blocking(move || pack_zstd_tar(&dir_owned, &needed))
-            .await
-            .context("tar pack panicked")??;
-
-        let up_resp = http
-            .post(format!("{base}/v1/workspaces/{workspace_hash}/upload"))
-            .bearer_auth(job_token)
-            .timeout(Duration::from_secs(cfg.sync_timeout_secs.max(10)))
-            .header("content-type", "application/zstd")
-            .body(compressed)
-            .send()
-            .await
-            .context("upload request failed")?;
-        if !up_resp.status().is_success() {
-            anyhow::bail!("upload returned HTTP {}", up_resp.status());
-        }
+        upload_stream(
+            http,
+            &format!("{base}/v1/workspaces/{workspace_hash}/upload"),
+            job_token,
+            dir,
+            diff.needed,
+            link_policy(cfg),
+            transfer_idle(cfg),
+            announce,
+        )
+        .await?;
     }
 
     Ok(start.elapsed().as_secs_f64())
+}
+
+/// Chunks in flight between the tar packer or unpacker and the HTTP body. With zstd
+/// writing about 128 KiB at a time, this bounds a transfer's buffers to a few MiB.
+const TRANSFER_CHANNEL_CHUNKS: usize = 8;
+
+/// How long a transfer may go without moving a byte (`sync_timeout_secs`).
+fn transfer_idle(cfg: &ClientConfig) -> Duration {
+    Duration::from_secs(cfg.sync_timeout_secs.max(1))
+}
+
+/// Bytes a transfer has moved and when it last moved some, for the no-progress watchdog
+/// and the progress lines.
+#[derive(Clone)]
+struct TransferProgress {
+    bytes: Arc<std::sync::atomic::AtomicU64>,
+    last_moved: Arc<std::sync::Mutex<Instant>>,
+}
+
+impl TransferProgress {
+    fn new() -> Self {
+        Self {
+            bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_moved: Arc::new(std::sync::Mutex::new(Instant::now())),
+        }
+    }
+
+    fn moved(&self, n: usize) {
+        self.bytes
+            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        *self.last_moved.lock().unwrap() = Instant::now();
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.last_moved.lock().unwrap().elapsed()
+    }
+}
+
+/// Resolve once `progress` has not moved for `idle`. With `announce`, print a progress
+/// line every `RELEVO_LIFELINE_SECS`.
+async fn stall_watchdog(
+    progress: &TransferProgress,
+    idle: Duration,
+    announce: Option<(&str, &str)>,
+) {
+    let tick = Duration::from_millis(250).min(idle);
+    let every = Duration::from_secs(lifeline_secs());
+    let mut last_line = Instant::now();
+    loop {
+        tokio::time::sleep(tick).await;
+        if progress.idle_for() >= idle {
+            return;
+        }
+        if let Some((verb, worker)) = announce
+            && last_line.elapsed() >= every
+        {
+            last_line = Instant::now();
+            eprintln!(
+                "[relevo] {verb} {worker} ({:.1} MB so far)",
+                progress.bytes() as f64 / 1_048_576.0
+            );
+        }
+    }
+}
+
+/// Stream `paths` under `dir` to `url` as a zstd tar, packed while it is sent, so memory
+/// stays bounded whatever the workspace's size. Fails when no byte moves for `idle`
+/// rather than after a fixed total time.
+#[allow(clippy::too_many_arguments)]
+async fn upload_stream(
+    http: &reqwest::Client,
+    url: &str,
+    job_token: &str,
+    dir: &Path,
+    paths: Vec<String>,
+    links: Option<LinkPolicy>,
+    idle: Duration,
+    announce: Option<&str>,
+) -> Result<()> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<bytes::Bytes, std::io::Error>>(
+        TRANSFER_CHANNEL_CHUNKS,
+    );
+    let dir_owned = dir.to_path_buf();
+    let pack = tokio::task::spawn_blocking(move || {
+        let fail = tx.clone();
+        let packed =
+            pack_zstd_tar_writer_with(&dir_owned, &paths, ChannelWriter::new(tx), links.as_ref());
+        if let Err(e) = &packed {
+            // End the body with an error so the request fails instead of sending a
+            // truncated archive.
+            let _ = fail.blocking_send(Err(std::io::Error::other(format!("{e:#}"))));
+        }
+        packed
+    });
+
+    let progress = TransferProgress::new();
+    let counted = progress.clone();
+    let body = tokio_stream::wrappers::ReceiverStream::new(rx).map(move |chunk| {
+        if let Ok(bytes) = &chunk {
+            counted.moved(bytes.len());
+        }
+        chunk
+    });
+    let send = http
+        .post(url)
+        .bearer_auth(job_token)
+        .header("content-type", "application/zstd")
+        .body(reqwest::Body::wrap_stream(body))
+        .send();
+    let sent = tokio::select! {
+        sent = send => sent,
+        _ = stall_watchdog(&progress, idle, announce.map(|w| ("uploading to", w))) => {
+            anyhow::bail!("upload made no progress for {}s", idle.as_secs());
+        }
+    };
+    let packed = pack.await.context("tar pack panicked")?;
+    let resp = match (sent, packed) {
+        (Err(e), Err(pack_err)) if !format!("{pack_err:#}").contains("receiver closed") => {
+            return Err(pack_err.context(format!("packing the upload failed ({e})")));
+        }
+        (Err(e), _) => return Err(anyhow::Error::new(e).context("upload request failed")),
+        (Ok(_), Err(pack_err)) => return Err(pack_err.context("packing the upload failed")),
+        (Ok(resp), Ok(())) => resp,
+    };
+    if !resp.status().is_success() {
+        anyhow::bail!("upload returned HTTP {}", resp.status());
+    }
+    Ok(())
+}
+
+/// Read a zstd tar response and unpack it into `dir` as it arrives, so memory stays
+/// bounded whatever the outputs' size. Fails when no byte arrives for `idle`.
+/// Stream a fetch download into `dir`, writing only the entries `only` allows (all of
+/// them when `None`).
+async fn download_unpack(
+    mut resp: reqwest::Response,
+    dir: &Path,
+    links: Option<LinkPolicy>,
+    idle: Duration,
+    only: Option<FetchFilter>,
+) -> Result<UnpackReport> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<bytes::Bytes, String>>(
+        TRANSFER_CHANNEL_CHUNKS,
+    );
+    let dir_extract = dir.to_path_buf();
+    let unpack = tokio::task::spawn_blocking(move || {
+        unpack_zstd_tar_reader_filtered(
+            &dir_extract,
+            ChannelReader::new(rx),
+            links.as_ref(),
+            only.as_ref(),
+        )
+    });
+    let feed = async {
+        loop {
+            match tokio::time::timeout(idle, resp.chunk()).await {
+                Err(_) => {
+                    let _ = tx.send(Err("download stalled".to_string())).await;
+                    anyhow::bail!("fetch made no progress for {}s", idle.as_secs());
+                }
+                Ok(Err(e)) => {
+                    let _ = tx.send(Err(e.to_string())).await;
+                    return Err(anyhow::Error::new(e).context("fetch download failed"));
+                }
+                Ok(Ok(None)) => return Ok(()),
+                // A closed channel means the unpacker stopped; its error is reported below.
+                Ok(Ok(Some(chunk))) => {
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    };
+    // On Ctrl-C or SIGTERM the unpacker is told to stop and waited for, so it removes the
+    // temporary file it was writing before the run exits.
+    let fed: Result<()> = tokio::select! {
+        fed = feed => fed,
+        code = crate::interrupt::signal() => {
+            let _ = tx.try_send(Err("interrupted".to_string()));
+            Err(anyhow::Error::new(Interrupted(code)))
+        }
+    };
+    drop(tx);
+    let unpacked = unpack.await.context("fetch unpack panicked")?;
+    fed?;
+    unpacked
 }
 
 async fn sync_down(
@@ -1315,10 +2095,12 @@ async fn sync_down(
     let base = worker_url.trim_end_matches('/');
     let dir_owned = dir.to_path_buf();
     let globs_owned = globs.to_vec();
-    let local_files =
-        tokio::task::spawn_blocking(move || build_fetch_manifest(&dir_owned, &globs_owned))
-            .await
-            .context("fetch scan panicked")??;
+    let links = link_policy(cfg);
+    let local_files = tokio::task::spawn_blocking(move || {
+        build_fetch_manifest_with(&dir_owned, &globs_owned, links.as_ref())
+    })
+    .await
+    .context("fetch scan panicked")??;
 
     let fm_resp = http
         .post(format!(
@@ -1338,29 +2120,70 @@ async fn sync_down(
     }
     let diff: FetchManifestResponse = fm_resp.json().await?;
 
-    if !diff.needed.is_empty() {
-        let dl_resp = http
+    // Only paths that match the fetch globs are asked for, and only those are written.
+    let (filter, refused) = FetchFilter::new(globs, diff.needed)?;
+    warn_unrequested("offered", &refused);
+    if !filter.is_empty() {
+        let idle = transfer_idle(cfg);
+        let request = http
             .post(format!(
                 "{base}/v1/workspaces/{workspace_hash}/fetch-download"
             ))
             .bearer_auth(job_token)
-            .timeout(Duration::from_secs(cfg.sync_timeout_secs.max(10)))
-            .json(&FetchDownloadRequest { paths: diff.needed })
-            .send()
+            .json(&FetchDownloadRequest {
+                paths: filter.paths(),
+            })
+            .send();
+        let dl_resp = tokio::time::timeout(idle, request)
             .await
+            .map_err(|_| anyhow::anyhow!("fetch-download got no answer for {}s", idle.as_secs()))?
             .context("fetch-download request failed")?;
         if !dl_resp.status().is_success() {
             anyhow::bail!("fetch-download returned HTTP {}", dl_resp.status());
         }
-        let bytes = dl_resp.bytes().await?;
-        let dir_extract = dir.to_path_buf();
-        tokio::task::spawn_blocking(move || unpack_zstd_tar(&dir_extract, &bytes))
-            .await
-            .context("fetch unpack panicked")??;
+        let report = download_unpack(dl_resp, dir, link_policy(cfg), idle, Some(filter)).await?;
+        warn_unrequested("sent", &report.skipped);
+        if !report.replaced_links.is_empty() {
+            warn!(
+                count = report.replaced_links.len(),
+                "fetched files replaced symlinks the user cannot write through"
+            );
+            eprintln!(
+                "[relevo] warning: {} fetched file(s) replaced a symlink that points where you cannot write: {}",
+                report.replaced_links.len(),
+                report.replaced_links.join(", ")
+            );
+        }
     }
 
     // Never delete pre-existing local files on fetch (for example a release artifact built locally).
     Ok(())
+}
+
+/// Warn about files a worker `verb` (offered or sent) that the fetch did not ask for and
+/// so did not write.
+fn warn_unrequested(verb: &str, paths: &[String]) {
+    if paths.is_empty() {
+        return;
+    }
+    const SHOWN: usize = 5;
+    let mut list = paths
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > SHOWN {
+        list.push_str(&format!(" and {} more", paths.len() - SHOWN));
+    }
+    warn!(
+        count = paths.len(),
+        "worker {verb} files the fetch did not ask for"
+    );
+    eprintln!(
+        "[relevo] warning: the worker {verb} {} file(s) outside the fetch request, not written: {list}",
+        paths.len()
+    );
 }
 
 /// Run a sharded test suite concurrently across multiple workers using
@@ -1412,8 +2235,14 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
 
     let abs_for_scan = abs_dir.clone();
     let excludes_for_scan = kind_cfg.excludes.clone();
+    let links_for_scan = link_policy(cfg);
     let (manifest, dir_size_bytes) = match tokio::task::spawn_blocking(move || {
-        build_manifest(&abs_for_scan, &excludes_for_scan, true)
+        build_manifest_with(
+            &abs_for_scan,
+            &excludes_for_scan,
+            true,
+            links_for_scan.as_ref(),
+        )
     })
     .await
     {
@@ -1429,7 +2258,7 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
     };
 
     let repo = detect_repo_name(&abs_dir);
-    let where_override = std::env::var("RELEVO_WHERE")
+    let batch_where = std::env::var("RELEVO_WHERE")
         .ok()
         .filter(|s| !s.trim().is_empty());
 
@@ -1438,7 +2267,7 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
         dir: abs_dir.to_string_lossy().into_owned(),
         client_worker: cfg.client_worker.clone(),
         dir_size_bytes: Some(dir_size_bytes),
-        where_override,
+        where_override: batch_where.clone(),
         shards: plans
             .iter()
             .map(|p| BatchShardSpec {
@@ -1495,6 +2324,7 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
                 &abs_dir,
                 &manifest,
                 &kind_cfg.excludes,
+                None,
             )
             .await
             .map_err(|e| e.to_string()),
@@ -1507,6 +2337,7 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
         plans.into_iter().map(|p| (p.shard_id.clone(), p)).collect();
 
     let mut join_set = tokio::task::JoinSet::new();
+    let reruns = Arc::new(tokio::sync::Mutex::new(()));
     for sp in batch_resp.shards {
         let Some(plan) = plan_by_id.get(&sp.shard_id).cloned() else {
             continue;
@@ -1517,6 +2348,20 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
         let kind_clone = opts.kind.clone();
         let fetch_clone = fetch_globs.clone();
         let upload_result = synced_workers.get(&sp.placement.worker).cloned();
+        // The shard's own request, for a local placement if it falls back.
+        let shard_req = PlacementRequest {
+            kind: opts.kind.clone(),
+            key: JobKey {
+                repo: repo.clone(),
+                tasks: plan.tasks.clone(),
+            },
+            dir: abs_dir.to_string_lossy().into_owned(),
+            client_worker: cfg.client_worker.clone(),
+            args: plan.command.clone(),
+            dir_size_bytes: Some(dir_size_bytes),
+            where_override: batch_where.clone(),
+        };
+        let reruns = Arc::clone(&reruns);
 
         join_set.spawn(async move {
             execute_one_shard(
@@ -1528,6 +2373,8 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
                 plan,
                 sp.placement,
                 upload_result,
+                shard_req,
+                reruns,
             )
             .await
         });
@@ -1607,6 +2454,8 @@ async fn execute_one_shard(
     plan: TestShardPlan,
     placement: PlacementResponse,
     upload_result: Option<Result<f64, String>>,
+    req: PlacementRequest,
+    reruns: Arc<tokio::sync::Mutex<()>>,
 ) -> Result<(String, String, i32)> {
     let prefix = format!("[{} @ {}] ", plan.shard_id, placement.worker);
     eprintln!(
@@ -1623,6 +2472,9 @@ async fn execute_one_shard(
     );
 
     if placement.local {
+        take_local_turn(&http, &cfg, &placement.ticket, &placement.worker, true)
+            .await
+            .inspect_err(|_| renewer.abort())?;
         let (code, seconds, peak_mb) =
             run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env).await?;
         renewer.abort();
@@ -1635,6 +2487,8 @@ async fn execute_one_shard(
                 seconds,
                 peak_mb,
                 upload_seconds: Some(0.0),
+                oom_killed: false,
+                cap_killed: false,
             },
         )
         .await;
@@ -1650,8 +2504,8 @@ async fn execute_one_shard(
                 "[relevo] {} upload to {} failed ({err}); falling back to local",
                 plan.shard_id, placement.worker
             );
-            let (code, _, _) =
-                run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env).await?;
+            let run = run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env);
+            let (code, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
             return Ok((plan.shard_id, cfg.client_worker, code));
         }
         None => None,
@@ -1662,8 +2516,8 @@ async fn execute_one_shard(
     else {
         renewer.abort();
         cancel_ticket_best_effort(&http, &cfg, &placement.ticket).await;
-        let (code, _, _) =
-            run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env).await?;
+        let run = run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env);
+        let (code, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
         return Ok((plan.shard_id, cfg.client_worker, code));
     };
 
@@ -1707,8 +2561,8 @@ async fn execute_one_shard(
                 placement.worker,
                 r.status()
             );
-            let (code, _, _) =
-                run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env).await?;
+            let run = run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env);
+            let (code, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
             return Ok((plan.shard_id, cfg.client_worker, code));
         }
         Err(err) => {
@@ -1718,13 +2572,13 @@ async fn execute_one_shard(
                 "[relevo] {} worker {} failed before start ({err}); falling back to local",
                 plan.shard_id, placement.worker
             );
-            let (code, _, _) =
-                run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env).await?;
+            let run = run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env);
+            let (code, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
             return Ok((plan.shard_id, cfg.client_worker, code));
         }
     };
 
-    let mut exit_info: Option<(i32, f64, u64)> = None;
+    let mut exit_info: Option<JobExit> = None;
     let mut stream = start_resp.bytes_stream();
     let mut pending = Vec::new();
     while let Some(Ok(chunk)) = stream.next().await {
@@ -1758,9 +2612,23 @@ async fn execute_one_shard(
                         code,
                         seconds,
                         peak_mb,
+                        oom_killed,
+                        cap_killed,
+                        memory_cap_mb,
                         ..
                     } => {
-                        exit_info = Some((code, seconds, peak_mb));
+                        let exit = JobExit {
+                            code,
+                            seconds,
+                            peak_mb,
+                            oom_killed,
+                            cap_killed,
+                            memory_cap_mb,
+                        };
+                        if let Some(note) = exit.oom_note() {
+                            eprintln!("{prefix}{note}");
+                        }
+                        exit_info = Some(exit);
                     }
                     _ => {}
                 }
@@ -1768,9 +2636,18 @@ async fn execute_one_shard(
         }
     }
 
+    let exit = exit_info.unwrap_or(JobExit::interrupted(1));
+    let mut code = exit.code;
+    let mut interrupted = false;
+    // A shard that will run again here leaves its outputs on the worker (see run_detailed).
+    let may_rerun = exit.rerun_after_cap_kill() && no_rerun_reason(&cfg, &req).is_none();
+    if may_rerun {
+        note_outputs_left(&placement.worker, &prefix, None, false);
+    }
     // Fetch test results without deleting sibling shards' or local files.
-    if !fetch_globs.is_empty() {
-        let _ = sync_down(
+    if !fetch_globs.is_empty()
+        && !may_rerun
+        && let Err(err) = sync_down(
             &http,
             &cfg,
             &worker_url,
@@ -1779,23 +2656,40 @@ async fn execute_one_shard(
             &abs_dir,
             &fetch_globs,
         )
-        .await;
+        .await
+    {
+        eprintln!(
+            "{prefix}[relevo] error: {}",
+            fetch_failure(&placement.worker, exit.code, &err)
+        );
+        code = fetch_failed_code(exit.code, &err);
+        interrupted = err.downcast_ref::<Interrupted>().is_some();
     }
 
     renewer.abort();
-    let (code, seconds, peak_mb) = exit_info.unwrap_or((1, 0.0, 0));
     let _ = finish_ticket(
         &http,
         &cfg,
         &placement.ticket,
-        TicketFinishRequest {
-            exit: code,
-            seconds,
-            peak_mb,
-            upload_seconds: upload_secs,
-        },
+        exit.finish_request(upload_secs),
     )
     .await;
+
+    if exit.rerun_after_cap_kill() && !interrupted {
+        let why = match no_rerun_reason(&cfg, &req) {
+            Some(why) => why,
+            None => {
+                // Shards run again one at a time, each with its own turn.
+                let _one_at_a_time = reruns.lock().await;
+                let run = run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env);
+                match rerun_with_held_turn(&http, &cfg, &req, true, run).await? {
+                    Ok((code, _)) => return Ok((plan.shard_id, cfg.client_worker, code)),
+                    Err(why) => why,
+                }
+            }
+        };
+        report_no_rerun(&why, &prefix, None, false);
+    }
 
     Ok((plan.shard_id, placement.worker, code))
 }
@@ -1805,6 +2699,9 @@ async fn run_local_measured_with_env(
     command: &[String],
     extra_env: &[(String, String)],
 ) -> Result<(i32, f64, u64)> {
+    if let Some(code) = crate::interrupt::received() {
+        return Ok((code, 0.0, 0));
+    }
     let start = Instant::now();
     let mut cmd = Command::new(&command[0]);
     if command.len() > 1 {
@@ -1818,30 +2715,17 @@ async fn run_local_measured_with_env(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    let own_group = crate::interrupt::prepare_child(&mut cmd);
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn local command '{}'", command[0]))?;
 
-    let pid = child.id().unwrap_or(0);
-    let peak = Arc::new(AtomicU64::new(0));
-    let mut ticker = tokio::time::interval(Duration::from_secs(1));
-    let status = loop {
-        tokio::select! {
-            res = child.wait() => break res?,
-            _ = ticker.tick() => {
-                if pid > 0 {
-                    let mb = sample_process_tree_anon_mb(pid);
-                    peak.fetch_max(mb, Ordering::Relaxed);
-                }
-            }
-        }
-    };
-
-    Ok((
-        status.code().unwrap_or(1),
-        start.elapsed().as_secs_f64(),
-        peak.load(Ordering::Relaxed),
-    ))
+    let mut peak = 0;
+    let code = crate::interrupt::wait_child(&mut child, own_group, |pid| {
+        peak = peak.max(sample_process_tree_anon_mb(pid));
+    })
+    .await?;
+    Ok((code, start.elapsed().as_secs_f64(), peak))
 }
 
 async fn request_placement(
@@ -1894,6 +2778,168 @@ async fn fetch_existing_ticket(
     resp.json::<PlacementResponse>()
         .await
         .context("invalid ticket response")
+}
+
+/// Take a local job's memory turn on the client's own worker before it runs, through
+/// `POST /v1/tickets/{id}/admit`, for up to `admission_wait_secs`. The caller keeps the
+/// ticket renewed. Asks again every few seconds while the answer is `waiting`, printing a
+/// `[relevo] waiting for a memory turn` line each time when `announce` is set (the Gradle
+/// init script reads those lines as progress). Never fails: a refusal, a timeout or an
+/// error means the job runs without a turn. Returns the outcome to report, or `None`
+/// when the coordinator does not offer local admission.
+async fn take_local_turn(
+    http: &reqwest::Client,
+    cfg: &ClientConfig,
+    ticket: &str,
+    worker: &str,
+    announce: bool,
+) -> Result<Option<String>, Interrupted> {
+    let url = format!(
+        "{}/v1/tickets/{}/admit",
+        cfg.coordinator_url.trim_end_matches('/'),
+        ticket
+    );
+    let answer_within = lifeline_secs().min(60);
+    let deadline = Instant::now() + Duration::from_secs(cfg.admission_wait_secs + 120);
+    let note = |msg: String| {
+        if announce {
+            eprintln!("[relevo] {msg}");
+        } else {
+            info!("{msg}");
+        }
+    };
+    let mut failures = 0u32;
+    // On Ctrl-C or SIGTERM the wait ends and the ticket is cancelled, which withdraws it.
+    let interrupted = async |code: i32| {
+        cancel_ticket_best_effort(http, cfg, ticket).await;
+        Interrupted(code)
+    };
+    let answer = loop {
+        let asked = or_signal(async {
+            let r = http
+                .post(&url)
+                .bearer_auth(&cfg.token)
+                .timeout(Duration::from_secs(answer_within + 30))
+                .json(&TicketAdmitRequest {
+                    wait_secs: Some(cfg.admission_wait_secs),
+                    answer_within_secs: Some(answer_within),
+                })
+                .send()
+                .await?;
+            let status = r.status();
+            if status.is_success() {
+                Ok((status, Some(r.json::<TicketAdmitResponse>().await)))
+            } else {
+                Ok((status, None))
+            }
+        })
+        .await;
+        let resp: reqwest::Result<_> = match asked {
+            Ok(resp) => resp,
+            Err(Interrupted(code)) => return Err(interrupted(code).await),
+        };
+        let err = match resp {
+            Ok((status, Some(answer))) if status.is_success() => match answer {
+                Ok(a) if a.outcome == AdmissionOutcome::Waiting => {
+                    failures = 0;
+                    if Instant::now() >= deadline {
+                        break None;
+                    }
+                    note(format!(
+                        "waiting for a memory turn on {worker} ({:.0}s so far)",
+                        a.waited_secs
+                    ));
+                    continue;
+                }
+                Ok(a) => break Some(a),
+                Err(e) => format!("unreadable answer: {e}"),
+            },
+            Ok((status, _))
+                if status == reqwest::StatusCode::NOT_FOUND
+                    || status == reqwest::StatusCode::METHOD_NOT_ALLOWED =>
+            {
+                debug!(ticket, %status, "coordinator offers no local admission");
+                return Ok(None);
+            }
+            Ok((status, _)) => format!("coordinator answered {status}"),
+            Err(e) => e.to_string(),
+        };
+        failures += 1;
+        if failures >= 5 || Instant::now() >= deadline {
+            note(format!(
+                "could not take a memory turn on {worker} ({err}); running locally anyway"
+            ));
+            return Ok(Some(AdmissionOutcome::Unavailable.as_str().to_string()));
+        }
+        if let Err(Interrupted(code)) = or_signal(tokio::time::sleep(Duration::from_secs(2))).await
+        {
+            return Err(interrupted(code).await);
+        }
+    };
+    let Some(answer) = answer else {
+        note(format!(
+            "no memory turn on {worker} in time; running locally anyway"
+        ));
+        return Ok(Some(AdmissionOutcome::TimedOut.as_str().to_string()));
+    };
+    let waited = answer.waited_secs;
+    let why = answer
+        .reason
+        .as_deref()
+        .map(|r| format!(": {r}"))
+        .unwrap_or_default();
+    match answer.outcome {
+        AdmissionOutcome::Admitted if waited >= 1.0 => {
+            note(format!("memory turn on {worker} after {waited:.0}s"))
+        }
+        AdmissionOutcome::Admitted | AdmissionOutcome::NoHook | AdmissionOutcome::Waiting => {}
+        AdmissionOutcome::Rejected => note(format!(
+            "{worker} gave no memory turn (rejected{why}); running locally anyway"
+        )),
+        AdmissionOutcome::TimedOut => note(format!(
+            "no memory turn on {worker} after {waited:.0}s; running locally anyway"
+        )),
+        AdmissionOutcome::NotHeld => note(format!(
+            "{worker} cannot hold a memory turn for local jobs (an older worker); running locally without one"
+        )),
+        AdmissionOutcome::Cancelled | AdmissionOutcome::Unavailable => note(format!(
+            "could not take a memory turn on {worker} ({}{why}); running locally anyway",
+            answer.outcome.as_str()
+        )),
+    }
+    Ok(Some(answer.outcome.as_str().to_string()))
+}
+
+/// The symlinks this client follows when syncing (`follow_links`), with `~/` expanded;
+/// `None` when it follows none.
+fn link_policy(cfg: &ClientConfig) -> Option<LinkPolicy> {
+    if cfg.follow_links.is_empty() {
+        return None;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let roots: Vec<PathBuf> = cfg
+        .follow_links
+        .iter()
+        .map(|p| match (p.strip_prefix("~"), &home) {
+            (Ok(rest), Some(home)) => home.join(rest),
+            _ => p.clone(),
+        })
+        .collect();
+    let policy = LinkPolicy::new(&roots);
+    if policy.is_empty() {
+        warn!("none of the follow_links directories exists; symlinks are not followed");
+        return None;
+    }
+    Some(policy)
+}
+
+/// Seconds between progress lines (`RELEVO_LIFELINE_SECS`, default 10).
+fn lifeline_secs() -> u64 {
+    std::env::var("RELEVO_LIFELINE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(10)
+        .max(1)
 }
 
 fn spawn_ticket_renewer(
@@ -1998,6 +3044,8 @@ pub async fn ticket_finish_once(
     seconds: f64,
     peak_mb: u64,
 ) -> Result<()> {
+    // The build that held this ticket's turn has ended, so no later build is inside it.
+    crate::turns::forget(ticket_id);
     let http = build_http_client(cfg)?;
     let url = format!(
         "{}/v1/tickets/{}",
@@ -2013,6 +3061,8 @@ pub async fn ticket_finish_once(
             seconds,
             peak_mb,
             upload_seconds: Some(0.0),
+            oom_killed: false,
+            cap_killed: false,
         })
         .send()
         .await
@@ -2078,6 +3128,9 @@ async fn run_local_measured_capture(
     log_path: Option<&Path>,
     suppress_raw_stdio: bool,
 ) -> Result<(i32, f64, u64)> {
+    if let Some(code) = crate::interrupt::received() {
+        return Ok((code, 0.0, 0));
+    }
     let start = Instant::now();
     let mut cmd = Command::new(&command[0]);
     if command.len() > 1 {
@@ -2098,6 +3151,7 @@ async fn run_local_measured_capture(
         cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
     }
 
+    let own_group = crate::interrupt::prepare_child(&mut cmd);
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn local command '{}'", command[0]))?;
@@ -2148,20 +3202,11 @@ async fn run_local_measured_capture(
         None
     };
 
-    let pid = child.id().unwrap_or(0);
-    let peak = Arc::new(AtomicU64::new(0));
-    let mut ticker = tokio::time::interval(Duration::from_secs(1));
-    let status = loop {
-        tokio::select! {
-            res = child.wait() => break res?,
-            _ = ticker.tick() => {
-                if pid > 0 {
-                    let mb = sample_process_tree_anon_mb(pid);
-                    peak.fetch_max(mb, Ordering::Relaxed);
-                }
-            }
-        }
-    };
+    let mut peak = 0;
+    let code = crate::interrupt::wait_child(&mut child, own_group, |pid| {
+        peak = peak.max(sample_process_tree_anon_mb(pid));
+    })
+    .await?;
 
     if let Some(t) = out_task {
         let _ = t.await;
@@ -2170,29 +3215,28 @@ async fn run_local_measured_capture(
         let _ = t.await;
     }
 
-    Ok((
-        status.code().unwrap_or(1),
-        start.elapsed().as_secs_f64(),
-        peak.load(Ordering::Relaxed),
-    ))
+    Ok((code, start.elapsed().as_secs_f64(), peak))
 }
 
 /// Run a command directly in `dir` with inherited stdio (fallback path).
 async fn run_local_plain(dir: &Path, command: &[String]) -> Result<i32> {
+    if let Some(code) = crate::interrupt::received() {
+        return Ok(code);
+    }
     let mut cmd = Command::new(&command[0]);
     if command.len() > 1 {
         cmd.args(&command[1..]);
     }
-    let status = cmd
-        .current_dir(dir)
+    cmd.current_dir(dir)
         .env("RELEVO_ACTIVE", "1")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .await
+        .stderr(Stdio::inherit());
+    let own_group = crate::interrupt::prepare_child(&mut cmd);
+    let mut child = cmd
+        .spawn()
         .with_context(|| format!("failed to run local command '{}'", command[0]))?;
-    Ok(status.code().unwrap_or(1))
+    Ok(crate::interrupt::wait_child(&mut child, own_group, |_| {}).await?)
 }
 
 /// Format a human-readable table for `relevo status`.
@@ -2271,6 +3315,126 @@ pub fn format_status_table(s: &StatusResponse) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::pack_zstd_tar;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::routing::post;
+
+    /// Write `len` bytes that zstd cannot shrink.
+    fn write_noise(path: &Path, len: usize) {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut left = len;
+        while left > 0 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let bytes = x.to_le_bytes();
+            let n = left.min(8);
+            f.write_all(&bytes[..n]).unwrap();
+            left -= n;
+        }
+        f.flush().unwrap();
+    }
+
+    async fn serve(app: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn transfers_stream_and_fail_only_when_no_byte_moves() {
+        let src = tempfile::tempdir().unwrap();
+        write_noise(&src.path().join("big.bin"), 48 << 20);
+        write_noise(&src.path().join("small.bin"), 6 << 20);
+        let archive = pack_zstd_tar(src.path(), &["small.bin".to_string()]).unwrap();
+
+        let chunks: Vec<bytes::Bytes> = archive
+            .chunks(64 << 10)
+            .map(bytes::Bytes::copy_from_slice)
+            .collect();
+        let first = chunks[0].clone();
+        let app = Router::new()
+            // Never reads the body: once the socket buffers fill, no byte moves.
+            .route(
+                "/stall-upload",
+                post(|| async {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    "late"
+                }),
+            )
+            // Sends the start of an archive, then nothing.
+            .route(
+                "/stall-download",
+                post(move || {
+                    let first = first.clone();
+                    async move {
+                        let head = futures_util::stream::iter([Ok::<_, std::io::Error>(first)]);
+                        Body::from_stream(head.chain(futures_util::stream::pending()))
+                    }
+                }),
+            )
+            // Sends a whole archive slowly, a chunk every 5 ms.
+            .route(
+                "/download",
+                post(move || {
+                    let chunks = chunks.clone();
+                    async move {
+                        let slow = futures_util::stream::iter(chunks).then(|c| async move {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            Ok::<_, std::io::Error>(c)
+                        });
+                        Body::from_stream(slow)
+                    }
+                }),
+            );
+        let base = serve(app).await;
+        let http = reqwest::Client::new();
+        let idle = Duration::from_secs(1);
+
+        let started = Instant::now();
+        let err = upload_stream(
+            &http,
+            &format!("{base}/stall-upload"),
+            "tok",
+            src.path(),
+            vec!["big.bin".to_string()],
+            None,
+            idle,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("no progress for 1s"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(20));
+
+        let dest = tempfile::tempdir().unwrap();
+        let resp = http
+            .post(format!("{base}/stall-download"))
+            .send()
+            .await
+            .unwrap();
+        let err = download_unpack(resp, dest.path(), None, idle, None)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("no progress for 1s"), "{err:#}");
+
+        // A slow transfer that keeps moving is not cut, and arrives whole.
+        let resp = http.post(format!("{base}/download")).send().await.unwrap();
+        assert_eq!(
+            download_unpack(resp, dest.path(), None, idle, None)
+                .await
+                .unwrap()
+                .written,
+            1
+        );
+        assert_eq!(
+            std::fs::read(dest.path().join("small.bin")).unwrap(),
+            std::fs::read(src.path().join("small.bin")).unwrap()
+        );
+    }
 
     #[test]
     fn strip_credentials_from_git_url() {

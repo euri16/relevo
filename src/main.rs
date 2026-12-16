@@ -11,6 +11,7 @@ use relevo::client::{self, RunOptions, TestOptions};
 use relevo::config::{ClientConfig, CoordinatorConfig, CoordinatorWorkerConfig, WorkerConfig};
 use relevo::coordinator;
 use relevo::gradle;
+use relevo::interrupt::{self, Interrupted};
 use relevo::mcp;
 use relevo::runs::exit_code;
 use relevo::security::hash_token;
@@ -294,6 +295,13 @@ enum AdminAction {
         kinds: Vec<String>,
         #[arg(long)]
         machine: Option<String>,
+        /// Pin the URL the coordinator uses to reach the worker: heartbeats can no longer
+        /// change it. Set it whenever jobs run as the worker's OS user.
+        #[arg(long)]
+        url: Option<String>,
+        /// Pin the URL handed to clients for uploads, jobs and fetches (defaults to --url).
+        #[arg(long)]
+        client_url: Option<String>,
         /// Output JSON
         #[arg(long)]
         json: bool,
@@ -317,6 +325,10 @@ enum AdminAction {
         /// Client token hash (`blake3:...`). If omitted, read from stdin.
         #[arg(long)]
         token_hash: Option<String>,
+        /// Bind the key to this client worker: placements made with it can only come
+        /// from that worker name.
+        #[arg(long)]
+        client_worker: Option<String>,
         /// Output JSON
         #[arg(long)]
         json: bool,
@@ -387,14 +399,20 @@ async fn main() -> ExitCode {
     let is_service = matches!(cli.command, Commands::Coordinator | Commands::Worker);
     init_logging(is_service);
 
-    match dispatch(cli).await {
+    let result = dispatch(cli).await;
+    if let Err(err) = &result {
+        eprintln!("relevo: {err:#}");
+    }
+    // Stopped by Ctrl-C or SIGTERM: everything is cleaned up, so end as a shell expects.
+    interrupt::end_after_signal();
+    match result {
         Ok(code) => ExitCode::from(code as u8),
         Err(err) => {
             let code = err
                 .downcast_ref::<RelevoCliError>()
                 .map(RelevoCliError::exit_code)
+                .or_else(|| err.downcast_ref::<Interrupted>().map(|i| i.0))
                 .unwrap_or(1);
-            eprintln!("relevo: {err:#}");
             ExitCode::from(code as u8)
         }
     }
@@ -431,6 +449,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             json,
             args,
         } => {
+            interrupt::install();
             let cfg = ClientConfig::load(cli.config.as_deref())?;
             let dir = match dir {
                 Some(d) => d,
@@ -485,6 +504,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 return Ok(exit_code::OK);
             }
 
+            interrupt::install();
             let cfg = ClientConfig::load(cli.config.as_deref())?;
             let out = client::run_detailed(
                 &cfg,
@@ -595,6 +615,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             json,
             command,
         } => {
+            interrupt::install();
             let cfg = ClientConfig::load(cli.config.as_deref())?;
             let dir = match dir {
                 Some(d) => d,
@@ -703,6 +724,8 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                     max_job_mb,
                     kinds,
                     machine,
+                    url,
+                    client_url,
                     json,
                 } => {
                     let hash = read_hash_arg_or_stdin(token_hash)?;
@@ -717,7 +740,12 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                         kinds,
                         max_job_mb,
                         machine,
+                        url,
+                        client_url,
                     };
+                    worker_cfg
+                        .validate()
+                        .map_err(|e| RelevoCliError::Usage(e.to_string()))?;
                     agent::admin_upsert_worker(&cfg, &worker_cfg).await?;
                     if json {
                         println!(
@@ -750,12 +778,24 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 AdminAction::AddKey {
                     tenant,
                     token_hash,
+                    client_worker,
                     json,
                 } => {
                     let hash = read_hash_arg_or_stdin(token_hash)?;
-                    let resp = agent::admin_mutate_tenant_key(&cfg, &tenant, &hash, false).await?;
+                    let resp = agent::admin_mutate_tenant_key(
+                        &cfg,
+                        &tenant,
+                        &hash,
+                        client_worker.as_deref(),
+                        false,
+                    )
+                    .await?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&resp)?);
+                    } else if let Some(w) = client_worker {
+                        println!(
+                            "added client key for tenant {tenant}, bound to client worker {w}"
+                        );
                     } else {
                         println!("added client key for tenant {tenant}");
                     }
@@ -766,7 +806,8 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                     json,
                 } => {
                     let hash = read_hash_arg_or_stdin(token_hash)?;
-                    let resp = agent::admin_mutate_tenant_key(&cfg, &tenant, &hash, true).await?;
+                    let resp =
+                        agent::admin_mutate_tenant_key(&cfg, &tenant, &hash, None, true).await?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&resp)?);
                     } else {

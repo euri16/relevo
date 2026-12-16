@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -58,6 +58,72 @@ pub struct NewPlacement<'a> {
     pub created_at: i64,
 }
 
+/// Columns added to `placements` after its first release, with their SQL type. Databases
+/// created earlier get them through `ALTER TABLE` when the store opens.
+const PLACEMENT_ADDED_COLUMNS: &[(&str, &str)] = &[
+    ("oom_killed", "INTEGER NOT NULL DEFAULT 0"),
+    ("admission", "TEXT"),
+    ("cap_killed", "INTEGER NOT NULL DEFAULT 0"),
+];
+
+/// Columns read into a [`PlacementRecord`], in the order `placement_from_row` expects.
+const PLACEMENT_COLUMNS: &str = "id, tenant, kind, repo, tasks_json, dir, client_worker, \
+     chosen_worker, local, policy, reason, warm, expected_peak_mb, expected_duration_secs, \
+     candidates_json, status, created_at, finished_at, exit_code, actual_seconds, \
+     actual_peak_mb, actual_upload_seconds, oom_killed, admission, cap_killed";
+
+fn placement_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlacementRecord> {
+    let tasks_json: String = row.get(4)?;
+    let policy_str: String = row.get(9)?;
+    let candidates_json: String = row.get(14)?;
+    let policy = match policy_str.as_str() {
+        "priority" => PlacementPolicy::Priority,
+        _ => PlacementPolicy::Fastest,
+    };
+    Ok(PlacementRecord {
+        id: row.get(0)?,
+        tenant: row.get(1)?,
+        kind: row.get(2)?,
+        repo: row.get(3)?,
+        tasks: serde_json::from_str(&tasks_json).unwrap_or_default(),
+        dir: row.get(5)?,
+        client_worker: row.get(6)?,
+        chosen_worker: row.get(7)?,
+        local: row.get::<_, i64>(8)? != 0,
+        policy,
+        reason: row.get(10)?,
+        warm: row.get::<_, i64>(11)? != 0,
+        expected_peak_mb: row.get::<_, i64>(12)?.max(0) as u64,
+        expected_duration_secs: row.get(13)?,
+        candidates: serde_json::from_str(&candidates_json).unwrap_or_default(),
+        status: row.get(15)?,
+        created_at: row.get(16)?,
+        finished_at: row.get(17)?,
+        exit_code: row.get(18)?,
+        actual_seconds: row.get(19)?,
+        actual_peak_mb: row.get::<_, Option<i64>>(20)?.map(|v| v.max(0) as u64),
+        actual_upload_seconds: row.get(21)?,
+        oom_killed: row.get::<_, i64>(22)? != 0,
+        admission: row.get(23)?,
+        cap_killed: row.get::<_, i64>(24)? != 0,
+    })
+}
+
+/// Add each of `columns` that `table` does not have yet.
+fn add_missing_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
+    let existing: HashSet<String> = {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        names.collect::<std::result::Result<_, _>>()?
+    };
+    for (name, sql_type) in columns {
+        if !existing.contains(*name) {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {sql_type}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// SQLite-backed coordinator history and EWMA statistics store.
 pub struct Store {
     conn: Mutex<Connection>,
@@ -87,6 +153,16 @@ impl Store {
         };
         store.init_schema()?;
         Ok(store)
+    }
+
+    /// Make every later placement insert fail, to test how callers handle store errors.
+    #[cfg(test)]
+    pub(crate) fn break_placements_for_test(&self) {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE placements")
+            .unwrap();
     }
 
     fn init_schema(&self) -> Result<()> {
@@ -181,6 +257,8 @@ impl Store {
             ",
         )
         .context("failed to initialize sqlite schema")?;
+        add_missing_columns(&conn, "placements", PLACEMENT_ADDED_COLUMNS)
+            .context("failed to migrate sqlite schema")?;
         Ok(())
     }
 
@@ -509,6 +587,60 @@ impl Store {
         Ok(true)
     }
 
+    /// Record that a finished placement was OOM-killed. When the kill came from its own
+    /// memory cap (`at_cap`), also make sure the learned peak for its key is at least
+    /// `peak_mb` (the cap), so the next placement reserves more instead of hitting the
+    /// same cap. A kill from any other limit leaves the learned peak alone.
+    pub fn record_oom_kill(
+        &self,
+        id: &str,
+        tenant: &str,
+        peak_mb: u64,
+        at_cap: bool,
+        finished_at: i64,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let key: Option<(String, String)> = tx
+            .query_row(
+                "SELECT kind, key_hash FROM placements WHERE id = ?1 AND tenant = ?2",
+                params![id, tenant],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((kind, key_hash)) = key else {
+            return Ok(false);
+        };
+        tx.execute(
+            "UPDATE placements SET oom_killed = 1, cap_killed = MAX(cap_killed, ?3)
+             WHERE id = ?1 AND tenant = ?2",
+            params![id, tenant, at_cap as i64],
+        )?;
+        if at_cap && peak_mb > 0 {
+            tx.execute(
+                "INSERT INTO peak_stats
+                    (tenant, kind, key_hash, ewma_peak_mb, samples, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)
+                 ON CONFLICT(tenant, kind, key_hash)
+                 DO UPDATE SET ewma_peak_mb = MAX(ewma_peak_mb, excluded.ewma_peak_mb),
+                               updated_at = excluded.updated_at",
+                params![tenant, kind, key_hash, peak_mb as f64, finished_at],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Record how the placement's admission turn went (`admitted after 12s`, `rejected`).
+    pub fn set_placement_admission(&self, id: &str, tenant: &str, admission: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE placements SET admission = ?1 WHERE id = ?2 AND tenant = ?3",
+            params![admission, id, tenant],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn mark_placement_status(&self, id: &str, status: &str, finished_at: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -518,58 +650,26 @@ impl Store {
         Ok(())
     }
 
+    /// The tenant's latest placements since `since_epoch`, only `client_worker`'s when set.
     pub fn list_placements(
         &self,
         tenant: &str,
+        client_worker: Option<&str>,
         since_epoch: i64,
         limit: usize,
     ) -> Result<Vec<PlacementRecord>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, tenant, kind, repo, tasks_json, dir, client_worker, chosen_worker,
-                    local, policy, reason, warm, expected_peak_mb, expected_duration_secs,
-                    candidates_json, status, created_at, finished_at, exit_code,
-                    actual_seconds, actual_peak_mb, actual_upload_seconds
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {PLACEMENT_COLUMNS}
              FROM placements
-             WHERE tenant = ?1 AND created_at >= ?2
+             WHERE tenant = ?1 AND created_at >= ?2 AND (?4 IS NULL OR client_worker = ?4)
              ORDER BY created_at DESC, rowid DESC
-             LIMIT ?3",
+             LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(
+            params![tenant, since_epoch, limit as i64, client_worker],
+            placement_from_row,
         )?;
-
-        let rows = stmt.query_map(params![tenant, since_epoch, limit as i64], |row| {
-            let tasks_json: String = row.get(4)?;
-            let policy_str: String = row.get(9)?;
-            let candidates_json: String = row.get(14)?;
-            let policy = match policy_str.as_str() {
-                "priority" => PlacementPolicy::Priority,
-                _ => PlacementPolicy::Fastest,
-            };
-            Ok(PlacementRecord {
-                id: row.get(0)?,
-                tenant: row.get(1)?,
-                kind: row.get(2)?,
-                repo: row.get(3)?,
-                tasks: serde_json::from_str(&tasks_json).unwrap_or_default(),
-                dir: row.get(5)?,
-                client_worker: row.get(6)?,
-                chosen_worker: row.get(7)?,
-                local: row.get::<_, i64>(8)? != 0,
-                policy,
-                reason: row.get(10)?,
-                warm: row.get::<_, i64>(11)? != 0,
-                expected_peak_mb: row.get::<_, i64>(12)?.max(0) as u64,
-                expected_duration_secs: row.get(13)?,
-                candidates: serde_json::from_str(&candidates_json).unwrap_or_default(),
-                status: row.get(15)?,
-                created_at: row.get(16)?,
-                finished_at: row.get(17)?,
-                exit_code: row.get(18)?,
-                actual_seconds: row.get(19)?,
-                actual_peak_mb: row.get::<_, Option<i64>>(20)?.map(|v| v.max(0) as u64),
-                actual_upload_seconds: row.get(21)?,
-            })
-        })?;
-
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -606,46 +706,13 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let rec = conn
             .query_row(
-                "SELECT id, tenant, kind, repo, tasks_json, dir, client_worker, chosen_worker,
-                        local, policy, reason, warm, expected_peak_mb, expected_duration_secs,
-                        candidates_json, status, created_at, finished_at, exit_code,
-                        actual_seconds, actual_peak_mb, actual_upload_seconds
-                 FROM placements
-                 WHERE tenant = ?1 AND id = ?2",
+                &format!(
+                    "SELECT {PLACEMENT_COLUMNS}
+                     FROM placements
+                     WHERE tenant = ?1 AND id = ?2"
+                ),
                 params![tenant, id],
-                |row| {
-                    let tasks_json: String = row.get(4)?;
-                    let policy_str: String = row.get(9)?;
-                    let candidates_json: String = row.get(14)?;
-                    let policy = match policy_str.as_str() {
-                        "priority" => PlacementPolicy::Priority,
-                        _ => PlacementPolicy::Fastest,
-                    };
-                    Ok(PlacementRecord {
-                        id: row.get(0)?,
-                        tenant: row.get(1)?,
-                        kind: row.get(2)?,
-                        repo: row.get(3)?,
-                        tasks: serde_json::from_str(&tasks_json).unwrap_or_default(),
-                        dir: row.get(5)?,
-                        client_worker: row.get(6)?,
-                        chosen_worker: row.get(7)?,
-                        local: row.get::<_, i64>(8)? != 0,
-                        policy,
-                        reason: row.get(10)?,
-                        warm: row.get::<_, i64>(11)? != 0,
-                        expected_peak_mb: row.get::<_, i64>(12)?.max(0) as u64,
-                        expected_duration_secs: row.get(13)?,
-                        candidates: serde_json::from_str(&candidates_json).unwrap_or_default(),
-                        status: row.get(15)?,
-                        created_at: row.get(16)?,
-                        finished_at: row.get(17)?,
-                        exit_code: row.get(18)?,
-                        actual_seconds: row.get(19)?,
-                        actual_peak_mb: row.get::<_, Option<i64>>(20)?.map(|v| v.max(0) as u64),
-                        actual_upload_seconds: row.get(21)?,
-                    })
-                },
+                placement_from_row,
             )
             .optional()?;
         Ok(rec)
@@ -887,7 +954,162 @@ mod tests {
             .unwrap();
         assert!(bob_hist.durations.is_empty());
         assert!(bob_hist.ewma_peak_mb.is_none());
-        assert!(store.list_placements("bob", 0, 10).unwrap().is_empty());
-        assert_eq!(store.list_placements("alice", 0, 10).unwrap().len(), 2);
+        assert!(
+            store
+                .list_placements("bob", None, 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.list_placements("alice", None, 0, 10).unwrap().len(),
+            2
+        );
+    }
+
+    fn insert_test_placement(store: &Store, id: &str, key_hash: &str, tasks: &[String]) {
+        store
+            .insert_placement(&NewPlacement {
+                id,
+                tenant: "alice",
+                kind: "gradle",
+                key_hash,
+                repo: "demo",
+                tasks,
+                dir: "/home/alice/demo",
+                workspace_hash: "ws1",
+                client_worker: "laptop",
+                chosen_worker: "builder",
+                local: false,
+                policy: PlacementPolicy::Fastest,
+                reason: "fastest",
+                warm: true,
+                expected_peak_mb: 1000,
+                expected_duration_secs: 30.0,
+                candidates: &[],
+                created_at: 1000,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn cap_kill_raises_learned_peak_to_at_least_the_cap() {
+        let store = Store::open_in_memory().unwrap();
+        let key = JobKey {
+            repo: "demo".to_string(),
+            tasks: vec![":app:assembleDebug".to_string()],
+        };
+        let key_hash = key.hash_hex("gradle");
+        insert_test_placement(&store, "t1", &key_hash, &key.tasks);
+        store
+            .finish_placement("t1", "alice", 0, 30.0, 1000, None, 0.3, 1010)
+            .unwrap();
+
+        // Killed at a 1250 MB cap: plain EWMA blending would learn less than the cap.
+        insert_test_placement(&store, "t2", &key_hash, &key.tasks);
+        store
+            .finish_placement("t2", "alice", 137, 12.0, 1250, None, 0.3, 1020)
+            .unwrap();
+        assert!(
+            store
+                .record_oom_kill("t2", "alice", 1250, true, 1020)
+                .unwrap()
+        );
+        let hist = store
+            .load_history("alice", "gradle", &key_hash, "ws1")
+            .unwrap();
+        assert!(hist.ewma_peak_mb.unwrap() >= 1250.0);
+        let rec = store.get_placement("alice", "t2").unwrap().unwrap();
+        assert!(rec.oom_killed && rec.cap_killed);
+        assert!(
+            !store
+                .get_placement("alice", "t1")
+                .unwrap()
+                .unwrap()
+                .oom_killed
+        );
+
+        // A lower OOM report never lowers the learned peak, and other tenants cannot mark it.
+        assert!(
+            store
+                .record_oom_kill("t2", "alice", 100, true, 1030)
+                .unwrap()
+        );
+        let hist = store
+            .load_history("alice", "gradle", &key_hash, "ws1")
+            .unwrap();
+        assert!(hist.ewma_peak_mb.unwrap() >= 1250.0);
+        assert!(
+            !store
+                .record_oom_kill("t2", "bob", 5000, true, 1030)
+                .unwrap()
+        );
+
+        // A kill from a limit other than the job's cap is recorded but teaches no peak.
+        let before = store
+            .load_history("alice", "gradle", &key_hash, "ws1")
+            .unwrap()
+            .ewma_peak_mb
+            .unwrap();
+        insert_test_placement(&store, "t3", &key_hash, &key.tasks);
+        assert!(
+            store
+                .record_oom_kill("t3", "alice", 99_000, false, 1040)
+                .unwrap()
+        );
+        let rec = store.get_placement("alice", "t3").unwrap().unwrap();
+        assert!(rec.oom_killed && !rec.cap_killed);
+        let after = store
+            .load_history("alice", "gradle", &key_hash, "ws1")
+            .unwrap()
+            .ewma_peak_mb
+            .unwrap();
+        assert!((after - before).abs() < 1e-9);
+    }
+
+    #[test]
+    fn opening_an_older_database_adds_new_placement_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE placements (
+                    id TEXT PRIMARY KEY, tenant TEXT NOT NULL, kind TEXT NOT NULL,
+                    key_hash TEXT NOT NULL, repo TEXT NOT NULL, tasks_json TEXT NOT NULL,
+                    dir TEXT NOT NULL, workspace_hash TEXT NOT NULL,
+                    client_worker TEXT NOT NULL, chosen_worker TEXT NOT NULL,
+                    local INTEGER NOT NULL, policy TEXT NOT NULL, reason TEXT NOT NULL,
+                    warm INTEGER NOT NULL, expected_peak_mb INTEGER NOT NULL,
+                    expected_duration_secs REAL NOT NULL, candidates_json TEXT NOT NULL,
+                    status TEXT NOT NULL, created_at INTEGER NOT NULL, finished_at INTEGER,
+                    exit_code INTEGER, actual_seconds REAL, actual_peak_mb INTEGER,
+                    actual_upload_seconds REAL
+                );
+                INSERT INTO placements VALUES ('old1', 'alice', 'gradle', 'k', 'demo', '[]',
+                    '/d', 'ws', 'laptop', 'builder', 0, 'fastest', 'r', 0, 100, 1.0, '[]',
+                    'finished', 1, 2, 0, 1.0, 50, NULL);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let rec = store.get_placement("alice", "old1").unwrap().unwrap();
+        assert!(!rec.oom_killed && !rec.cap_killed);
+        assert_eq!(rec.admission, None);
+        assert_eq!(rec.actual_peak_mb, Some(50));
+        assert!(
+            store
+                .set_placement_admission("old1", "alice", "admitted after 3s")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .set_placement_admission("old1", "bob", "rejected")
+                .unwrap()
+        );
+        let rec = store.get_placement("alice", "old1").unwrap().unwrap();
+        assert_eq!(rec.admission.as_deref(), Some("admitted after 3s"));
+        // Opening again is a no-op.
+        drop(store);
+        Store::open(&path).unwrap();
     }
 }

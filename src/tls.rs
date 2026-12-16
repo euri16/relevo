@@ -18,6 +18,10 @@ use tower_service::Service;
 use tracing::warn;
 
 /// Build a `reqwest::Client` that optionally trusts a custom PEM CA certificate.
+/// Build the HTTP client every relevo component uses. It keeps reqwest's system proxy
+/// support (`HTTP_PROXY`/`http_proxy` for `http://` URLs, `HTTPS_PROXY`, `ALL_PROXY` and
+/// `NO_PROXY`), so a client in a sandbox reaches a worker's `client_url` through its proxy.
+/// Never call `.no_proxy()` here.
 pub fn build_http_client(
     connect_timeout_secs: u64,
     request_timeout_secs: Option<u64>,

@@ -10,6 +10,12 @@ client_worker = "workstation"
 
 renew_interval_secs = 20
 connect_timeout_secs = 5
+# An upload or fetch fails when no byte moves for this long (there is no total limit).
+sync_timeout_secs = 300
+
+# Longest a local job waits for its memory turn on client_worker's admission hook before
+# it runs anyway.
+admission_wait_secs = 1800
 
 # Optional Remote Build Cache and custom TLS CA
 enable_build_cache = false
@@ -18,3 +24,15 @@ build_cache_push = true
 
 # Client environment variables forwarded to remote workers.
 forward_env = ["CI", "GRADLE_OPTS", "JAVA_OPTS", "TERM"]
+
+# Directories that symlinks in a workspace may point into. A link you own that resolves
+# inside one of them is synced as its target, and fetched outputs are written through it.
+# Other symlinks are skipped.
+follow_links = ["~/src/shared-libs"]
+
+# Per-kind settings merge over the built-in kinds. rerun_after_cap_kill runs a job of the
+# kind again here, once and with a held memory turn, when a worker kills it at its memory
+# cap; only for commands that are safe to run twice (built-in gradle: true).
+[kinds.cargo]
+fetch = ["target/release/**"]
+rerun_after_cap_kill = true

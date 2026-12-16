@@ -45,7 +45,7 @@ Guidelines for coding agents and contributors working in the `relevo` repository
 4. **Strict tenant isolation:** every coordinator query, worker snapshot, ticket lookup, and SQLite query must filter by the authenticated tenant. Never expose one tenant's workers, jobs, or history to another.
 5. **Path safety:** never follow symlinks when checking directory ownership or extracting tar archives. Always validate relative sync paths against `..` and absolute paths.
 6. **Gradle configuration cache rules:**
-   - Never mutate projects or tasks in `assets/relevo.gradle`.
+   - Never mutate projects or tasks in `assets/relevo.gradle`, with one exception: a build placed locally sets `RELEVO_ACTIVE=1` on its `Exec` tasks and on those of its included builds and `buildSrc`, lazily (`withType(Exec).configureEach` through `gradle.lifecycle.beforeProject`). A `gradlew` such a task runs may connect to an idle daemon that descends from no process of the build, where `relevo place` cannot find the build's memory turn, so without the variable it would wait for a second turn until the build ends.
    - Never use `StartParameter.setSettingsFile`, `setBuildFile`, or `gradle.buildFinished` (removed or incompatible with Gradle 9 / configuration cache).
    - Never place ephemeral values (ticket ID, lease, streams) in `BuildServiceParameters`.
    - Confirm remote worker health and finish the upload sync (`relevo place --prepare`) BEFORE modifying `StartParameter`.

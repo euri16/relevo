@@ -63,12 +63,14 @@ async fn malicious_http_sync_and_cross_tenant_token_against_all_worker_endpoints
                 name: "alice".to_string(),
                 token_hash: hash_token("alice-tok"),
                 client_token_hashes: Vec::new(),
+                clients: Vec::new(),
                 client_uid: None,
             },
             TenantConfig {
                 name: "bob".to_string(),
                 token_hash: hash_token("bob-tok"),
                 client_token_hashes: Vec::new(),
+                clients: Vec::new(),
                 client_uid: None,
             },
         ],
@@ -84,6 +86,8 @@ async fn malicious_http_sync_and_cross_tenant_token_against_all_worker_endpoints
                 kinds: Vec::new(),
                 max_job_mb: None,
                 machine: None,
+                url: None,
+                client_url: None,
             },
             CoordinatorWorkerConfig {
                 name: "wb".to_string(),
@@ -96,6 +100,8 @@ async fn malicious_http_sync_and_cross_tenant_token_against_all_worker_endpoints
                 kinds: Vec::new(),
                 max_job_mb: None,
                 machine: None,
+                url: None,
+                client_url: None,
             },
         ],
         ..Default::default()
@@ -347,7 +353,8 @@ async fn malicious_http_sync_and_cross_tenant_token_against_all_worker_endpoints
 }
 
 /// Coverage: concurrency (simultaneous placements do not double-book max_jobs=1),
-/// SIGTERM cancellation stops remote job, worker env scrubbing (`RELEVO_WORKER_TOKEN`),
+/// SIGTERM cancellation stops remote job, worker env scrubbing (`RELEVO_WORKER_TOKEN`,
+/// `CREDENTIALS_DIRECTORY`, `NOTIFY_SOCKET`),
 /// idle stream timeout against a half-open silent server, and worker dying mid-run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrency_cancel_env_scrubbing_timeouts_and_worker_death_mid_run() {
@@ -357,6 +364,7 @@ async fn concurrency_cancel_env_scrubbing_timeouts_and_worker_death_mid_run() {
             name: "t1".to_string(),
             token_hash: hash_token("tok1"),
             client_token_hashes: Vec::new(),
+            clients: Vec::new(),
             client_uid: None,
         }],
         workers: vec![
@@ -371,6 +379,8 @@ async fn concurrency_cancel_env_scrubbing_timeouts_and_worker_death_mid_run() {
                 kinds: Vec::new(),
                 max_job_mb: None,
                 machine: None,
+                url: None,
+                client_url: None,
             },
             CoordinatorWorkerConfig {
                 name: "w2".to_string(),
@@ -383,6 +393,8 @@ async fn concurrency_cancel_env_scrubbing_timeouts_and_worker_death_mid_run() {
                 kinds: Vec::new(),
                 max_job_mb: None,
                 machine: None,
+                url: None,
+                client_url: None,
             },
         ],
         ..Default::default()
@@ -484,6 +496,12 @@ heartbeat_interval_secs = 1
     let mut w_child = Command::new(relevo_bin())
         .args(["worker", "--config", w_cfg_path.to_str().unwrap()])
         .env("RELEVO_WORKER_TOKEN", "w1-secret")
+        // What systemd hands a service with LoadCredential= and Type=notify.
+        .env(
+            "CREDENTIALS_DIRECTORY",
+            "/run/credentials/relevo-worker@t1.service",
+        )
+        .env("NOTIFY_SOCKET", "/run/systemd/notify")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -514,7 +532,7 @@ heartbeat_interval_secs = 1
             "--",
             "sh",
             "-c",
-            "echo TOKEN=${RELEVO_WORKER_TOKEN:-clean}",
+            "echo TOKEN=${RELEVO_WORKER_TOKEN:-clean} CREDS=${CREDENTIALS_DIRECTORY:-clean} NOTIFY=${NOTIFY_SOCKET:-clean}",
         ])
         .env("RELEVO_COORDINATOR_URL", &coord_url)
         .env("RELEVO_TOKEN", "tok1")
@@ -526,8 +544,8 @@ heartbeat_interval_secs = 1
     assert!(env_check.status.success());
     let env_out = String::from_utf8_lossy(&env_check.stdout);
     assert!(
-        env_out.contains("TOKEN=clean"),
-        "Finding #10: RELEVO_WORKER_TOKEN leaked into job env! stdout={env_out}"
+        env_out.contains("TOKEN=clean CREDS=clean NOTIFY=clean"),
+        "worker secrets or systemd handles leaked into the job env: stdout={env_out}"
     );
 
     // 3. SIGTERM cancellation of `relevo run` stops the remote job promptly.
@@ -560,7 +578,11 @@ heartbeat_interval_secs = 1
         .await
         .expect("relevo run should exit promptly on SIGTERM")
         .unwrap();
-    assert_eq!(status.code(), Some(143));
+    // relevo dies of the SIGTERM once it has cleaned up.
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(libc::SIGTERM)
+    );
     assert!(t0.elapsed() < Duration::from_secs(4));
     assert!(!marker.exists());
 
@@ -643,6 +665,7 @@ async fn gradle_daemon_peak_memory_included_build_and_versions_8_13_and_9_1() {
             name: "dev".to_string(),
             token_hash: hash_token(tenant_tok),
             client_token_hashes: Vec::new(),
+            clients: Vec::new(),
             client_uid: None,
         }],
         workers: vec![CoordinatorWorkerConfig {
@@ -656,6 +679,8 @@ async fn gradle_daemon_peak_memory_included_build_and_versions_8_13_and_9_1() {
             kinds: vec!["gradle".to_string()],
             max_job_mb: None,
             machine: None,
+            url: None,
+            client_url: None,
         }],
         ..Default::default()
     };
