@@ -44,6 +44,7 @@ zstd = "0.13"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+signal-hook-registry = "1.4"
 
 [dev-dependencies]
 tempfile = "3"

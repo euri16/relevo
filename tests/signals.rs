@@ -4,7 +4,7 @@
 
 use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,6 +21,71 @@ fn client_env(cmd: &mut Command, state: &std::path::Path) {
         .env("RELEVO_STATE_DIR", state)
         .env_remove("RELEVO_CONFIG")
         .env_remove("RELEVO_ACTIVE");
+}
+
+fn wait_for(path: &std::path::Path, secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if path.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// Run without a controlling terminal, as a service or a sandbox does.
+fn no_terminal(cmd: &mut Command) {
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+}
+
+/// Without a terminal, SIGTERM goes to the command's whole group, which gets 3 s to end:
+/// a grandchild that traps SIGTERM and needs 1 s to clean up gets that time even when its
+/// parent (a wrapper shell) dies at once.
+#[test]
+fn without_a_terminal_the_whole_group_gets_the_grace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ready = tmp.path().join("ready");
+    let cleaned = tmp.path().join("cleaned");
+    let py = format!(
+        "import signal,time,sys\n\
+         def h(*a):\n    time.sleep(1); open('{c}','w').write('ok'); sys.exit(0)\n\
+         signal.signal(signal.SIGTERM, h)\n\
+         open('{r}','w').write('1')\n\
+         time.sleep(60)\n",
+        c = cleaned.display(),
+        r = ready.display()
+    );
+    let mut cmd = Command::new(relevo_bin());
+    cmd.args(["run", "--dir"]).arg(tmp.path()).args([
+        "--",
+        "sh",
+        "-c",
+        "python3 -c \"$0\"; echo wrapper-done",
+        &py,
+    ]);
+    client_env(&mut cmd, &tmp.path().join("state"));
+    no_terminal(&mut cmd);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(wait_for(&ready, 30), "the command never started");
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let status = child.wait().unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGTERM));
+    assert!(
+        wait_for(&cleaned, 5),
+        "the grandchild was SIGKILLed before its 3 s grace: it never finished its SIGTERM cleanup"
+    );
 }
 
 /// At a terminal, Ctrl-C in a bash script loop that runs relevo must stop the loop, as it
@@ -146,4 +211,242 @@ fn the_mcp_server_still_ends_on_sigterm_after_a_local_run() {
         !alive,
         "relevo mcp survived SIGTERM; a later run answered: {second}"
     );
+}
+
+/// A bash script run as the session of a terminal of its own, as from a user's shell.
+struct Terminal {
+    child: std::process::Child,
+    master: std::fs::File,
+    out: Arc<Mutex<String>>,
+}
+
+impl Terminal {
+    fn run(script: &str, dir: &std::path::Path, envs: &[(&str, &std::path::Path)]) -> Self {
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: openpty fills in two descriptors.
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(rc, 0);
+        let mut cmd = Command::new("bash");
+        cmd.arg("-c")
+            .arg(script)
+            .env("RELEVO", relevo_bin())
+            .env("DIR", dir);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        client_env(&mut cmd, &dir.join("state"));
+        // SAFETY: the descriptors are ours.
+        let s = unsafe { OwnedFd::from_raw_fd(slave) };
+        cmd.stdin(Stdio::from(s.try_clone().unwrap()))
+            .stdout(Stdio::from(s.try_clone().unwrap()))
+            .stderr(Stdio::from(s));
+        // SAFETY: setsid and ioctl are async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                if libc::ioctl(0, libc::TIOCSCTTY, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().unwrap();
+        drop(cmd);
+        // SAFETY: the descriptor is ours.
+        let master = unsafe { std::fs::File::from_raw_fd(master) };
+        let out = Arc::new(Mutex::new(String::new()));
+        let (out2, mut reader) = (Arc::clone(&out), master.try_clone().unwrap());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                out2.lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        });
+        Terminal { child, master, out }
+    }
+
+    fn wait_text(&self, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.out.lock().unwrap().contains(text) {
+            assert!(Instant::now() < deadline, "{}", self.out.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn ctrl_c(&mut self) {
+        self.master.write_all(&[3]).unwrap();
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        // SAFETY: the session's process group, which this test started.
+        unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
+        let _ = self.child.wait();
+    }
+}
+
+/// A command that takes 4 s to stop cleanly on SIGINT (more than the 3 s grace), and logs
+/// each SIGINT it gets to `$LOG`; it writes its own pid and relevo's to `$PIDS`.
+const SLOW_TO_STOP: &str = "echo $$ $PPID > \"$PIDS\"; trap 'echo int >> \"$LOG\"; sleep 4; echo done >> \"$LOG\"; exit 0' INT; echo started; while :; do sleep 0.1; done";
+
+fn read(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+fn alive(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map(|st| !st.rsplit_once(')').unwrap().1.trim_start().starts_with('Z'))
+        .unwrap_or(false)
+}
+
+/// At a terminal the command stays in relevo's process group, with its streams redirected
+/// too, so it keeps job control and the terminal's prompts. A Ctrl-C reaches it once, from
+/// the terminal, and nothing kills it on a timer while it stops cleanly.
+#[test]
+fn at_a_terminal_the_command_keeps_job_control_and_stops_in_its_own_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (groups, log, pids) = (
+        tmp.path().join("groups"),
+        tmp.path().join("log"),
+        tmp.path().join("pids"),
+    );
+    let probe = tmp.path().join("probe.sh");
+    std::fs::write(
+        &probe,
+        "echo \"$(cut -d' ' -f5 /proc/$$/stat) $(cut -d' ' -f5 /proc/$PPID/stat)\" > \"$GROUPS\"",
+    )
+    .unwrap();
+    let slow = tmp.path().join("slow.sh");
+    std::fs::write(&slow, SLOW_TO_STOP).unwrap();
+    let mut term = Terminal::run(
+        "\"$RELEVO\" run --dir \"$DIR\" -- sh \"$PROBE\" < /dev/null > /dev/null 2>&1; \"$RELEVO\" run --dir \"$DIR\" -- sh \"$SLOW\"",
+        tmp.path(),
+        &[
+            ("GROUPS", &groups),
+            ("LOG", &log),
+            ("PIDS", &pids),
+            ("PROBE", &probe),
+            ("SLOW", &slow),
+        ],
+    );
+    term.wait_text("started");
+    let line = read(&groups);
+    let ids: Vec<&str> = line.split_whitespace().collect();
+    assert!(ids.len() == 2 && ids[0] == ids[1], "own group: {line:?}");
+
+    std::thread::sleep(Duration::from_millis(300));
+    term.ctrl_c();
+    assert!(
+        wait_for_text(&log, "done", 10),
+        "the command was killed before it stopped cleanly: {:?}",
+        read(&log)
+    );
+    assert_eq!(read(&log).matches("int").count(), 1, "{:?}", read(&log));
+}
+
+/// A SIGINT sent to relevo alone (`kill -INT`, an IDE's stop button) reaches the command at
+/// a terminal too, once.
+#[test]
+fn at_a_terminal_a_sigint_to_relevo_alone_reaches_the_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (log, pids, slow) = (
+        tmp.path().join("log"),
+        tmp.path().join("pids"),
+        tmp.path().join("slow.sh"),
+    );
+    std::fs::write(&slow, SLOW_TO_STOP).unwrap();
+    let term = Terminal::run(
+        "\"$RELEVO\" run --dir \"$DIR\" -- sh \"$SLOW\"",
+        tmp.path(),
+        &[("LOG", &log), ("PIDS", &pids), ("SLOW", &slow)],
+    );
+    term.wait_text("started");
+    let relevo: i32 = read(&pids)
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    // SAFETY: plain kill(2).
+    unsafe { libc::kill(relevo, libc::SIGINT) };
+    assert!(wait_for_text(&log, "done", 10), "{:?}", read(&log));
+    assert_eq!(read(&log).matches("int").count(), 1, "{:?}", read(&log));
+}
+
+/// A second Ctrl-C at a terminal ends the command at once.
+#[test]
+fn at_a_terminal_a_second_ctrl_c_ends_the_command_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (log, pids, slow) = (
+        tmp.path().join("log"),
+        tmp.path().join("pids"),
+        tmp.path().join("slow.sh"),
+    );
+    std::fs::write(&slow, SLOW_TO_STOP).unwrap();
+    let mut term = Terminal::run(
+        "\"$RELEVO\" run --dir \"$DIR\" -- sh \"$SLOW\"",
+        tmp.path(),
+        &[("LOG", &log), ("PIDS", &pids), ("SLOW", &slow)],
+    );
+    term.wait_text("started");
+    let command = read(&pids).split_whitespace().next().unwrap().to_string();
+    std::thread::sleep(Duration::from_millis(300));
+    term.ctrl_c();
+    assert!(wait_for_text(&log, "int", 5));
+    term.ctrl_c();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!alive(&command), "the command outlived a second Ctrl-C");
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(!read(&log).contains("done"), "{:?}", read(&log));
+}
+
+/// A signal ignored when relevo starts (`relevo run ... &` in a script) is not listened
+/// for, so the command inherits the ignore.
+#[test]
+fn a_signal_ignored_when_relevo_starts_stays_ignored_for_its_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let seen = tmp.path().join("ignored");
+    let mut cmd = Command::new("bash");
+    cmd.arg("-c")
+        .arg("trap '' INT TERM; exec \"$RELEVO\" run --dir \"$DIR\" -- sh -c 'grep SigIgn /proc/self/status > \"$SEEN\"'")
+        .env("RELEVO", relevo_bin())
+        .env("DIR", tmp.path())
+        .env("SEEN", &seen);
+    client_env(&mut cmd, &tmp.path().join("state"));
+    no_terminal(&mut cmd);
+    let status = cmd.stdin(Stdio::null()).status().unwrap();
+    assert!(status.success());
+    let line = read(&seen);
+    let mask = u64::from_str_radix(line.split_whitespace().nth(1).unwrap(), 16).unwrap();
+    let bit = |sig: i32| 1u64 << (sig - 1);
+    assert_eq!(
+        mask & (bit(libc::SIGINT) | bit(libc::SIGTERM)),
+        bit(libc::SIGINT) | bit(libc::SIGTERM),
+        "{line}"
+    );
+}
+
+fn wait_for_text(path: &std::path::Path, text: &str, secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if read(path).contains(text) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
 }

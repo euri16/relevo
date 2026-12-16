@@ -37,14 +37,18 @@ impl std::error::Error for Interrupted {}
 pub fn install() {
     RECEIVED.get_or_init(|| {
         let (tx, rx) = watch::channel(None);
-        // Registered here, before anything else runs, so no signal finds them missing.
+        // Registered here, before anything else runs, so no signal finds them missing. A
+        // signal ignored when relevo started (`relevo run ... &` in a script) stays ignored,
+        // and the commands relevo runs inherit that.
         #[cfg(unix)]
         let (mut int, mut term) = {
             use tokio::signal::unix::{SignalKind, signal};
-            (
-                signal(SignalKind::interrupt()).ok(),
-                signal(SignalKind::terminate()).ok(),
-            )
+            let int = (!ignored(libc::SIGINT)).then(|| {
+                note_where_sigint_comes_from();
+                signal(SignalKind::interrupt()).ok()
+            });
+            let term = (!ignored(libc::SIGTERM)).then(|| signal(SignalKind::terminate()).ok());
+            (int.flatten(), term.flatten())
         };
         tokio::spawn(async move {
             loop {
@@ -75,13 +79,75 @@ pub fn install() {
                     130
                 };
                 if tx.borrow().is_some() {
-                    die_of(code);
+                    force_end(code);
                 }
                 tx.send_replace(Some(code));
             }
         });
         rx
     });
+}
+
+/// Whether `sig` was ignored when relevo started.
+#[cfg(unix)]
+fn ignored(sig: libc::c_int) -> bool {
+    // SAFETY: a zeroed sigaction is a valid out-parameter; nothing is changed.
+    let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) };
+    rc == 0 && old.sa_sigaction == libc::SIG_IGN
+}
+
+/// Whether the last SIGINT came from the terminal (Ctrl-C), which sends it to the whole
+/// foreground process group, rather than to relevo alone (`kill -INT`, an IDE's stop).
+#[cfg(target_os = "linux")]
+static SIGINT_FROM_TERMINAL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+fn note_where_sigint_comes_from() {
+    // SAFETY: the action only stores to an atomic, which is async-signal-safe. Registered
+    // before tokio's, so it has run by the time the listener wakes up.
+    let _ = unsafe {
+        signal_hook_registry::register_sigaction(libc::SIGINT, |info: &libc::siginfo_t| {
+            SIGINT_FROM_TERMINAL.store(
+                info.si_code == libc::SI_KERNEL,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        })
+    };
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn note_where_sigint_comes_from() {}
+
+#[cfg(target_os = "linux")]
+fn sigint_from_terminal() -> bool {
+    SIGINT_FROM_TERMINAL.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Elsewhere the sender is not known: a SIGINT counts as the terminal's when relevo's
+/// process group is in the terminal's foreground, where a Ctrl-C reaches all of it.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn sigint_from_terminal() -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(tty) = std::fs::File::open("/dev/tty") else {
+        return false;
+    };
+    // SAFETY: plain queries on an open descriptor.
+    unsafe { libc::tcgetpgrp(tty.as_raw_fd()) == libc::getpgrp() }
+}
+
+/// The local commands running now: a pid, or a process group as its negative.
+static CHILDREN: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+/// A second signal: kill the local commands still running and die of it.
+fn force_end(code: i32) -> ! {
+    #[cfg(unix)]
+    for target in CHILDREN.lock().map(|c| c.clone()).unwrap_or_default() {
+        // SAFETY: kill has no memory effects.
+        unsafe { libc::kill(target, libc::SIGKILL) };
+    }
+    die_of(code)
 }
 
 /// End relevo by the signal that `code` stands for (130 Ctrl-C, 143 SIGTERM), with its
@@ -138,18 +204,35 @@ pub async fn or_signal<T>(fut: impl std::future::Future<Output = T>) -> Result<T
     }
 }
 
-/// Set a local command up to stop with relevo. When relevo runs without a terminal (none
-/// of its stdin, stdout and stderr is one) the command gets its own process group, so a
-/// signal relevo passes on reaches all it started; at a terminal it stays in relevo's
-/// group, where it can use the terminal and a Ctrl-C reaches it directly. On Linux it also gets SIGTERM when relevo dies without passing one on (a
-/// Gradle stub's `destroyForcibly`). Returns whether it has its own group.
+/// Whether relevo has a controlling terminal (a shell, an IDE's terminal), whose job
+/// control and prompts (`/dev/tty`, as ssh and git use for passphrases) its commands keep.
+/// Sandboxes, daemons and services have none.
+fn has_controlling_terminal() -> bool {
+    static CTTY: OnceLock<bool> = OnceLock::new();
+    *CTTY.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOCTTY)
+                .open("/dev/tty")
+                .is_ok()
+        }
+        #[cfg(not(unix))]
+        true
+    })
+}
+
+/// Set a local command up to stop with relevo. Without a controlling terminal the command
+/// gets its own process group, so a signal relevo passes on reaches all it started; with
+/// one it stays in relevo's group, where it keeps the terminal's job control (Ctrl-C,
+/// Ctrl-Z) and prompts. On Linux it also gets SIGTERM when relevo dies without passing one
+/// on (a Gradle stub's `destroyForcibly`). Returns whether it has its own group.
 pub fn prepare_child(cmd: &mut tokio::process::Command) -> bool {
     #[cfg(unix)]
     {
-        use std::io::IsTerminal;
-        let own_group = !(std::io::stdin().is_terminal()
-            || std::io::stdout().is_terminal()
-            || std::io::stderr().is_terminal());
+        let own_group = !has_controlling_terminal();
         if own_group {
             cmd.process_group(0);
         }
@@ -180,21 +263,25 @@ pub fn prepare_child(cmd: &mut tokio::process::Command) -> bool {
 }
 
 /// Wait for a local command set up with [`prepare_child`], calling `tick` with its pid
-/// every second. On Ctrl-C or SIGTERM the signal goes on to the command (to its group when
-/// it has one; a Ctrl-C at a terminal reached it already), and what is left of it after
-/// [`GRACE`] is killed. Returns its exit code, or the signal's.
+/// every second. On Ctrl-C or SIGTERM the command gets the signal and ends in its own time
+/// ([`stop_child`]). Returns its exit code, or the signal's when one came.
 pub async fn wait_child(
     child: &mut Child,
     own_group: bool,
     mut tick: impl FnMut(u32),
 ) -> std::io::Result<i32> {
     let pid = child.id().unwrap_or(0);
+    let _running = Running::new(pid, own_group);
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     let signal = signal();
     tokio::pin!(signal);
     let code = loop {
         tokio::select! {
-            res = child.wait() => return Ok(res?.code().unwrap_or(1)),
+            res = child.wait() => {
+                // A Ctrl-C at a terminal may end the command before relevo sees it.
+                let status = res?;
+                return Ok(received().unwrap_or_else(|| status.code().unwrap_or(1)));
+            }
             code = &mut signal => break code,
             _ = ticker.tick() => {
                 if pid > 0 {
@@ -207,28 +294,47 @@ pub async fn wait_child(
     Ok(code)
 }
 
+/// A local command in [`CHILDREN`] while it runs.
+struct Running(i32);
+
+impl Running {
+    fn new(pid: u32, own_group: bool) -> Self {
+        let target = if own_group { -(pid as i32) } else { pid as i32 };
+        if let Ok(mut c) = CHILDREN.lock() {
+            c.push(target);
+        }
+        Self(target)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Ok(mut c) = CHILDREN.lock()
+            && let Some(i) = c.iter().position(|t| *t == self.0)
+        {
+            c.remove(i);
+        }
+    }
+}
+
+/// Pass a signal on to a local command and wait for it. Without a terminal its whole group
+/// gets the signal and [`GRACE`] to end, and what is left then is killed. At a terminal it
+/// shares relevo's group: a Ctrl-C typed there reached it already, a signal sent to relevo
+/// alone is passed on, and nothing kills it on a timer, since some tools take a while to
+/// stop cleanly; a second signal ends it at once ([`force_end`]).
 async fn stop_child(child: &mut Child, pid: u32, own_group: bool, code: i32) {
     #[cfg(unix)]
     if pid > 0 {
-        let target = if own_group {
-            -(pid as libc::pid_t)
+        let sig = if code == 130 {
+            libc::SIGINT
         } else {
-            pid as libc::pid_t
+            libc::SIGTERM
         };
-        if own_group || code != 130 {
-            let sig = if code == 130 {
-                libc::SIGINT
-            } else {
-                libc::SIGTERM
-            };
+        if own_group {
+            stop_group(pid, sig, GRACE, Some(child)).await;
+        } else if !(sig == libc::SIGINT && sigint_from_terminal()) {
             // SAFETY: kill has no memory effects.
-            unsafe { libc::kill(target, sig) };
-        }
-        let exited = exited_within(child, pid, GRACE).await;
-        if own_group || !exited {
-            // SAFETY: as above. The command is not reaped yet, so its group's number
-            // cannot belong to another group.
-            unsafe { libc::kill(target, libc::SIGKILL) };
+            unsafe { libc::kill(pid as libc::pid_t, sig) };
         }
     }
     #[cfg(not(unix))]
@@ -239,31 +345,70 @@ async fn stop_child(child: &mut Child, pid: u32, own_group: bool, code: i32) {
     let _ = child.wait().await;
 }
 
-/// Whether the command exits within `grace`, left unreaped where the system allows it.
-#[cfg(target_os = "linux")]
-async fn exited_within(_child: &mut Child, pid: u32, grace: Duration) -> bool {
-    let waited = tokio::task::spawn_blocking(move || {
-        loop {
-            // SAFETY: a zeroed siginfo_t is a valid out-parameter for waitid.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let rc = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOWAIT,
-                )
-            };
-            if rc == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-            {
-                return;
-            }
+/// Send `sig` to process group `pgid` and give it `grace` to end, then kill what is left.
+/// The group is watched as a whole, so processes its leader started get the grace too
+/// when the leader ends at once. `leader` is the group's leader, if this process started
+/// it: where the group cannot be read past a zombie leader (not Linux), it is reaped.
+#[cfg(unix)]
+pub async fn stop_group(pgid: u32, sig: libc::c_int, grace: Duration, leader: Option<&mut Child>) {
+    let group = -(pgid as libc::pid_t);
+    // SAFETY: kill has no memory effects.
+    unsafe { libc::kill(group, sig) };
+    let deadline = tokio::time::Instant::now() + grace;
+    #[cfg(target_os = "linux")]
+    let _ = leader;
+    #[cfg(not(target_os = "linux"))]
+    let mut leader = leader;
+    loop {
+        #[cfg(not(target_os = "linux"))]
+        if let Some(c) = leader.as_mut() {
+            let _ = c.try_wait();
         }
-    });
-    tokio::time::timeout(grace, waited).await.is_ok()
+        if !group_has_live_members(pgid) {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            // SAFETY: as above. On Linux the leader is not reaped yet, so the group's
+            // number cannot belong to another group.
+            unsafe { libc::kill(group, libc::SIGKILL) };
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
+/// Whether process group `pgid` has a process that is not a zombie. Exact while its leader
+/// is a zombie (not reaped), which keeps the group's number from being reused.
+#[cfg(target_os = "linux")]
+pub fn group_has_live_members(pgid: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let name = e.file_name();
+        let Some(pid) = name
+            .to_str()
+            .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        else {
+            return false;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        // After the command name: state, ppid, pgrp.
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        let mut fields = rest.split_whitespace();
+        let state = fields.next();
+        let pgrp = fields.nth(1).and_then(|p| p.parse::<u32>().ok());
+        pgrp == Some(pgid) && !matches!(state, Some("Z") | Some("X"))
+    })
+}
+
+/// Elsewhere, whether any process is left in the group (a zombie leader counts).
 #[cfg(all(unix, not(target_os = "linux")))]
-async fn exited_within(child: &mut Child, _pid: u32, grace: Duration) -> bool {
-    tokio::time::timeout(grace, child.wait()).await.is_ok()
+pub fn group_has_live_members(pgid: u32) -> bool {
+    // SAFETY: signal 0 only checks.
+    unsafe { libc::kill(-(pgid as libc::pid_t), 0) == 0 }
 }

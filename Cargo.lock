@@ -1388,6 +1388,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "signal-hook-registry",
  "tar",
  "tempfile",
  "thiserror",
