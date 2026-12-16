@@ -99,6 +99,11 @@ pub struct CoordinatorState {
     pub store: Arc<Store>,
     pub cache: Option<Arc<CacheStore>>,
     http: reqwest::Client,
+    // Lock order. `tenants` and `workers` are never held while another lock is taken:
+    // code that needs them with live state reads a copy (`workers_snapshot`) first.
+    // Among the others the order is `live_workers`, then `active_tickets`, then
+    // `job_tokens`. tokio's RwLock queues readers behind a waiting writer, so two paths
+    // taking two locks in opposite orders deadlock as soon as writers wait on both.
     tenants: RwLock<Vec<TenantConfig>>,
     workers: RwLock<Vec<CoordinatorWorkerConfig>>,
     live_workers: RwLock<HashMap<(String, String), LiveWorkerRecord>>,
@@ -213,7 +218,7 @@ impl CoordinatorState {
     /// `worker_timeout_secs`. Workers removed from the configuration are not counted.
     async fn worker_counts(&self, now: i64) -> (usize, usize) {
         let timeout = self.config.worker_timeout_secs as i64;
-        let workers = self.workers.read().await;
+        let workers = self.workers_snapshot().await;
         let live = self.live_workers.read().await;
         let healthy = workers
             .iter()
@@ -257,6 +262,12 @@ impl CoordinatorState {
         tenants
             .iter()
             .find_map(|t| t.match_client_token(token).map(|m| (t.clone(), m)))
+    }
+
+    /// A copy of the configured workers, so `workers` is not held while other locks are
+    /// taken.
+    async fn workers_snapshot(&self) -> Vec<CoordinatorWorkerConfig> {
+        self.workers.read().await.clone()
     }
 
     async fn authenticate_worker(&self, headers: &HeaderMap) -> Option<CoordinatorWorkerConfig> {
@@ -306,8 +317,8 @@ impl CoordinatorState {
         let (user, pass) = creds.split_once(':')?;
         if user == "job" {
             let now = now_epoch();
-            let tokens = self.job_tokens.read().await;
             let tickets = self.active_tickets.read().await;
+            let tokens = self.job_tokens.read().await;
             let ticket_id = tokens.get(pass)?;
             let ticket = tickets.get(ticket_id)?;
             if now < ticket.expires_at {
@@ -329,9 +340,9 @@ impl CoordinatorState {
         tenant_cfg: &TenantConfig,
         now: i64,
     ) -> Vec<WorkerSnapshot> {
+        let workers_cfg = self.workers_snapshot().await;
         let live = self.live_workers.read().await;
         let tickets = self.active_tickets.read().await;
-        let workers_cfg = self.workers.read().await;
         let timeout = self.config.worker_timeout_secs as i64;
 
         let mut worker_machine: HashMap<(&str, &str), String> = HashMap::new();
@@ -1625,8 +1636,8 @@ async fn get_status(
 
     let timeout = state.config.worker_timeout_secs as i64;
     let workers = {
+        let workers_cfg = state.workers_snapshot().await;
         let live = state.live_workers.read().await;
-        let workers_cfg = state.workers.read().await;
         let mut out = Vec::new();
         for wcfg in workers_cfg.iter().filter(|w| w.tenant == tenant_cfg.name) {
             if let Some(lr) = live.get(&(tenant_cfg.name.clone(), wcfg.name.clone())) {
@@ -1830,11 +1841,13 @@ async fn admin_delete_worker(
     AxumPath((tenant, name)): AxumPath<(String, String)>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     state.authenticate_admin(&headers).await?;
-    let mut workers = state.workers.write().await;
-    let before = workers.len();
-    workers.retain(|w| !(w.tenant == tenant && w.name == name));
-    if workers.len() == before {
-        return Err(StatusCode::NOT_FOUND);
+    {
+        let mut workers = state.workers.write().await;
+        let before = workers.len();
+        workers.retain(|w| !(w.tenant == tenant && w.name == name));
+        if workers.len() == before {
+            return Err(StatusCode::NOT_FOUND);
+        }
     }
     state.live_workers.write().await.remove(&(tenant, name));
     Ok(Json(serde_json::json!({ "ok": true })))
@@ -2424,6 +2437,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// `/health`, placements, heartbeats and admin upserts take `workers` and
+    /// `live_workers` in an order that cannot deadlock, even with writers queued on both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn health_and_placements_do_not_deadlock_on_worker_locks() {
+        let state = CoordinatorState::new(test_config(), Store::open_in_memory().unwrap()).unwrap();
+        let pause = || tokio::time::sleep(Duration::from_millis(100));
+        // A placement in `placement_snapshots`: holds live_workers.read.
+        let live_guard = state.live_workers.read().await;
+        // A heartbeat queues live_workers.write.
+        let s1 = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _w = s1.live_workers.write().await;
+        });
+        pause().await;
+        // GET /health: worker_counts takes workers.read, then waits for live_workers.read.
+        let s2 = Arc::clone(&state);
+        let health = tokio::spawn(async move { s2.worker_counts(now_epoch()).await });
+        pause().await;
+        // An admin upsert queues workers.write.
+        let s3 = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _w = s3.workers.write().await;
+        });
+        pause().await;
+        // The placement goes on to workers.read.
+        let next = tokio::time::timeout(Duration::from_secs(3), state.workers.read()).await;
+        let stuck = next.is_err();
+        drop(next);
+        drop(live_guard);
+        assert!(
+            !stuck,
+            "placement, heartbeat, /health and admin upsert deadlocked"
+        );
+        let _ = health.await;
     }
 
     #[tokio::test]
