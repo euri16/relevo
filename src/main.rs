@@ -403,10 +403,8 @@ async fn main() -> ExitCode {
     if let Err(err) = &result {
         eprintln!("relevo: {err:#}");
     }
-    // Stopped by Ctrl-C or SIGTERM: everything is cleaned up, so die of it.
-    if let Some(code) = interrupt::received() {
-        interrupt::die_of(code);
-    }
+    // Stopped by Ctrl-C or SIGTERM: everything is cleaned up, so end as a shell expects.
+    interrupt::end_after_signal();
     match result {
         Ok(code) => ExitCode::from(code as u8),
         Err(err) => {

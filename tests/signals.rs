@@ -603,3 +603,63 @@ async fn a_second_sigterm_ends_relevo_while_its_stdout_is_stalled() {
         errbuf.lock().unwrap()
     );
 }
+
+/// A command that takes SIGINT and SIGTERM as requests: it logs each one and exits 0 once
+/// none came for `quiet` seconds (its second argument).
+const HANDLES_SIGNALS: &str = r#"# Logs every SIGINT/SIGTERM it gets with si_code and si_pid, then exits 0 after
+# `quiet` seconds without a signal (or `max` seconds in all).
+import os, signal, sys, time
+log = sys.argv[1]
+quiet = float(sys.argv[2]) if len(sys.argv) > 2 else 1.5
+mode = sys.argv[3] if len(sys.argv) > 3 else "wait"
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGINT, signal.SIGTERM])
+with open(log, "a") as f:
+    f.write(f"pid {os.getpid()} pgrp {os.getpgrp()} ppid {os.getppid()}\n")
+print("started", flush=True)
+got = 0
+deadline = time.time() + 60
+while time.time() < deadline:
+    info = signal.sigtimedwait([signal.SIGINT, signal.SIGTERM], quiet if got else 60)
+    if info is None:
+        break
+    got += 1
+    with open(log, "a") as f:
+        f.write(f"sig {info.si_signo} code {info.si_code} from {info.si_pid}\n")
+with open(log, "a") as f:
+    f.write("done\n")
+sys.exit(0)"#;
+
+/// A command that handles Ctrl-C and exits 0 lets a script go on, with relevo as without:
+/// relevo exits with the command's code instead of dying of the SIGINT.
+#[test]
+fn a_command_that_handles_ctrl_c_and_exits_0_lets_the_script_go_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (log1, log2, probe) = (
+        tmp.path().join("log1"),
+        tmp.path().join("log2"),
+        tmp.path().join("probe.py"),
+    );
+    std::fs::write(&probe, HANDLES_SIGNALS).unwrap();
+    let mut term = Terminal::run(
+        "python3 \"$PROBE\" \"$LOG1\" 0.3; echo \"bare rc=$?\"; \"$RELEVO\" run --dir \"$DIR\" -- python3 \"$PROBE\" \"$LOG2\" 0.3; echo \"relevo rc=$?\"",
+        tmp.path(),
+        &[("PROBE", &probe), ("LOG1", &log1), ("LOG2", &log2)],
+    );
+    term.wait_text("started");
+    std::thread::sleep(Duration::from_millis(300));
+    term.ctrl_c();
+    term.wait_text("bare rc=");
+    assert!(wait_for_text(&log2, "pid", 30), "relevo run never started");
+    std::thread::sleep(Duration::from_millis(500));
+    term.ctrl_c();
+    term.wait_text("relevo rc=");
+    let text = term.out.lock().unwrap().clone();
+    assert!(text.contains("bare rc=0"), "{text}");
+    assert!(
+        text.contains("relevo rc=0"),
+        "{text}\nlog2: {}",
+        read(&log2)
+    );
+}

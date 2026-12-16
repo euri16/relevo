@@ -6,9 +6,9 @@
 //! that comes while no phase is waiting for one must not be lost: it is kept here, and a
 //! phase that starts after it sees it at once. The phases that wait (a memory turn, an
 //! upload, a remote job, a fetch, a local command) stop on it and leave nothing behind (the
-//! ticket is cancelled, the job or command stopped), and then relevo dies of the signal
-//! ([`die_of`]), so a shell running it in a loop stops too. A second signal ends relevo at
-//! once.
+//! ticket is cancelled, the job or command stopped), and then relevo ends as
+//! [`end_after_signal`] says, so a shell running it in a loop stops too. A second signal
+//! ends relevo at once.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -150,6 +150,36 @@ fn force_end(code: i32) -> ! {
     die_of(code)
 }
 
+/// How the local command that ran when a signal came ended: its exit code, or the signal
+/// it died of.
+#[derive(Debug, Clone, Copy)]
+enum LocalEnd {
+    Exited(i32),
+    Signaled(i32),
+}
+
+static LOCAL_END: std::sync::Mutex<Option<LocalEnd>> = std::sync::Mutex::new(None);
+
+/// After a command, end relevo the way a shell expects once a signal came. A local command
+/// that ran then decides: if it died of a signal, relevo dies of it (of the one relevo got
+/// when relevo itself killed the command); if it exited with 128 plus the number of the
+/// signal relevo got (a JVM), relevo dies of that signal; any other exit is the command
+/// handling the signal, and relevo exits with its code. With no local command running then
+/// (a turn wait, an upload, a remote job, a fetch), relevo dies of the signal.
+pub fn end_after_signal() {
+    let local = LOCAL_END.lock().ok().and_then(|end| *end);
+    match (received(), local) {
+        #[cfg(unix)]
+        (_, Some(LocalEnd::Signaled(sig))) if sig == libc::SIGINT || sig == libc::SIGTERM => {
+            die_of(128 + sig)
+        }
+        (Some(code), Some(LocalEnd::Signaled(_))) => die_of(code),
+        (Some(code), Some(LocalEnd::Exited(exit))) if exit == code => die_of(code),
+        (Some(_), Some(LocalEnd::Exited(_))) | (None, _) => {}
+        (Some(code), None) => die_of(code),
+    }
+}
+
 /// End relevo by the signal that `code` stands for (130 Ctrl-C, 143 SIGTERM), with its
 /// default effect, so whoever waits for relevo sees it die of that signal, as it would
 /// have without relevo listening. Nothing is flushed: output still buffered is lost rather
@@ -263,7 +293,7 @@ pub fn prepare_child(cmd: &mut tokio::process::Command) -> bool {
 
 /// Wait for a local command set up with [`prepare_child`], calling `tick` with its pid
 /// every second. On Ctrl-C or SIGTERM the command gets the signal and ends in its own time
-/// ([`stop_child`]). Returns its exit code, or the signal's when one came.
+/// ([`stop_child`]). Returns its exit code, or 128 plus the signal it died of.
 pub async fn wait_child(
     child: &mut Child,
     own_group: bool,
@@ -274,14 +304,10 @@ pub async fn wait_child(
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     let signal = signal();
     tokio::pin!(signal);
-    let code = loop {
+    let status = loop {
         tokio::select! {
-            res = child.wait() => {
-                // A Ctrl-C at a terminal may end the command before relevo sees it.
-                let status = res?;
-                return Ok(received().unwrap_or_else(|| status.code().unwrap_or(1)));
-            }
-            code = &mut signal => break code,
+            res = child.wait() => break res?,
+            code = &mut signal => break stop_child(child, pid, own_group, code).await?,
             _ = ticker.tick() => {
                 if pid > 0 {
                     tick(pid);
@@ -289,7 +315,23 @@ pub async fn wait_child(
             }
         }
     };
-    stop_child(child, pid, own_group, code).await;
+    #[cfg(unix)]
+    let died_of = std::os::unix::process::ExitStatusExt::signal(&status);
+    #[cfg(not(unix))]
+    let died_of: Option<i32> = None;
+    // A Ctrl-C at a terminal may end the command before relevo notes its own.
+    #[cfg(unix)]
+    let ours = matches!(died_of, Some(s) if s == libc::SIGINT || s == libc::SIGTERM);
+    #[cfg(not(unix))]
+    let ours = false;
+    let code = died_of.map_or_else(|| status.code().unwrap_or(1), |sig| 128 + sig);
+    // Only where relevo listens: the MCP server ends as its own signals say.
+    if RECEIVED.get().is_some()
+        && (received().is_some() || ours)
+        && let Ok(mut end) = LOCAL_END.lock()
+    {
+        *end = Some(died_of.map_or(LocalEnd::Exited(code), LocalEnd::Signaled));
+    }
     Ok(code)
 }
 
@@ -321,7 +363,12 @@ impl Drop for Running {
 /// shares relevo's group: a Ctrl-C typed there reached it already, a signal sent to relevo
 /// alone is passed on, and nothing kills it on a timer, since some tools take a while to
 /// stop cleanly; a second signal ends it at once ([`force_end`]).
-async fn stop_child(child: &mut Child, pid: u32, own_group: bool, code: i32) {
+async fn stop_child(
+    child: &mut Child,
+    pid: u32,
+    own_group: bool,
+    code: i32,
+) -> std::io::Result<std::process::ExitStatus> {
     #[cfg(unix)]
     if pid > 0 {
         let sig = if code == 130 {
@@ -341,7 +388,7 @@ async fn stop_child(child: &mut Child, pid: u32, own_group: bool, code: i32) {
         let _ = (pid, own_group, code);
         let _ = child.start_kill();
     }
-    let _ = child.wait().await;
+    child.wait().await
 }
 
 /// Send `sig` to process group `pgid` and give it `grace` to end, then kill what is left.
