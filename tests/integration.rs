@@ -881,7 +881,8 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
             .env("RELEVO_TOKEN", tenant_tok)
             .env("RELEVO_CLIENT_WORKER", "box")
             .env("RELEVO_ADMISSION_WAIT_SECS", "30")
-            .env("RELEVO_LIFELINE_SECS", "1");
+            .env("RELEVO_LIFELINE_SECS", "1")
+            .env("RELEVO_STATE_DIR", tmp.path().join("state"));
         cmd
     };
 
@@ -1500,4 +1501,184 @@ async fn follow_links_syncs_and_fetches_through_links_into_allowed_roots() {
             .file_type()
             .is_symlink()
     );
+}
+
+/// A record of a held turn goes when the coordinator no longer has its ticket only if the
+/// key asking placed it: another key (another tenant, or a key bound to another client
+/// worker) gets `404` for a live ticket too, so the record stays and its turn is used.
+/// Records from other pid namespaces are checked the same way, as their processes cannot
+/// be.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_404_for_another_key_keeps_a_live_turn_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (tok_a, tok_b) = ("team-secret", "other-secret");
+    let tenant = |name: &str, tok: &str| TenantConfig {
+        name: name.to_string(),
+        token_hash: hash_token(tok),
+        client_token_hashes: Vec::new(),
+        clients: Vec::new(),
+        client_uid: None,
+    };
+    let coord_cfg = CoordinatorConfig {
+        db_path: tmp.path().join("coord.db"),
+        tenants: vec![tenant("team", tok_a), tenant("other", tok_b)],
+        workers: vec![CoordinatorWorkerConfig {
+            name: "box".to_string(),
+            tenant: "team".to_string(),
+            token_hash: hash_token("w-secret"),
+            speed: 1.0,
+            max_jobs: 4,
+            priority: 1,
+            last_resort: false,
+            kinds: Vec::new(),
+            max_job_mb: None,
+            machine: None,
+            url: None,
+            client_url: None,
+        }],
+        ..Default::default()
+    };
+    let c_state = CoordinatorState::new(coord_cfg, Store::open_in_memory().unwrap()).unwrap();
+    let (c_addr, _) = start_server_with_state(c_state, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let coord_url = format!("http://{c_addr}");
+    let (w_addr, w_state, _) = worker::start_server(WorkerConfig {
+        name: "box".to_string(),
+        tenant: "team".to_string(),
+        coordinator_url: coord_url.clone(),
+        token: "w-secret".to_string(),
+        bind: "127.0.0.1:0".to_string(),
+        data_dir: tmp.path().join("w"),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    w_state
+        .send_heartbeat(&format!("http://{w_addr}"))
+        .await
+        .unwrap();
+
+    let workdir = tmp.path().join("proj");
+    fs::create_dir_all(&workdir).unwrap();
+    let http = reqwest::Client::new();
+    let place = |tok: &'static str| {
+        let http = http.clone();
+        let url = format!("{coord_url}/v1/placements");
+        let dir = workdir.display().to_string();
+        async move {
+            let p: serde_json::Value = http
+                .post(url)
+                .bearer_auth(tok)
+                .json(&serde_json::json!({
+                    "kind": "gradle",
+                    "key": {"repo": "proj", "tasks": ["help"]},
+                    "dir": dir,
+                    "client_worker": "box",
+                    "where_override": "local",
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            p["ticket"].as_str().unwrap().to_string()
+        }
+    };
+    let finish = |ticket: String| {
+        let http = http.clone();
+        let url = format!("{coord_url}/v1/tickets/{ticket}");
+        async move {
+            let r = http
+                .delete(url)
+                .bearer_auth(tok_a)
+                .json(&serde_json::json!({"exit": 0, "seconds": 1.0, "peak_mb": 10}))
+                .send()
+                .await
+                .unwrap();
+            assert!(r.status().is_success(), "{}", r.status());
+        }
+    };
+
+    // Records written as `relevo place --prepare` writes them. The holder of the live one
+    // is this test process, an ancestor of the `relevo place` below.
+    let turns = tmp.path().join("state/turns");
+    fs::create_dir_all(&turns).unwrap();
+    fs::set_permissions(&turns, fs::Permissions::from_mode(0o700)).unwrap();
+    let ns = fs::read_link("/proc/self/ns/pid")
+        .unwrap()
+        .display()
+        .to_string();
+    let stat = fs::read_to_string("/proc/self/stat").unwrap();
+    let start = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .to_string();
+    let me = std::process::id();
+    let key_a = relevo::turns::key_fingerprint(&coord_url, tok_a);
+    let key_b = relevo::turns::key_fingerprint(&coord_url, tok_b);
+    let write = |ticket: &str, pidns: &str, key: &str| {
+        fs::write(
+            turns.join(ticket),
+            format!("pid={me}\npidns={pidns}\nstart={start}\nworker=box\nkey={key}\n"),
+        )
+        .unwrap();
+    };
+    let live = place(tok_a).await;
+    write(&live, &ns, &key_a);
+    // Two builds that ran in a sandbox (another pid namespace) and never finished.
+    let gone_a = place(tok_a).await;
+    finish(gone_a.clone()).await;
+    write(&gone_a, "pid:[4026599999]", &key_a);
+    let gone_b = place(tok_a).await;
+    finish(gone_b.clone()).await;
+    write(&gone_b, "pid:[4026599999]", &key_b);
+
+    // `relevo place` two processes below this one, as the build a task starts.
+    let nested = |tok: &str| {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("\"$0\" place --kind gradle --dir \"$1\" --prepare --json -- help; true")
+            .arg(relevo_bin())
+            .arg(&workdir)
+            .env("RELEVO_COORDINATOR_URL", &coord_url)
+            .env("RELEVO_TOKEN", tok)
+            .env("RELEVO_CLIENT_WORKER", "box")
+            .env("RELEVO_STATE_DIR", tmp.path().join("state"))
+            .env_remove("RELEVO_CONFIG");
+        cmd
+    };
+
+    // Another tenant's key: its `404` says nothing, so the live record stays and is used.
+    let out = nested(tok_b).output().await.unwrap();
+    let placed: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|_| panic!("stderr={}", String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(placed["admission"], "inherited", "{placed}");
+    assert!(
+        turns.join(&live).exists(),
+        "a live turn's record was deleted"
+    );
+    assert!(
+        turns.join(&gone_a).exists(),
+        "another key's record was checked"
+    );
+    assert!(!turns.join(&gone_b).exists(), "its own stale record stayed");
+
+    // The key that placed it, once its ticket is gone: the record goes.
+    finish(live.clone()).await;
+    let out = nested(tok_a).output().await.unwrap();
+    let placed: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|_| panic!("stderr={}", String::from_utf8_lossy(&out.stderr)));
+    assert_ne!(placed["admission"], "inherited", "{placed}");
+    assert!(!turns.join(&live).exists());
+    assert!(!turns.join(&gone_a).exists());
+    if let Some(t) = placed["ticket"].as_str() {
+        finish(t.to_string()).await;
+    }
 }

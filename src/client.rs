@@ -295,14 +295,20 @@ pub async fn place(
     // A build started from inside a build that holds a memory turn here (a task that runs
     // gradlew) is part of it: it runs locally under that turn instead of asking for its
     // own, which would wait for the outer build while the outer build waits for it. Only a
-    // prepared placement takes a turn, so only it looks.
-    // A record whose ticket the coordinator no longer has (its build could not say it
-    // ended) is dropped, and the next one up is looked for.
+    // prepared placement takes a turn, so only it looks. A record whose ticket the
+    // coordinator no longer has (its build could not say it ended) is dropped and the next
+    // one up is looked for, but only when this key placed it: any other key gets `404` for
+    // a live ticket too, so its record stays (until its process ends, its build finishes or
+    // it ages out) and its turn is used.
+    let key = crate::turns::key_fingerprint(&cfg.coordinator_url, &cfg.token);
+    if prepare {
+        forget_gone_turns_of_other_namespaces(&http, cfg, &key).await;
+    }
     for _ in 0..if prepare { 8 } else { 0 } {
         let Some(turn) = crate::turns::held_by_ancestor() else {
             break;
         };
-        if ticket_is_active(&http, cfg, &turn.ticket).await == Some(false) {
+        if turn.key == key && ticket_is_active(&http, cfg, &turn.ticket).await == Some(false) {
             crate::turns::forget(&turn.ticket);
         } else {
             return Ok(PlaceOutput {
@@ -405,7 +411,12 @@ pub async fn place(
         let admission =
             take_local_turn(&http, cfg, &placement.ticket, &placement.worker, true).await;
         renewer.abort();
-        record_held_turn(&placement.ticket, &placement.worker, admission.as_deref());
+        record_held_turn(
+            cfg,
+            &placement.ticket,
+            &placement.worker,
+            admission.as_deref(),
+        );
         return Ok(PlaceOutput {
             worker: placement.worker,
             ticket: Some(placement.ticket),
@@ -680,6 +691,7 @@ async fn place_local_fallback(
         Some(t) => {
             t.renewer.abort();
             record_held_turn(
+                cfg,
                 &t.placement.ticket,
                 &t.placement.worker,
                 t.admission.as_deref(),
@@ -705,9 +717,25 @@ pub const INHERITED_TURN: &str = "inherited";
 
 /// Record a turn `relevo place` took for the build that called it, when the worker holds
 /// it, so builds started from inside that build find it (see [`crate::turns`]).
-fn record_held_turn(ticket: &str, worker: &str, admission: Option<&str>) {
+fn record_held_turn(cfg: &ClientConfig, ticket: &str, worker: &str, admission: Option<&str>) {
     if admission == Some(AdmissionOutcome::Admitted.as_str()) {
-        crate::turns::record(ticket, worker);
+        let key = crate::turns::key_fingerprint(&cfg.coordinator_url, &cfg.token);
+        crate::turns::record(ticket, worker, &key);
+    }
+}
+
+/// Drop the records of builds in other pid namespaces (sandboxed builds) that this key
+/// placed and whose tickets the coordinator no longer has. Their processes cannot be
+/// checked from here, so the coordinator is asked, a few records at a time.
+async fn forget_gone_turns_of_other_namespaces(
+    http: &reqwest::Client,
+    cfg: &ClientConfig,
+    key: &str,
+) {
+    for turn in crate::turns::other_namespace_turns(key).into_iter().take(4) {
+        if ticket_is_active(http, cfg, &turn.ticket).await == Some(false) {
+            crate::turns::forget(&turn.ticket);
+        }
     }
 }
 
