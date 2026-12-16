@@ -225,8 +225,12 @@ impl WorkerState {
                     info!(
                         cgroup = %root.path().display(),
                         margin = config.job_memory_margin,
+                        keep_daemons = config.keep_daemons,
                         "per-job memory cgroups on"
                     );
+                    if !config.keep_daemons {
+                        root.kill_daemons();
+                    }
                     Some(root)
                 }
                 Err(reason) => {
@@ -970,7 +974,7 @@ async fn start_job(
             state.config.job_memory_margin,
             state.config.job_memory_floor_mb(&req.kind),
         );
-        root.create_job(&job_id, cap)
+        root.create_job(&job_id, cap, state.config.keep_daemons)
             .map_err(|err| warn!(error = %err, job_id = %job_id, "cannot create job cgroup"))
             .ok()
     });
@@ -1108,9 +1112,23 @@ async fn start_job(
             peak_mb = peak_mb.max(cap);
         }
         let oom_killed = oom.oom_killed;
-        // Moves a daemon the job started out of the capped leaf and removes the leaf.
-        drop(job_cgroup);
-        drop(measure_cgroup);
+        // Moves a daemon the job started out of the capped leaf, or kills it when the
+        // worker keeps no daemons, and removes the leaf. Without a job cgroup, a worker that
+        // keeps no daemons kills what is left of the job's process group (and of its
+        // measuring cgroup).
+        let keep_daemons = run_state.config.keep_daemons;
+        let had_job_cgroup = job_cgroup.is_some();
+        let _ = tokio::task::spawn_blocking(move || {
+            if !keep_daemons && let Some(cg) = &measure_cgroup {
+                cg.kill_all();
+            }
+            drop(job_cgroup);
+            drop(measure_cgroup);
+        })
+        .await;
+        if !keep_daemons && !had_job_cgroup {
+            kill_leftover_group(pid).await;
+        }
         let seconds = start.elapsed().as_secs_f64();
         let code = match exit_status {
             Ok(s) => s.code().unwrap_or(137),
@@ -1472,6 +1490,22 @@ pub async fn kill_process_group(pgid: u32) {
 #[cfg(not(unix))]
 pub async fn kill_process_group(_pgid: u32) {}
 
+/// Kill what is left of a finished job's process group, if anything is.
+#[cfg(unix)]
+async fn kill_leftover_group(pgid: u32) {
+    if pgid == 0 {
+        return;
+    }
+    // SAFETY: signal 0 only checks whether any process is left in the group.
+    if unsafe { libc::kill(-(pgid as libc::pid_t), 0) } != 0 {
+        return;
+    }
+    kill_process_group(pgid).await;
+}
+
+#[cfg(not(unix))]
+async fn kill_leftover_group(_pgid: u32) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1678,12 +1712,107 @@ mod tests {
         (place, events)
     }
 
+    /// Whether the process with `pid` is gone (or a zombie waiting to be reaped).
+    #[cfg(target_os = "linux")]
+    fn process_gone(pid: u32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .is_some_and(|state| state == "Z" || state == "X"),
+        }
+    }
+
+    /// A worker that keeps no daemons kills what a job leaves running when it ends (here,
+    /// without job cgroups, through the job's process group); by default it stays.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn keep_daemons_false_kills_what_a_job_leaves_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut coord_cfg = CoordinatorConfig::default();
+        coord_cfg.tenants.push(TenantConfig {
+            name: "t1".to_string(),
+            token_hash: hash_token("tenant-tok"),
+            client_token_hashes: Vec::new(),
+            clients: Vec::new(),
+            client_uid: None,
+        });
+        coord_cfg.workers.push(CoordinatorWorkerConfig {
+            name: "w1".to_string(),
+            tenant: "t1".to_string(),
+            token_hash: hash_token("worker-tok"),
+            speed: 1.0,
+            max_jobs: 2,
+            priority: 10,
+            last_resort: false,
+            kinds: Vec::new(),
+            max_job_mb: None,
+            machine: None,
+            url: None,
+            client_url: None,
+        });
+        let c_state = CoordinatorState::new(coord_cfg, Store::open_in_memory().unwrap()).unwrap();
+        let (c_addr, _) = start_server_with_state(c_state, "127.0.0.1:0")
+            .await
+            .unwrap();
+        let coord = format!("http://{c_addr}");
+        let http = reqwest::Client::new();
+        let pid_file = tmp.path().join("leftover.pid");
+        let script = format!(
+            "sleep 60 > /dev/null 2>&1 & echo $! > {}",
+            pid_file.display()
+        );
+
+        for keep in [true, false] {
+            let (w_addr, w_state, w_handle) = start_server(WorkerConfig {
+                name: "w1".to_string(),
+                tenant: "t1".to_string(),
+                coordinator_url: coord.clone(),
+                token: "worker-tok".to_string(),
+                bind: "127.0.0.1:0".to_string(),
+                data_dir: tmp.path().join(format!("wdata-{keep}")),
+                keep_daemons: keep,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let worker = format!("http://{w_addr}");
+            w_state.send_heartbeat(&worker).await.unwrap();
+            let (_, events) = run_remote_job(&http, &coord, &worker, "leave", &script).await;
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, JobStreamEvent::Exit { code: 0, .. })),
+                "{events:?}"
+            );
+            let pid: u32 = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let mut gone = process_gone(pid);
+            for _ in 0..40 {
+                if gone {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                gone = process_gone(pid);
+            }
+            assert_eq!(gone, !keep, "keep_daemons = {keep}");
+            // SAFETY: plain kill(2) on the test's own leftover.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            w_handle.abort();
+        }
+    }
+
     /// Needs a delegated cgroup v2 subtree with the memory controller, so it is ignored by
     /// default. Run it alone, in its own process, for example:
     /// `systemd-run --user --scope -p Delegate=yes -p MemoryMax=1G -p OOMPolicy=continue
     ///   target/debug/deps/relevo-<hash>
     ///   --ignored --exact worker::tests::delegated_job_cgroup_caps_memory_and_reports_oom`
-    /// The scope's `MemoryMax` must stay well below 1.5 GB for the last check.
+    /// The scope's `MemoryMax` must stay well below 1.5 GB for the escape check.
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "needs a delegated cgroup (systemd-run --user --scope -p Delegate=yes)"]
     async fn delegated_job_cgroup_caps_memory_and_reports_oom() {
@@ -1830,6 +1959,62 @@ mod tests {
             oom && !at_cap,
             "expected an OOM kill from the scope's limit, got code={code} peak={peak} at_cap={at_cap}"
         );
+
+        // What a job leaves running moves to `daemons` on this worker, which keeps daemons,
+        // and is killed through `cgroup.kill` on one that keeps none. The leftover runs in
+        // its own session, out of the job's process group, so only the cgroup reaches it.
+        let pid_file = tmp.path().join("leftover.pid");
+        let script = format!(
+            "setsid sleep 60 > /dev/null 2>&1 < /dev/null & echo $! > {}",
+            pid_file.display()
+        );
+        let leftover = || -> u32 {
+            std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        let (_, events) = run_remote_job(&http, &coord, &worker, "leave", &script).await;
+        assert_eq!(exit_of(&events).0, 0);
+        let kept = leftover();
+        let daemons = std::fs::read_to_string(root.path().join("daemons/cgroup.procs")).unwrap();
+        assert!(
+            daemons.lines().any(|l| l.trim() == kept.to_string()),
+            "{kept} not in daemons: {daemons}"
+        );
+        // SAFETY: plain kill(2) on the test's own leftover.
+        unsafe { libc::kill(kept as libc::pid_t, libc::SIGKILL) };
+
+        let (w2_addr, w2_state, _) = start_server(WorkerConfig {
+            name: "w1".to_string(),
+            tenant: "t1".to_string(),
+            coordinator_url: coord.clone(),
+            token: "worker-tok".to_string(),
+            bind: "127.0.0.1:0".to_string(),
+            data_dir: tmp.path().join("wdata2"),
+            job_cgroups: true,
+            keep_daemons: false,
+            job_memory_floor_mb: HashMap::from([("default".to_string(), 0)]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let worker2 = format!("http://{w2_addr}");
+        w2_state.send_heartbeat(&worker2).await.unwrap();
+        let (_, events) = run_remote_job(&http, &coord, &worker2, "leave", &script).await;
+        assert_eq!(exit_of(&events).0, 0);
+        let killed = leftover();
+        assert_ne!(killed, kept);
+        let mut gone = process_gone(killed);
+        for _ in 0..40 {
+            if gone {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            gone = process_gone(killed);
+        }
+        assert!(gone, "the leftover {killed} outlived its job");
     }
 
     #[tokio::test]

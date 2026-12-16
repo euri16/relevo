@@ -650,9 +650,40 @@ impl JobCgroup {
     }
 }
 
+impl JobCgroup {
+    /// Kill every process left in this cgroup.
+    pub fn kill_all(&self) {
+        kill_cgroup(&self.path);
+    }
+}
+
 impl Drop for JobCgroup {
     fn drop(&mut self) {
         let _ = fs::remove_dir(&self.path);
+    }
+}
+
+/// Kill every process in the cgroup at `dir` and its descendants: through `cgroup.kill`
+/// (Linux 5.14 and later), else with `SIGKILL` to each listed process. Waits up to a
+/// second for them to exit, so the cgroup can be removed.
+pub fn kill_cgroup(dir: &Path) {
+    if read_cgroup_pids(dir).is_empty() {
+        return;
+    }
+    if fs::write(dir.join("cgroup.kill"), "1").is_err() {
+        #[cfg(unix)]
+        for pid in read_cgroup_pids(dir) {
+            // SAFETY: plain kill(2) on a pid listed in a cgroup this worker created.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+    for _ in 0..50 {
+        if read_cgroup_pids(dir).is_empty() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -743,6 +774,7 @@ static JOB_CGROUP_ROOT: std::sync::OnceLock<Result<JobCgroupRoot, String>> =
 ///   `memory.oom.group = 1`;
 /// - `<own>/daemons`: build daemons a job leaves behind, moved out of the job leaf when
 ///   the job ends so they are never killed by, or counted against, a later job's cap.
+///   With `keep_daemons = false` nothing is moved there: what a job leaves is killed.
 #[derive(Debug, Clone)]
 pub struct JobCgroupRoot {
     root: PathBuf,
@@ -841,16 +873,25 @@ impl JobCgroupRoot {
                     path: ent.path(),
                     daemons: self.root.join("daemons"),
                     cap_mb: None,
+                    keep_daemons: true,
                 });
             }
         }
     }
 
-    /// Create the leaf for one job, capped at `cap_mb` when given.
+    /// Kill every process in `<own>/daemons`: build daemons earlier jobs left behind,
+    /// for a worker that keeps none.
+    pub fn kill_daemons(&self) {
+        kill_cgroup(&self.root.join("daemons"));
+    }
+
+    /// Create the leaf for one job, capped at `cap_mb` when given. When the job ends, what
+    /// it left in the leaf moves to `<own>/daemons` when `keep_daemons`, else is killed.
     pub fn create_job(
         &self,
         job_id: &str,
         cap_mb: Option<u64>,
+        keep_daemons: bool,
     ) -> std::io::Result<DelegatedJobCgroup> {
         let path = self.root.join(format!("job-{job_id}"));
         fs::create_dir(&path)?;
@@ -858,6 +899,7 @@ impl JobCgroupRoot {
             path,
             daemons: self.root.join("daemons"),
             cap_mb,
+            keep_daemons,
         };
         if let Some(cap) = cap_mb {
             let max_bytes = cap.saturating_mul(MB);
@@ -873,11 +915,14 @@ impl JobCgroupRoot {
 }
 
 /// One job's leaf under a [`JobCgroupRoot`]. Dropping it moves any process still inside
-/// (a build daemon the job started) to `<own>/daemons` and removes the leaf.
+/// (a build daemon the job started) to `<own>/daemons`, or kills it when the worker keeps
+/// no daemons, and removes the leaf. Killing waits up to a second for the processes to
+/// exit, so drop it off the async runtime.
 pub struct DelegatedJobCgroup {
     path: PathBuf,
     daemons: PathBuf,
     cap_mb: Option<u64>,
+    keep_daemons: bool,
 }
 
 impl DelegatedJobCgroup {
@@ -917,6 +962,11 @@ impl DelegatedJobCgroup {
 
 impl Drop for DelegatedJobCgroup {
     fn drop(&mut self) {
+        if !self.keep_daemons {
+            kill_cgroup(&self.path);
+            let _ = fs::remove_dir(&self.path);
+            return;
+        }
         for _ in 0..3 {
             let pids = read_cgroup_pids(&self.path);
             if pids.is_empty() {
@@ -1037,7 +1087,7 @@ mod tests {
     /// writes, not kernel behavior (`delegated_job_cgroup_caps_memory_and_reports_oom`
     /// in the worker tests covers that on a real delegated cgroup).
     #[test]
-    fn job_cgroup_layout_writes_caps_and_moves_leftovers_to_daemons() {
+    fn job_cgroup_layout_writes_caps_and_moves_or_kills_leftovers() {
         let own = tempfile::tempdir().unwrap();
         let own = own.path();
         fs::write(own.join("cgroup.controllers"), "cpu pids\n").unwrap();
@@ -1061,7 +1111,7 @@ mod tests {
         );
         assert!(own.join("daemons").is_dir());
 
-        let job = root.create_job("abc", Some(1000)).unwrap();
+        let job = root.create_job("abc", Some(1000), true).unwrap();
         let leaf = own.join("job-abc");
         assert_eq!(job.path(), leaf.as_path());
         assert_eq!(job.cap_mb(), Some(1000));
@@ -1093,9 +1143,23 @@ mod tests {
         );
 
         // Without a reservation there is no cap, only the OOM grouping.
-        let uncapped = root.create_job("def", None).unwrap();
+        let uncapped = root.create_job("def", None, true).unwrap();
         assert!(!own.join("job-def/memory.max").exists());
         assert_eq!(uncapped.cap_mb(), None);
+
+        // A worker that keeps no daemons kills what a job leaves instead of moving it.
+        let job = root.create_job("ghi", None, false).unwrap();
+        fs::write(own.join("job-ghi/cgroup.procs"), "778\n").unwrap();
+        fs::write(own.join("daemons/cgroup.procs"), "").unwrap();
+        drop(job);
+        assert_eq!(
+            fs::read_to_string(own.join("job-ghi/cgroup.kill")).unwrap(),
+            "1"
+        );
+        assert_eq!(
+            fs::read_to_string(own.join("daemons/cgroup.procs")).unwrap(),
+            ""
+        );
     }
 
     #[test]

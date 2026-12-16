@@ -47,6 +47,12 @@ enable_build_cache = false
 job_memory_margin = 0.5
 job_memory_floor_mb = { default = 2048, lint = 3000 }
 
+# Whether processes a job leaves behind (warm Gradle or Kotlin daemons) may outlive it. Set
+# false on a machine that shares its memory with other work: everything left in the job's
+# cgroup (without job cgroups, its process group) is killed when the job ends, so every
+# build starts cold.
+# keep_daemons = false
+
 # Optional native TLS (rustls)
 # tls_cert = "/etc/relevo/worker.pem"
 # tls_key = "/etc/relevo/worker.key"

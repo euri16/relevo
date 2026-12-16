@@ -715,6 +715,11 @@ pub struct WorkerConfig {
     /// the worker's user.
     #[serde(default)]
     pub job_cgroups: bool,
+    /// Whether processes a job leaves behind (warm build daemons) may outlive it. When
+    /// false, everything left in the job's cgroup is killed when the job ends (without job
+    /// cgroups, its process group). On by default.
+    #[serde(default = "default_true")]
+    pub keep_daemons: bool,
     /// A job's `memory.max` is its reserved peak times `1 + job_memory_margin`, and never
     /// below its kind's floor (`job_memory_floor_mb`).
     #[serde(default = "default_job_memory_margin")]
@@ -800,6 +805,7 @@ impl Default for WorkerConfig {
             tls_ca_cert: None,
             job_env: HashMap::new(),
             job_cgroups: false,
+            keep_daemons: true,
             job_memory_margin: default_job_memory_margin(),
             job_memory_floor_mb: HashMap::new(),
         }
@@ -924,6 +930,13 @@ impl WorkerConfig {
         }
         if let Ok(v) = std::env::var("RELEVO_CACHE") {
             self.enable_build_cache = matches!(v.as_str(), "1" | "true" | "TRUE");
+        }
+        if let Ok(v) = std::env::var("RELEVO_KEEP_DAEMONS") {
+            match v.to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => self.keep_daemons = true,
+                "0" | "false" | "no" | "off" => self.keep_daemons = false,
+                _ => {}
+            }
         }
         if let Ok(v) = std::env::var("RELEVO_JOB_CGROUPS") {
             match v.to_ascii_lowercase().as_str() {
@@ -1251,6 +1264,7 @@ mod tests {
         assert_eq!(worker.job_memory_floor_mb("lint"), 3000);
         assert_eq!(worker.job_memory_floor_mb("cargo"), 2048);
         assert_eq!(WorkerConfig::default().job_memory_floor_mb("cargo"), 1024);
+        assert!(worker.keep_daemons && WorkerConfig::default().keep_daemons);
         assert_eq!(
             worker.effective_memory_sources(),
             vec![MemorySourceSpec::Simple(MemorySource::Machine)]
