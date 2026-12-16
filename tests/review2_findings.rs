@@ -209,3 +209,67 @@ async fn sigterm_during_a_fetch_removes_its_temporary_file() {
     assert!(parts().is_empty(), "left behind: {:?}", parts());
     assert_eq!(fs::read_to_string(out.join("big.bin")).unwrap(), "previous");
 }
+
+/// A symlinked directory flipped between a target inside the allowed roots and one
+/// outside them while a fetch writes through it never lets a write land outside.
+#[cfg(unix)]
+#[test]
+fn a_link_swapped_during_a_fetch_never_redirects_a_write() {
+    use std::os::unix::fs::symlink;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let shared = tmp.path().join("shared");
+    let outside = tmp.path().join("outside");
+    for d in [&ws, &shared.join("out"), &outside.join("out")] {
+        fs::create_dir_all(d).unwrap();
+    }
+    symlink(shared.join("out"), ws.join("out")).unwrap();
+    let policy = relevo::sync::LinkPolicy::new(std::slice::from_ref(&shared));
+
+    let src = tempfile::tempdir().unwrap();
+    fs::create_dir_all(src.path().join("out")).unwrap();
+    fs::write(src.path().join("out/f.txt"), "fetched").unwrap();
+    let archive = relevo::sync::pack_zstd_tar(src.path(), &["out/f.txt".to_string()]).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let flipper = {
+        let stop = Arc::clone(&stop);
+        let (ws, shared, outside) = (ws.clone(), shared.clone(), outside.clone());
+        std::thread::spawn(move || {
+            let mut out = true;
+            while !stop.load(Ordering::Relaxed) {
+                let target = if out { &outside } else { &shared };
+                let next = ws.join("out.next");
+                let _ = fs::remove_file(&next);
+                symlink(target.join("out"), &next).unwrap();
+                fs::rename(&next, ws.join("out")).unwrap();
+                out = !out;
+            }
+        })
+    };
+    let mut written = 0;
+    for _ in 0..3000 {
+        if relevo::sync::unpack_zstd_tar_reader_with(&ws, archive.as_slice(), Some(&policy)).is_ok()
+        {
+            written += 1;
+        }
+        let escaped: Vec<_> = fs::read_dir(outside.join("out"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        if !escaped.is_empty() {
+            stop.store(true, Ordering::Relaxed);
+            panic!("a write landed outside the allowed roots: {escaped:?}");
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    flipper.join().unwrap();
+    assert!(written > 0, "no write went through the allowed target");
+    assert_eq!(
+        fs::read_to_string(shared.join("out/f.txt")).unwrap(),
+        "fetched"
+    );
+}

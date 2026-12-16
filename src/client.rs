@@ -1944,6 +1944,17 @@ async fn sync_down(
         }
         let report = download_unpack(dl_resp, dir, link_policy(cfg), idle, Some(filter)).await?;
         warn_unrequested("sent", &report.skipped);
+        if !report.replaced_links.is_empty() {
+            warn!(
+                count = report.replaced_links.len(),
+                "fetched files replaced symlinks the user cannot write through"
+            );
+            eprintln!(
+                "[relevo] warning: {} fetched file(s) replaced a symlink that points where you cannot write: {}",
+                report.replaced_links.len(),
+                report.replaced_links.join(", ")
+            );
+        }
     }
 
     // Never delete pre-existing local files on fetch (for example a release artifact built locally).

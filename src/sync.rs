@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::protocol::{FetchManifestResponse, ManifestEntry, ManifestResponse};
 use crate::security::validate_relative_path;
 
+mod write;
+
 /// The symlinks a client may follow when it syncs a workspace: links it owns that, once
 /// resolved, point inside one of the allowed roots at something it also owns. Workers
 /// never follow links; only the client builds a policy, from `follow_links`.
@@ -51,6 +53,52 @@ impl LinkPolicy {
         self.roots.iter().any(|r| target.starts_with(r))
             && fs::metadata(&target).is_ok_and(|m| owned_by(&m, self.uid))
     }
+
+    /// Whether a fetch may write through the symlink at `link`: it [`allows`](Self::allows)
+    /// it, and the user may write in the directory the write lands in (the linked
+    /// directory itself, or the linked file's directory, where the file is replaced).
+    pub fn allows_write(&self, link: &Path) -> bool {
+        if !self.allows(link) {
+            return false;
+        }
+        let Ok(target) = fs::canonicalize(link) else {
+            return false;
+        };
+        let dir = if target.is_dir() {
+            target.as_path()
+        } else {
+            match target.parent() {
+                Some(parent) => parent,
+                None => return false,
+            }
+        };
+        writable_dir(dir)
+    }
+
+    /// The allowed root `link` resolves into, and the rest of its target below that root,
+    /// checked again at the time of the write.
+    fn resolve(&self, link: &Path) -> Option<(PathBuf, PathBuf)> {
+        let target = fs::canonicalize(link).ok()?;
+        let root = self.roots.iter().find(|r| target.starts_with(r))?;
+        let below = target.strip_prefix(root).ok()?.to_path_buf();
+        Some((root.clone(), below))
+    }
+
+    fn uid(&self) -> u32 {
+        self.uid
+    }
+}
+
+/// Whether the user may create and rename files in `dir`.
+#[cfg(unix)]
+fn writable_dir(dir: &Path) -> bool {
+    use rustix::fs::Access;
+    rustix::fs::access(dir, Access::WRITE_OK | Access::EXEC_OK).is_ok()
+}
+
+#[cfg(not(unix))]
+fn writable_dir(dir: &Path) -> bool {
+    fs::metadata(dir).is_ok_and(|m| !m.permissions().readonly())
 }
 
 /// Whether `rel` under `root` crosses only symlinks `links` allows; with no policy, any
@@ -552,20 +600,25 @@ impl FetchFilter {
     }
 }
 
-/// What an unpack wrote, and the entries it skipped because a [`FetchFilter`] did not
-/// allow them.
+/// What an unpack wrote, the entries it skipped because a [`FetchFilter`] did not allow
+/// them, and the files written over a symlink the policy follows but the user cannot
+/// write through, which were replaced by the file.
 #[derive(Debug, Default)]
 pub struct UnpackReport {
     pub written: usize,
     pub skipped: Vec<String>,
+    pub replaced_links: Vec<String>,
 }
 
 /// [`unpack_zstd_tar_reader_with`] that, given `only`, writes just the entries it allows
-/// and reports the others as skipped, as it does any entry named like a temporary file. Each file is written to a temporary file in its
-/// directory and renamed into place once complete, so an interrupted stream leaves every
-/// path either as it was or fully written, and a symlink the policy does not allow is
-/// replaced by the file, never written through. The mode is set on the open file, masked
-/// to the permission bits.
+/// and reports the others as skipped, as it does any entry named like a temporary file.
+/// Each file is written to a temporary file in its directory and renamed into place once
+/// complete, so an interrupted stream leaves every path either as it was or fully
+/// written. Directories are opened one by one without following links, except the ones
+/// `links` allows for writing, which are opened from their allowed root and checked
+/// again, so a path swapped for a link during the fetch cannot redirect a write. A
+/// symlinked file the policy does not allow for writing is replaced by the file, never
+/// written through. The mode is set on the open file, masked to the permission bits.
 pub fn unpack_zstd_tar_reader_filtered<R: Read>(
     dest: &Path,
     reader: R,
@@ -596,42 +649,20 @@ pub fn unpack_zstd_tar_reader_filtered<R: Read>(
             continue;
         }
         let out_path = dest.join(&rel);
-
-        // Ensure no ancestor inside `dest` is a symlink, unless the policy allows it.
-        let mut cur = dest.to_path_buf();
-        if let Some(parent) = rel.parent() {
-            for comp in parent.components() {
-                cur.push(comp);
-                if let Ok(m) = fs::symlink_metadata(&cur)
-                    && m.file_type().is_symlink()
-                    && !links.is_some_and(|p| p.allows(&cur))
-                {
-                    anyhow::bail!("refusing to extract through symlink {}", cur.display());
-                }
-            }
-            fs::create_dir_all(&cur)?;
+        if let Some(policy) = links
+            && fs::symlink_metadata(&out_path).is_ok_and(|m| m.file_type().is_symlink())
+            && policy.allows(&out_path)
+            && !policy.allows_write(&out_path)
+        {
+            report.replaced_links.push(to_posix_rel(&rel));
         }
-
         let mode = entry.header().mode().unwrap_or(0o644) & 0o777;
         let len = entry.size();
-        replace_file(&replaced_path(&out_path, links), &mut entry, len, mode)?;
+        write::write_entry(dest, &rel, links, &mut entry, len, mode)?;
         report.written += 1;
     }
 
     Ok(report)
-}
-
-/// The file an extracted entry replaces: `out_path` itself, or, when `out_path` is a
-/// symlink `links` allows to an existing file, that file (the link stays).
-fn replaced_path(out_path: &Path, links: Option<&LinkPolicy>) -> PathBuf {
-    if fs::symlink_metadata(out_path).is_ok_and(|m| m.file_type().is_symlink())
-        && links.is_some_and(|p| p.allows(out_path))
-        && let Ok(target) = fs::canonicalize(out_path)
-        && fs::metadata(&target).is_ok_and(|m| m.is_file())
-    {
-        return target;
-    }
-    out_path.to_path_buf()
 }
 
 /// The name prefix of the temporary files a write creates next to its target.
@@ -665,70 +696,6 @@ fn skip_part_file(path: &Path) -> bool {
         let _ = fs::remove_file(path);
     }
     true
-}
-
-/// A new temporary file next to `path` with a random name, created only if that name is
-/// free (`O_EXCL`, which never opens an existing path, a symlink included). A taken name,
-/// left behind or planted, is skipped for another.
-fn create_part_file(dir: &Path, path: &Path) -> Result<(File, PathBuf)> {
-    const ATTEMPTS: usize = 16;
-    for _ in 0..ATTEMPTS {
-        let tmp = dir.join(format!("{PART_PREFIX}{}", uuid::Uuid::new_v4().simple()));
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&tmp) {
-            Ok(file) => return Ok((file, tmp)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("failed to create a temporary file for {}", path.display())
-                });
-            }
-        }
-    }
-    anyhow::bail!(
-        "no free temporary file name for {} after {ATTEMPTS} tries",
-        path.display()
-    )
-}
-
-/// Write exactly `len` bytes from `src` to a new temporary file next to `path`, set its
-/// mode through the open descriptor, and rename it over `path`. On any failure the
-/// temporary file is removed and `path` is left as it was.
-fn replace_file(path: &Path, src: &mut impl Read, len: u64, mode: u32) -> Result<()> {
-    let dir = path
-        .parent()
-        .with_context(|| format!("no parent directory for {}", path.display()))?;
-    let (mut file, tmp) = create_part_file(dir, path)?;
-    let written = (|| -> Result<()> {
-        let copied = std::io::copy(&mut Read::take(&mut *src, len), &mut file)
-            .with_context(|| format!("failed to write {}", path.display()))?;
-        if copied != len {
-            anyhow::bail!("{} ended after {copied} of {len} bytes", path.display());
-        }
-        file.flush()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(mode))?;
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
-        Ok(())
-    })()
-    .and_then(|()| {
-        fs::rename(&tmp, path)
-            .with_context(|| format!("failed to move {} into place", path.display()))
-    });
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written
 }
 
 /// Safely extract a zstd-compressed tar byte slice into `dest`.
@@ -1205,6 +1172,55 @@ mod tests {
             unpack_zstd_tar_reader_filtered(dest.path(), planted.as_slice(), None, None).unwrap();
         assert_eq!(report.written, 0);
         assert_eq!(report.skipped, vec![fresh_rel]);
+    }
+
+    /// A link the policy follows but that points where the user cannot write is not
+    /// written through: a linked file is replaced by the fetched file and reported, and a
+    /// linked directory stops the fetch with a reason. Inputs behind it still sync up.
+    #[cfg(unix)]
+    #[test]
+    fn links_into_read_only_directories_are_not_written_through() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let shared = tmp.path().join("shared");
+        let locked = shared.join("locked");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("lib.txt"), "library").unwrap();
+        symlink(locked.join("lib.txt"), ws.join("lib.txt")).unwrap();
+        symlink(&locked, ws.join("vendor")).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let policy = LinkPolicy::new(std::slice::from_ref(&shared));
+        assert!(policy.allows(&ws.join("lib.txt")) && !policy.allows_write(&ws.join("lib.txt")));
+
+        let (listed, _) = build_manifest_with(&ws, &[], false, Some(&policy)).unwrap();
+        let paths: Vec<&str> = listed.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["lib.txt", "vendor/lib.txt"]);
+
+        let src = tempfile::tempdir().unwrap();
+        fs::create_dir_all(src.path().join("vendor")).unwrap();
+        fs::write(src.path().join("lib.txt"), "rebuilt").unwrap();
+        fs::write(src.path().join("vendor/new.txt"), "new").unwrap();
+        let file_only = pack_zstd_tar(src.path(), &["lib.txt".to_string()]).unwrap();
+        let report =
+            unpack_zstd_tar_reader_filtered(&ws, file_only.as_slice(), Some(&policy), None)
+                .unwrap();
+        assert_eq!(report.replaced_links, vec!["lib.txt"]);
+        assert!(fs::symlink_metadata(ws.join("lib.txt")).unwrap().is_file());
+        assert_eq!(fs::read_to_string(ws.join("lib.txt")).unwrap(), "rebuilt");
+        assert_eq!(
+            fs::read_to_string(locked.join("lib.txt")).unwrap(),
+            "library"
+        );
+
+        let into_dir = pack_zstd_tar(src.path(), &["vendor/new.txt".to_string()]).unwrap();
+        let err = unpack_zstd_tar_reader_with(&ws, into_dir.as_slice(), Some(&policy)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("you cannot write where it points"),
+            "{err:#}"
+        );
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]
