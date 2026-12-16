@@ -834,7 +834,22 @@ impl WorkerConfig {
             None => Self::default(),
         };
         cfg.apply_env();
+        cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Settings that cannot work together.
+    pub fn validate(&self) -> Result<()> {
+        // What a job leaves running dies with it, and a daemon a job starts serves the
+        // whole user: with two jobs at once, the end of one would kill a daemon (the
+        // Kotlin daemon, an adb server, sccache) the other one uses.
+        if !self.keep_daemons && self.max_jobs > 1 {
+            anyhow::bail!(
+                "keep_daemons = false needs max_jobs = 1 (it is {}): what a job leaves running is killed when it ends, and a daemon one job starts (the Kotlin daemon, an adb server, sccache) serves every build of the user, so it would die while another job uses it; run one job at a time per worker user, or keep daemons",
+                self.max_jobs
+            );
+        }
+        Ok(())
     }
 
     pub fn apply_env(&mut self) {
@@ -1265,6 +1280,24 @@ mod tests {
         assert_eq!(worker.job_memory_floor_mb("cargo"), 2048);
         assert_eq!(WorkerConfig::default().job_memory_floor_mb("cargo"), 1024);
         assert!(worker.keep_daemons && WorkerConfig::default().keep_daemons);
+        // Killing what a job leaves running needs one job at a time.
+        let lone = WorkerConfig {
+            keep_daemons: false,
+            max_jobs: 1,
+            ..Default::default()
+        };
+        assert!(lone.validate().is_ok());
+        let err = WorkerConfig {
+            max_jobs: 2,
+            ..lone
+        }
+        .validate()
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("keep_daemons = false needs max_jobs = 1"),
+            "{err}"
+        );
         assert_eq!(
             worker.effective_memory_sources(),
             vec![MemorySourceSpec::Simple(MemorySource::Machine)]

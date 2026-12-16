@@ -215,6 +215,7 @@ impl WorkerState {
             config.admission_hook.clone(),
             config.admission_timeout_secs,
         ));
+        config.validate()?;
         let tenant_dir = config.data_dir.join(&config.tenant);
         ensure_private_tenant_dir(&tenant_dir)?;
 
@@ -962,30 +963,10 @@ async fn start_job(
         cmd.env(k, v);
     }
 
-    // A worker that keeps no daemons kills what a job leaves behind, so the job's daemons
-    // must serve that job alone: each job gets a Gradle daemon registry of its own, and no
-    // other job or build of this user connects to a daemon that dies with the job. The job
+    // A worker that keeps no daemons kills what a job leaves behind when it ends. The job
     // id in the environment marks what the job started, daemons that left its process
     // group included.
-    let job_daemon_dir =
-        (!state.config.keep_daemons).then(|| job_daemon_dir(&state.config, &job_id));
-    if let Some(dir) = &job_daemon_dir {
-        let base = state
-            .config
-            .job_env
-            .get("GRADLE_OPTS")
-            .or_else(|| req.env.get("GRADLE_OPTS"))
-            .cloned()
-            .or_else(|| std::env::var("GRADLE_OPTS").ok());
-        match gradle_opts_with_registry(base.as_deref(), dir) {
-            Some(opts) => {
-                cmd.env("GRADLE_OPTS", opts);
-            }
-            None => warn!(
-                dir = %dir.display(),
-                "the data directory has a space or quote in its path; jobs share Gradle daemons"
-            ),
-        }
+    if !state.config.keep_daemons {
         cmd.env(JOB_ID_ENV, &job_id);
     }
 
@@ -1172,9 +1153,6 @@ async fn start_job(
             // process group; they still carry the job's id in their environment.
             let job_id = run_handle.job_id.clone();
             let _ = tokio::task::spawn_blocking(move || kill_tagged_processes(&job_id, uid)).await;
-        }
-        if let Some(dir) = &job_daemon_dir {
-            let _ = std::fs::remove_dir_all(dir);
         }
         let exit_status = match early_status {
             Some(status) => status,
@@ -1566,31 +1544,6 @@ fn wait_exit_unreaped(pid: u32) {
 /// The environment variable that carries a job's id on a worker that keeps no daemons.
 pub const JOB_ID_ENV: &str = "RELEVO_JOB_ID";
 
-/// Where a job's Gradle daemons register on a worker that keeps no daemons: inside the
-/// tenant's private data directory, removed when the job ends.
-fn job_daemon_dir(config: &WorkerConfig, job_id: &str) -> PathBuf {
-    let base = config.data_dir.join(&config.tenant).join("job-daemons");
-    std::path::absolute(&base).unwrap_or(base).join(job_id)
-}
-
-/// `GRADLE_OPTS` that point the Gradle client at the daemon registry in `dir`, after the
-/// options already set. `None` when `dir` cannot be passed through `gradlew`, which splits
-/// `GRADLE_OPTS` on spaces.
-fn gradle_opts_with_registry(base: Option<&str>, dir: &Path) -> Option<String> {
-    let dir = dir.to_str()?;
-    if dir
-        .chars()
-        .any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\')
-    {
-        return None;
-    }
-    let opt = format!("-Dorg.gradle.daemon.registry.base={dir}");
-    Some(match base.map(str::trim).filter(|b| !b.is_empty()) {
-        Some(b) => format!("{b} {opt}"),
-        None => opt,
-    })
-}
-
 /// Kill this user's processes whose environment carries the job's id (see
 /// [`JOB_ID_ENV`]): what a job started, daemons in their own session included. Each is
 /// opened as a pidfd before its environment is read, so a number reused in between is
@@ -1934,6 +1887,7 @@ mod tests {
                 bind: "127.0.0.1:0".to_string(),
                 data_dir: tmp.path().join(format!("wdata-{keep}")),
                 keep_daemons: keep,
+                max_jobs: 1,
                 ..Default::default()
             })
             .await
@@ -2016,6 +1970,7 @@ mod tests {
             bind: "127.0.0.1:0".to_string(),
             data_dir: tmp.path().join("wdata"),
             keep_daemons: false,
+            max_jobs: 1,
             // No measuring cgroup either.
             cgroup_path: Some(tmp.path().join("no-such-cgroup")),
             ..Default::default()
@@ -2097,6 +2052,7 @@ mod tests {
             bind: "127.0.0.1:0".to_string(),
             data_dir: tmp.path().join("wdata"),
             keep_daemons: false,
+            max_jobs: 1,
             cgroup_path: Some(tmp.path().join("no-such-cgroup")),
             ..Default::default()
         })
@@ -2122,205 +2078,6 @@ mod tests {
             std::fs::read_to_string(&seen).unwrap_or_default().trim(),
             "zombie",
             "the job's process was reaped before its leftover group was killed"
-        );
-    }
-
-    /// On a worker with job cgroups that keeps no daemons, job B's Gradle client never picks
-    /// job A's idle daemon (same user, same Gradle user home), which `cgroup.kill` on A's
-    /// leaf kills when A ends: each job has a daemon registry of its own. Run alone in a
-    /// delegated scope, like `delegated_job_cgroup_caps_memory_and_reports_oom`, with a
-    /// larger memory limit for Gradle, for example:
-    /// `systemd-run --user --scope -p Delegate=yes -p MemoryMax=6G <test binary> --ignored
-    /// --exact worker::tests::keep_daemons_false_never_kills_a_daemon_another_job_uses`.
-    #[cfg(target_os = "linux")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "needs a delegated cgroup and network for the Gradle wrapper"]
-    async fn keep_daemons_false_never_kills_a_daemon_another_job_uses() {
-        use base64::Engine as _;
-        let tmp = tempfile::tempdir().unwrap();
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gradle-sample");
-        let proj_a = tmp.path().join("proj-a");
-        let proj_b = tmp.path().join("proj-b");
-        for p in [&proj_a, &proj_b] {
-            let ok = std::process::Command::new("cp")
-                .arg("-a")
-                .arg(&fixture)
-                .arg(p)
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok);
-        }
-        let build_b = proj_b.join("build.gradle");
-        let text = std::fs::read_to_string(&build_b).unwrap();
-        std::fs::write(
-            &build_b,
-            text + "\ntasks.register('slow') { doLast { Thread.sleep(12000); println 'SLOW DONE' } }\n",
-        )
-        .unwrap();
-        let gradle_home = tmp.path().join("gradle-home");
-        std::fs::create_dir_all(&gradle_home).unwrap();
-        // The Gradle distribution the Gradle tests share, when there is one.
-        if let Ok(home) = std::env::var("HOME") {
-            let shared = Path::new(&home).join(".cache/gradle-relevo/wrapper");
-            if shared.exists() {
-                let _ = std::os::unix::fs::symlink(&shared, gradle_home.join("wrapper"));
-            }
-        }
-        let marker = tmp.path().join("a-built");
-
-        let mut coord_cfg = CoordinatorConfig::default();
-        coord_cfg.tenants.push(TenantConfig {
-            name: "t1".to_string(),
-            token_hash: hash_token("tenant-tok"),
-            client_token_hashes: Vec::new(),
-            clients: Vec::new(),
-            client_uid: None,
-        });
-        coord_cfg.workers.push(CoordinatorWorkerConfig {
-            name: "w1".to_string(),
-            tenant: "t1".to_string(),
-            token_hash: hash_token("worker-tok"),
-            speed: 1.0,
-            max_jobs: 2,
-            priority: 10,
-            last_resort: false,
-            kinds: Vec::new(),
-            max_job_mb: None,
-            machine: None,
-            url: None,
-            client_url: None,
-        });
-        let c_state = CoordinatorState::new(coord_cfg, Store::open_in_memory().unwrap()).unwrap();
-        let (c_addr, _) = start_server_with_state(c_state, "127.0.0.1:0")
-            .await
-            .unwrap();
-        let coord = format!("http://{c_addr}");
-        let (w_addr, w_state, _) = start_server(WorkerConfig {
-            name: "w1".to_string(),
-            tenant: "t1".to_string(),
-            coordinator_url: coord.clone(),
-            token: "worker-tok".to_string(),
-            bind: "127.0.0.1:0".to_string(),
-            data_dir: tmp.path().join("wdata"),
-            job_cgroups: true,
-            keep_daemons: false,
-            job_memory_floor_mb: HashMap::from([("default".to_string(), 3000)]),
-            job_env: HashMap::from([(
-                "GRADLE_USER_HOME".to_string(),
-                gradle_home.display().to_string(),
-            )]),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        let worker = format!("http://{w_addr}");
-        w_state.send_heartbeat(&worker).await.unwrap();
-        assert!(w_state.job_cgroup_root.is_some(), "not a delegated cgroup");
-        let http = reqwest::Client::new();
-
-        // Job A builds, leaving its daemon idle, then keeps running a little.
-        let script_a = format!(
-            "cd {} && ./gradlew help --daemon --info > a.log 2>&1; grep -iE 'daemon' a.log | cut -c1-200 | head -20; date +%T.%N; touch {}; sleep 6; date +%T.%N; ./gradlew --status",
-            proj_a.display(),
-            marker.display()
-        );
-        let (http_a, coord_a, worker_a) = (http.clone(), coord.clone(), worker.clone());
-        let job_a = tokio::spawn(async move {
-            run_remote_job(&http_a, &coord_a, &worker_a, "job-a", &script_a).await
-        });
-        for _ in 0..1200 {
-            if marker.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(marker.exists(), "job A never built");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        // Job B's client finds A's idle daemon and runs its build there.
-        let script_b = format!(
-            "date +%T.%N; cd {} && ./gradlew slow --daemon --info > b.log 2>&1; rc=$?; grep -iE 'daemon|SLOW DONE|BUILD|disappeared' b.log | cut -c1-200 | head -30; date +%T.%N; exit $rc",
-            proj_b.display()
-        );
-        // Another workspace than A's, so the worker does not queue B behind A.
-        let place_b: PlacementResponse = http
-            .post(format!("{coord}/v1/placements"))
-            .bearer_auth("tenant-tok")
-            .json(&PlacementRequest {
-                kind: "default".to_string(),
-                key: JobKey {
-                    repo: "other-repo".to_string(),
-                    tasks: vec!["job-b".to_string()],
-                },
-                dir: "/tmp/other-workspace".to_string(),
-                client_worker: "client".to_string(),
-                args: vec!["job-b".to_string()],
-                dir_size_bytes: Some(10),
-                where_override: Some("w1".to_string()),
-            })
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let body_b = http
-            .post(format!("{worker}/v1/jobs"))
-            .bearer_auth(place_b.job_token.as_ref().unwrap())
-            .json(&JobStartRequest {
-                ticket_id: place_b.ticket.clone(),
-                workspace_hash: place_b.workspace_hash.clone(),
-                kind: "default".to_string(),
-                command: vec!["sh".to_string(), "-c".to_string(), script_b.clone()],
-                env: HashMap::new(),
-            })
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-        let events_b: Vec<JobStreamEvent> = body_b
-            .lines()
-            .filter_map(|l| serde_json::from_str::<JobStreamEvent>(l).ok())
-            .collect();
-        let (_, events_a) = job_a.await.unwrap();
-        let mut out_a = String::new();
-        for e in &events_a {
-            match e {
-                JobStreamEvent::Stdout { b64: s, .. } | JobStreamEvent::Stderr { b64: s, .. } => {
-                    out_a.push_str(&String::from_utf8_lossy(
-                        &base64::engine::general_purpose::STANDARD
-                            .decode(s)
-                            .unwrap_or_default(),
-                    ));
-                }
-                other => out_a.push_str(&format!("EVENT {other:?}\n")),
-            }
-        }
-        eprintln!("job A output:\n{out_a}");
-        let b64 = base64::engine::general_purpose::STANDARD;
-        let mut out = String::new();
-        let mut code = None;
-        for e in &events_b {
-            match e {
-                JobStreamEvent::Stdout { b64: s, .. } | JobStreamEvent::Stderr { b64: s, .. } => {
-                    out.push_str(&String::from_utf8_lossy(&b64.decode(s).unwrap_or_default()));
-                }
-                JobStreamEvent::Exit { code: c, .. } => code = Some(*c),
-                _ => {}
-            }
-        }
-        let _ = std::process::Command::new("./gradlew")
-            .arg("--stop")
-            .current_dir(&proj_a)
-            .env("GRADLE_USER_HOME", &gradle_home)
-            .output();
-        eprintln!("job B code={code:?} output:\n{out}");
-        assert_eq!(
-            code,
-            Some(0),
-            "job B lost its build when job A ended:\n{out}"
         );
     }
 
@@ -2513,6 +2270,7 @@ mod tests {
             data_dir: tmp.path().join("wdata2"),
             job_cgroups: true,
             keep_daemons: false,
+            max_jobs: 1,
             job_memory_floor_mb: HashMap::from([("default".to_string(), 0)]),
             ..Default::default()
         })
