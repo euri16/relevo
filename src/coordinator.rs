@@ -177,7 +177,8 @@ impl CoordinatorState {
                 .store
                 .mark_placement_status(&t.ticket_id, "expired", now);
             if t.admitted {
-                self.release_worker_admission(&t.tenant, &t.worker, &t.ticket_id)
+                // Reaping runs under the placement lock; the release must not hold it.
+                self.spawn_release_worker_admission(&t.tenant, &t.worker, &t.ticket_id)
                     .await;
             }
             info!(
@@ -202,16 +203,51 @@ impl CoordinatorState {
         }
     }
 
+    /// The worker's admission endpoint for releasing `ticket_id`, with its token.
+    async fn admission_release_target(
+        &self,
+        tenant: &str,
+        worker: &str,
+        ticket_id: &str,
+    ) -> Option<(String, String)> {
+        let live = self.live_workers.read().await;
+        live.get(&(tenant.to_string(), worker.to_string()))
+            .and_then(|w| {
+                w.admit_token.clone().map(|tok| {
+                    let url = format!("{}/v1/admit/{}", w.url.trim_end_matches('/'), ticket_id);
+                    (url, tok)
+                })
+            })
+    }
+
     async fn release_worker_admission(&self, tenant: &str, worker: &str, ticket_id: &str) {
-        let target = {
-            let live = self.live_workers.read().await;
-            live.get(&(tenant.to_string(), worker.to_string()))
-                .and_then(|w| w.admit_token.clone().map(|tok| (w.url.clone(), tok)))
-        };
-        if let Some((url, tok)) = target {
-            let endpoint = format!("{}/v1/admit/{}", url.trim_end_matches('/'), ticket_id);
-            let _ = self.http.delete(endpoint).bearer_auth(tok).send().await;
+        if let Some((url, tok)) = self
+            .admission_release_target(tenant, worker, ticket_id)
+            .await
+        {
+            let _ = self.http.delete(url).bearer_auth(tok).send().await;
         }
+    }
+
+    /// Release a lease in the background, bounded by a timeout, so the caller (the reaper,
+    /// which may hold the placement lock) never waits on a worker.
+    async fn spawn_release_worker_admission(&self, tenant: &str, worker: &str, ticket_id: &str) {
+        let Some((url, tok)) = self
+            .admission_release_target(tenant, worker, ticket_id)
+            .await
+        else {
+            return;
+        };
+        let http = self.http.clone();
+        let limit =
+            Duration::from_secs(self.config.admission_timeout_secs.saturating_add(5).max(10));
+        let ticket = ticket_id.to_string();
+        tokio::spawn(async move {
+            let sent = tokio::time::timeout(limit, http.delete(url).bearer_auth(tok).send()).await;
+            if !matches!(sent, Ok(Ok(ref r)) if r.status().is_success()) {
+                warn!(ticket = %ticket, "could not release the admission lease of an expired ticket");
+            }
+        });
     }
 
     /// Configured workers across every tenant, and how many of them heartbeated within
@@ -2437,6 +2473,78 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Releasing the lease of an expired ticket on an unresponsive worker does not make
+    /// another tenant's placement wait, although `place_one` reaps under the lock.
+    #[tokio::test]
+    async fn reaping_does_not_hold_the_placement_lock_on_release_calls() {
+        let mut cfg = test_config();
+        cfg.admission_timeout_secs = 1; // HTTP timeout max(1 + 5, 10) = 10 s
+        let state = CoordinatorState::new(cfg, Store::open_in_memory().unwrap()).unwrap();
+        // A worker that accepts connections and never answers.
+        let hang = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_addr = hang.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = hang.accept().await {
+                held.push(sock);
+            }
+        });
+        let now = now_epoch();
+        state.live_workers.write().await.insert(
+            ("alice".to_string(), "alice-box".to_string()),
+            LiveWorkerRecord {
+                url: format!("http://{hang_addr}"),
+                client_url: format!("http://{hang_addr}"),
+                reported_url: format!("http://{hang_addr}"),
+                free_mb: 8192,
+                total_mb: 16384,
+                cores: 8,
+                load_1m: 0.0,
+                max_jobs: 2,
+                has_admission_hook: true,
+                admit_token: Some("adm".to_string()),
+                running_jobs: Vec::new(),
+                warm_workspaces: HashSet::new(),
+                live_daemons: Vec::new(),
+                last_seen: now,
+            },
+        );
+        state.active_tickets.write().await.insert(
+            "alice-old".to_string(),
+            ActiveTicketRecord {
+                ticket_id: "alice-old".to_string(),
+                tenant: "alice".to_string(),
+                worker: "alice-box".to_string(),
+                local: false,
+                reason: String::new(),
+                worker_url: None,
+                job_token: "jt".to_string(),
+                workspace_hash: "ws".to_string(),
+                label: "default:demo".to_string(),
+                expected_peak_mb: 100,
+                expected_duration_secs: 1.0,
+                warm: false,
+                wait_secs: 0.0,
+                admitted: true,
+                local_admission: None,
+                created_at: now - 120,
+                expires_at: now - 1,
+            },
+        );
+        let bob = state.tenants.read().await[1].clone();
+        let t0 = Instant::now();
+        let r = state
+            .place_one(&bob, &test_placement_request("bob-laptop"))
+            .await;
+        let took = t0.elapsed();
+        assert!(r.is_ok());
+        assert!(
+            took < Duration::from_secs(3),
+            "bob's placement took {:.1}s behind alice's dead worker release",
+            took.as_secs_f64()
+        );
     }
 
     /// `/health`, placements, heartbeats and admin upserts take `workers` and
