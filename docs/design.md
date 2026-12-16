@@ -118,7 +118,15 @@ A rerun happens once, without a cap, and its exit code is the run's. Shards of `
 
 The caps guard against accidents, not against the job. A job runs as the worker's OS user, so it can raise its own `memory.max`, move itself to another cgroup of that user, signal the worker and read `/proc/<worker pid>/environ`. They keep a build that grows past its reservation from taking the machine with it; they are not a sandbox.
 
-When the job ends, processes still in its leaf (a build daemon it started) move to `<own cgroup>/daemons`, which has no cap, and the leaf is removed. A later job that reuses such a daemon does its work outside its own leaf, so warm daemon builds are measured by sampling but not capped. A worker with `keep_daemons = false` (or `RELEVO_KEEP_DAEMONS=0`; default true) keeps nothing a job started: it kills everything left in the job's leaf through `cgroup.kill` (falling back to `SIGKILL` for each process on kernels without it) and waits for it to exit before it reports the job's end, and on start it kills whatever an earlier run left in `daemons`. That suits a machine whose memory other work shares, where a warm daemon would hold memory no reservation covers; every build then starts cold. The service's own memory limits cover the job leaves too, so size them for the jobs.
+When the job ends, processes still in its leaf (a build daemon it started) move to `<own cgroup>/daemons`, which has no cap, and the leaf is removed. A later job that reuses such a daemon does its work outside its own leaf, so warm daemon builds are measured by sampling but not capped. A build can also connect to an idle daemon that a job still running started (another job of the worker, or a build of the same user outside relevo): its work then counts against that job's leaf, and a kill at that job's cap takes both builds, since `memory.oom.group = 1` kills the whole leaf. A worker that keeps no daemons rules this out.
+
+A worker with `keep_daemons = false` (or `RELEVO_KEEP_DAEMONS=0`; default true) keeps nothing a job started, so a job's daemons serve that job alone:
+
+- each job gets a Gradle daemon registry of its own: the worker adds `-Dorg.gradle.daemon.registry.base=<data dir>/<tenant>/job-daemons/<job id>` to the job's `GRADLE_OPTS` and removes the directory when the job ends, so no other job or build of the user connects to a daemon that dies with its job. The Kotlin compile daemon has no such setting and serves every Gradle daemon of the user, so on a worker that runs more than one job at a time, Kotlin builds compile in process (`kotlin.compiler.execution.strategy=in-process` in their `gradle.properties`), or the end of one job can kill the Kotlin daemon another job compiles with;
+- when the job ends, the worker kills everything left in the job's leaf through `cgroup.kill` (falling back to `SIGKILL` for each process on kernels without it) and waits for it to exit before it reports the job's end. Without job cgroups it kills what is left of the job's process group;
+- on start it kills whatever an earlier run left in `daemons`.
+
+That suits a machine whose memory other work shares, where a warm daemon would hold memory no reservation covers; every build then starts cold. The service's own memory limits cover the job leaves too, so size them for the jobs.
 
 ## Sync
 
@@ -190,7 +198,7 @@ relevo is built to work equally well for humans at a terminal and for coding age
 - Each subcommand reads a TOML config (example files in `examples/`). Every value can be overridden by environment.
 - Logs are JSON lines to stderr. `GET /health` answers without a token with `{"status":"ok","workers_total":N,"workers_healthy":M}`: aggregate counts across every tenant, never worker or tenant names, so a monitor can alert on `workers_healthy`. `GET /metrics` needs an admin key or a metrics key (`metrics_token_hashes`); `GET /v1/status` and `GET /v1/placements?days=N` need a tenant key.
 - Workspaces unused for 7 days are deleted. When the worker's data disk falls below a configured free space, the least recently used go first.
-- Build daemons the jobs leave behind follow the build tool's own idle timeout. The worker reports them so the coordinator knows what is warm. With `keep_daemons = false` none survives its job: the worker kills what is left in the job's cgroup, or without job cgroups what is left of its process group (and of its measuring cgroup, when it has one).
+- Build daemons the jobs leave behind follow the build tool's own idle timeout. The worker reports them so the coordinator knows what is warm. With `keep_daemons = false` none survives its job, and none serves another job: each job has a Gradle daemon registry of its own, and the worker kills what is left in the job's cgroup, or without job cgroups what is left of its process group and of its measuring cgroup, when it has one.
 
 ## Code, tests and docs
 

@@ -390,7 +390,7 @@ Give coding agents a tenant **client key** (`client_token_hashes` in `coordinato
 | `RELEVO_WORKER_BIND`, `RELEVO_WORKER_ADVERTISE_URL`, `RELEVO_WORKER_DATA_DIR` | Worker | Listen address, advertised URL, workspace storage root |
 | `RELEVO_MEMORY_SOURCES`, `RELEVO_MEMORY_COMMAND`, `RELEVO_CGROUP_PATH` | Worker | Free memory sources (lowest wins) |
 | `RELEVO_ADMISSION_HOOK`, `RELEVO_MAX_JOBS`, `RELEVO_WORKSPACE_TTL_DAYS`, `RELEVO_MIN_FREE_GB` | Worker | External memory broker hook, concurrency and cleanup limits |
-| `RELEVO_KEEP_DAEMONS` | Worker | `0` kills everything a job leaves running (warm build daemons) when it ends, through its cgroup or else its process group (default `1`, daemons stay warm) |
+| `RELEVO_KEEP_DAEMONS` | Worker | `0` gives each job's Gradle daemons to that job alone and kills everything a job leaves running (warm build daemons) when it ends, through its cgroup or else its process group (default `1`, daemons stay warm) |
 | `RELEVO_JOB_CGROUPS`, `RELEVO_JOB_MEMORY_MARGIN`, `RELEVO_JOB_MEMORY_FLOOR_MB` | Worker | Per-job memory caps under a delegated cgroup (off by default), the margin over the reserved peak (default `0.5`) and the lowest cap per kind (`gradle=8000,default=2048`; Gradle 8000 and others 1024 unless set) |
 | `RELEVO_COORDINATOR_URL`, `RELEVO_TOKEN`, `RELEVO_ADMIN_TOKEN`, `RELEVO_CLIENT_WORKER` | Client | Coordinator URL, tenant client token, admin token and local worker name |
 | `RELEVO_STATE_DIR`, `RELEVO_LIFELINE_SECS` | Client | Detached run metadata/log root and waiting lifeline interval |
