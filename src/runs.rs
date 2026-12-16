@@ -89,10 +89,12 @@ pub struct RunResultOutput {
 /// `~/.cache/relevo`, else `$XDG_RUNTIME_DIR/relevo`. Never a shared directory such as
 /// `/tmp`, where another user could create it first.
 pub fn state_dir() -> Result<PathBuf> {
-    state_dir_from(|name| std::env::var(name).ok())
+    state_dir_from(|name| std::env::var(name).ok(), Path::new("/tmp"))
 }
 
-fn state_dir_from(var: impl Fn(&str) -> Option<String>) -> Result<PathBuf> {
+/// The state directory the environment `var` names; without one, `<tmp>/relevo-<uid>`,
+/// used only once it is a private directory of this user's.
+fn state_dir_from(var: impl Fn(&str) -> Option<String>, tmp: &Path) -> Result<PathBuf> {
     let set = |name: &str| var(name).filter(|v| !v.trim().is_empty());
     if let Some(v) = set("RELEVO_STATE_DIR") {
         return Ok(PathBuf::from(v));
@@ -106,9 +108,16 @@ fn state_dir_from(var: impl Fn(&str) -> Option<String>) -> Result<PathBuf> {
     if let Some(v) = set("XDG_RUNTIME_DIR") {
         return Ok(PathBuf::from(v).join("relevo"));
     }
-    anyhow::bail!(
-        "no directory for relevo's state: set RELEVO_STATE_DIR, XDG_STATE_HOME, HOME or XDG_RUNTIME_DIR"
-    )
+    // A shared directory: another user may have made the name first, so it is used only
+    // once it is a real directory of this user's, made private.
+    let dir = tmp.join(format!("relevo-{}", crate::security::current_uid()));
+    match crate::security::private_dir(&dir) {
+        Ok(_) => Ok(dir),
+        Err(why) => anyhow::bail!(
+            "no directory for relevo's state: none of RELEVO_STATE_DIR, XDG_STATE_HOME, HOME and XDG_RUNTIME_DIR is set, and {} cannot be used: {why}",
+            dir.display()
+        ),
+    }
 }
 
 pub fn run_dir(run_id: &str) -> Result<PathBuf> {
@@ -324,20 +333,51 @@ mod tests {
                     .map(|(_, v)| v.to_string())
             }
         };
+        let tmp = tempfile::tempdir().unwrap();
         assert_eq!(
-            state_dir_from(env(&[
-                ("HOME", "/home/u"),
-                ("XDG_RUNTIME_DIR", "/run/user/1")
-            ]))
+            state_dir_from(
+                env(&[("HOME", "/home/u"), ("XDG_RUNTIME_DIR", "/run/user/1")]),
+                tmp.path()
+            )
             .unwrap(),
             PathBuf::from("/home/u/.cache/relevo")
         );
         assert_eq!(
-            state_dir_from(env(&[("HOME", " "), ("XDG_RUNTIME_DIR", "/run/user/1")])).unwrap(),
+            state_dir_from(
+                env(&[("HOME", " "), ("XDG_RUNTIME_DIR", "/run/user/1")]),
+                tmp.path()
+            )
+            .unwrap(),
             PathBuf::from("/run/user/1/relevo")
         );
-        let err = state_dir_from(env(&[])).unwrap_err().to_string();
-        assert!(err.contains("set RELEVO_STATE_DIR"), "{err}");
+        // Without any, a private directory of this user's in /tmp.
+        let own = tmp
+            .path()
+            .join(format!("relevo-{}", crate::security::current_uid()));
+        assert_eq!(state_dir_from(env(&[]), tmp.path()).unwrap(), own);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&own)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+            // A name someone else made first (here a link) is refused.
+            let other = tempfile::tempdir().unwrap();
+            std::fs::create_dir(other.path().join("elsewhere")).unwrap();
+            std::os::unix::fs::symlink(
+                other.path().join("elsewhere"),
+                other
+                    .path()
+                    .join(format!("relevo-{}", crate::security::current_uid())),
+            )
+            .unwrap();
+            let err = state_dir_from(env(&[]), other.path())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("it is not a directory"), "{err}");
+        }
     }
 
     #[test]
