@@ -111,6 +111,8 @@ sequenceDiagram
 
 If any step fails before the `started` event arrives from the worker, the client cancels the ticket and runs the command locally.
 
+A failed fetch fails the run with exit `74` (or the command's own code when it failed). One common cause: an output directory, such as `build/`, that is a symlink `follow_links` does not allow. The fetch never writes through such a link, so it stops there and a remote run exits `74` even when the command succeeded. Add the directory it points into to `follow_links` (or `RELEVO_FOLLOW_LINKS`), or stop symlinking it. A directory link `follow_links` allows but that points where you cannot write stops the fetch the same way.
+
 ## Build
 
 Requires Rust 1.93 or newer:
