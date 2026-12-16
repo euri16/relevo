@@ -37,16 +37,16 @@ pub struct HeldTurn {
 pub const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// A fingerprint of a coordinator and client key, to tell whether a ticket's `404` means
-/// it is gone (the key that placed it asked) or only hidden from the key asking. It is a
-/// truncated keyed hash that does not give the key back.
+/// it is gone (the key that placed it asked) or only hidden from the key asking: the first
+/// 128 bits of a BLAKE3 key derivation over both, which do not give the key back.
 pub fn key_fingerprint(coordinator_url: &str, token: &str) -> String {
-    let mut h = blake3::Hasher::new();
-    h.update(b"relevo turn record\0");
-    h.update(coordinator_url.trim_end_matches('/').as_bytes());
-    h.update(b"\0");
-    h.update(token.as_bytes());
-    h.finalize().to_hex()[..32].to_string()
+    let material = format!("{}\0{token}", coordinator_url.trim_end_matches('/'));
+    let derived = blake3::derive_key(KEY_FINGERPRINT_CONTEXT, material.as_bytes());
+    blake3::Hash::from(derived).to_hex()[..32].to_string()
 }
+
+/// The BLAKE3 key derivation context of [`key_fingerprint`].
+const KEY_FINGERPRINT_CONTEXT: &str = "relevo turn records 2026-12 client key fingerprint";
 
 /// `<state dir>/turns`, created private, or `None` (said once) when it cannot be used.
 fn turns_dir() -> Option<PathBuf> {
@@ -495,5 +495,7 @@ mod tests {
         assert_ne!(a, key_fingerprint("http://other:7700", "secret-a"));
         assert!(!a.contains("secret"));
         assert_eq!(a.len(), 32);
+        let derived = blake3::derive_key(KEY_FINGERPRINT_CONTEXT, b"http://coord:7700\0secret-a");
+        assert_eq!(a, blake3::Hash::from(derived).to_hex()[..32]);
     }
 }
