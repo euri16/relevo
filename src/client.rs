@@ -31,7 +31,10 @@ use crate::runs::{
 };
 use crate::security::{current_uid, verify_dir_ownership};
 use crate::shard::{ShardBy, TestShardPlan, plan_test_shards, summarize_junit_xml};
-use crate::sync::{build_fetch_manifest, build_manifest, pack_zstd_tar, unpack_zstd_tar};
+use crate::sync::{
+    ChannelReader, ChannelWriter, build_fetch_manifest, build_manifest, pack_zstd_tar_writer,
+    unpack_zstd_tar_reader,
+};
 use crate::tls;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -409,6 +412,7 @@ pub async fn place(
         &abs_dir,
         &manifest,
         &kind_cfg.excludes,
+        Some(&placement.worker),
     )
     .await;
     renewer.abort();
@@ -888,6 +892,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             &abs_dir,
             &manifest,
             &kind_cfg.excludes,
+            None,
         )
         .await
         {
@@ -1341,6 +1346,9 @@ fn handle_stream_event(
     Ok(())
 }
 
+/// Bring the worker's copy of the workspace up to date: send the manifest, then stream
+/// the files the worker lacks as a zstd tar. `announce` names the worker in progress
+/// lines printed while the upload runs (for callers whose stderr is read as progress).
 #[allow(clippy::too_many_arguments)]
 async fn sync_up(
     http: &reqwest::Client,
@@ -1351,6 +1359,7 @@ async fn sync_up(
     dir: &Path,
     manifest: &[ManifestEntry],
     excludes: &[String],
+    announce: Option<&str>,
 ) -> Result<f64> {
     let start = Instant::now();
     let base = worker_url.trim_end_matches('/');
@@ -1380,27 +1389,186 @@ async fn sync_up(
     );
 
     if !diff.needed.is_empty() {
-        let dir_owned = dir.to_path_buf();
-        let needed = diff.needed.clone();
-        let compressed = tokio::task::spawn_blocking(move || pack_zstd_tar(&dir_owned, &needed))
-            .await
-            .context("tar pack panicked")??;
-
-        let up_resp = http
-            .post(format!("{base}/v1/workspaces/{workspace_hash}/upload"))
-            .bearer_auth(job_token)
-            .timeout(Duration::from_secs(cfg.sync_timeout_secs.max(10)))
-            .header("content-type", "application/zstd")
-            .body(compressed)
-            .send()
-            .await
-            .context("upload request failed")?;
-        if !up_resp.status().is_success() {
-            anyhow::bail!("upload returned HTTP {}", up_resp.status());
-        }
+        upload_stream(
+            http,
+            &format!("{base}/v1/workspaces/{workspace_hash}/upload"),
+            job_token,
+            dir,
+            diff.needed,
+            transfer_idle(cfg),
+            announce,
+        )
+        .await?;
     }
 
     Ok(start.elapsed().as_secs_f64())
+}
+
+/// Chunks in flight between the tar packer or unpacker and the HTTP body. With zstd
+/// writing about 128 KiB at a time, this bounds a transfer's buffers to a few MiB.
+const TRANSFER_CHANNEL_CHUNKS: usize = 8;
+
+/// How long a transfer may go without moving a byte (`sync_timeout_secs`).
+fn transfer_idle(cfg: &ClientConfig) -> Duration {
+    Duration::from_secs(cfg.sync_timeout_secs.max(1))
+}
+
+/// Bytes a transfer has moved and when it last moved some, for the no-progress watchdog
+/// and the progress lines.
+#[derive(Clone)]
+struct TransferProgress {
+    bytes: Arc<std::sync::atomic::AtomicU64>,
+    last_moved: Arc<std::sync::Mutex<Instant>>,
+}
+
+impl TransferProgress {
+    fn new() -> Self {
+        Self {
+            bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_moved: Arc::new(std::sync::Mutex::new(Instant::now())),
+        }
+    }
+
+    fn moved(&self, n: usize) {
+        self.bytes
+            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        *self.last_moved.lock().unwrap() = Instant::now();
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.last_moved.lock().unwrap().elapsed()
+    }
+}
+
+/// Resolve once `progress` has not moved for `idle`. With `announce`, print a progress
+/// line every `RELEVO_LIFELINE_SECS`.
+async fn stall_watchdog(
+    progress: &TransferProgress,
+    idle: Duration,
+    announce: Option<(&str, &str)>,
+) {
+    let tick = Duration::from_millis(250).min(idle);
+    let every = Duration::from_secs(lifeline_secs());
+    let mut last_line = Instant::now();
+    loop {
+        tokio::time::sleep(tick).await;
+        if progress.idle_for() >= idle {
+            return;
+        }
+        if let Some((verb, worker)) = announce
+            && last_line.elapsed() >= every
+        {
+            last_line = Instant::now();
+            eprintln!(
+                "[relevo] {verb} {worker} ({:.1} MB so far)",
+                progress.bytes() as f64 / 1_048_576.0
+            );
+        }
+    }
+}
+
+/// Stream `paths` under `dir` to `url` as a zstd tar, packed while it is sent, so memory
+/// stays bounded whatever the workspace's size. Fails when no byte moves for `idle`
+/// rather than after a fixed total time.
+async fn upload_stream(
+    http: &reqwest::Client,
+    url: &str,
+    job_token: &str,
+    dir: &Path,
+    paths: Vec<String>,
+    idle: Duration,
+    announce: Option<&str>,
+) -> Result<()> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<bytes::Bytes, std::io::Error>>(
+        TRANSFER_CHANNEL_CHUNKS,
+    );
+    let dir_owned = dir.to_path_buf();
+    let pack = tokio::task::spawn_blocking(move || {
+        let fail = tx.clone();
+        let packed = pack_zstd_tar_writer(&dir_owned, &paths, ChannelWriter::new(tx));
+        if let Err(e) = &packed {
+            // End the body with an error so the request fails instead of sending a
+            // truncated archive.
+            let _ = fail.blocking_send(Err(std::io::Error::other(format!("{e:#}"))));
+        }
+        packed
+    });
+
+    let progress = TransferProgress::new();
+    let counted = progress.clone();
+    let body = tokio_stream::wrappers::ReceiverStream::new(rx).map(move |chunk| {
+        if let Ok(bytes) = &chunk {
+            counted.moved(bytes.len());
+        }
+        chunk
+    });
+    let send = http
+        .post(url)
+        .bearer_auth(job_token)
+        .header("content-type", "application/zstd")
+        .body(reqwest::Body::wrap_stream(body))
+        .send();
+    let sent = tokio::select! {
+        sent = send => sent,
+        _ = stall_watchdog(&progress, idle, announce.map(|w| ("uploading to", w))) => {
+            anyhow::bail!("upload made no progress for {}s", idle.as_secs());
+        }
+    };
+    let packed = pack.await.context("tar pack panicked")?;
+    let resp = match (sent, packed) {
+        (Err(e), Err(pack_err)) if !format!("{pack_err:#}").contains("receiver closed") => {
+            return Err(pack_err.context(format!("packing the upload failed ({e})")));
+        }
+        (Err(e), _) => return Err(anyhow::Error::new(e).context("upload request failed")),
+        (Ok(_), Err(pack_err)) => return Err(pack_err.context("packing the upload failed")),
+        (Ok(resp), Ok(())) => resp,
+    };
+    if !resp.status().is_success() {
+        anyhow::bail!("upload returned HTTP {}", resp.status());
+    }
+    Ok(())
+}
+
+/// Read a zstd tar response and unpack it into `dir` as it arrives, so memory stays
+/// bounded whatever the outputs' size. Fails when no byte arrives for `idle`.
+async fn download_unpack(mut resp: reqwest::Response, dir: &Path, idle: Duration) -> Result<usize> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<bytes::Bytes, String>>(
+        TRANSFER_CHANNEL_CHUNKS,
+    );
+    let dir_extract = dir.to_path_buf();
+    let unpack = tokio::task::spawn_blocking(move || {
+        unpack_zstd_tar_reader(&dir_extract, ChannelReader::new(rx))
+    });
+    let fed: Result<()> = async {
+        loop {
+            match tokio::time::timeout(idle, resp.chunk()).await {
+                Err(_) => {
+                    let _ = tx.send(Err("download stalled".to_string())).await;
+                    anyhow::bail!("fetch made no progress for {}s", idle.as_secs());
+                }
+                Ok(Err(e)) => {
+                    let _ = tx.send(Err(e.to_string())).await;
+                    return Err(anyhow::Error::new(e).context("fetch download failed"));
+                }
+                Ok(Ok(None)) => return Ok(()),
+                // A closed channel means the unpacker stopped; its error is reported below.
+                Ok(Ok(Some(chunk))) => {
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    .await;
+    drop(tx);
+    let unpacked = unpack.await.context("fetch unpack panicked")?;
+    fed?;
+    unpacked
 }
 
 async fn sync_down(
@@ -1439,24 +1607,22 @@ async fn sync_down(
     let diff: FetchManifestResponse = fm_resp.json().await?;
 
     if !diff.needed.is_empty() {
-        let dl_resp = http
+        let idle = transfer_idle(cfg);
+        let request = http
             .post(format!(
                 "{base}/v1/workspaces/{workspace_hash}/fetch-download"
             ))
             .bearer_auth(job_token)
-            .timeout(Duration::from_secs(cfg.sync_timeout_secs.max(10)))
             .json(&FetchDownloadRequest { paths: diff.needed })
-            .send()
+            .send();
+        let dl_resp = tokio::time::timeout(idle, request)
             .await
+            .map_err(|_| anyhow::anyhow!("fetch-download got no answer for {}s", idle.as_secs()))?
             .context("fetch-download request failed")?;
         if !dl_resp.status().is_success() {
             anyhow::bail!("fetch-download returned HTTP {}", dl_resp.status());
         }
-        let bytes = dl_resp.bytes().await?;
-        let dir_extract = dir.to_path_buf();
-        tokio::task::spawn_blocking(move || unpack_zstd_tar(&dir_extract, &bytes))
-            .await
-            .context("fetch unpack panicked")??;
+        download_unpack(dl_resp, dir, idle).await?;
     }
 
     // Never delete pre-existing local files on fetch (for example a release artifact built locally).
@@ -1595,6 +1761,7 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
                 &abs_dir,
                 &manifest,
                 &kind_cfg.excludes,
+                None,
             )
             .await
             .map_err(|e| e.to_string()),
@@ -2497,6 +2664,117 @@ pub fn format_status_table(s: &StatusResponse) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::pack_zstd_tar;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::routing::post;
+
+    /// Write `len` bytes that zstd cannot shrink.
+    fn write_noise(path: &Path, len: usize) {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut left = len;
+        while left > 0 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let bytes = x.to_le_bytes();
+            let n = left.min(8);
+            f.write_all(&bytes[..n]).unwrap();
+            left -= n;
+        }
+        f.flush().unwrap();
+    }
+
+    async fn serve(app: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn transfers_stream_and_fail_only_when_no_byte_moves() {
+        let src = tempfile::tempdir().unwrap();
+        write_noise(&src.path().join("big.bin"), 48 << 20);
+        write_noise(&src.path().join("small.bin"), 6 << 20);
+        let archive = pack_zstd_tar(src.path(), &["small.bin".to_string()]).unwrap();
+
+        let chunks: Vec<bytes::Bytes> = archive
+            .chunks(64 << 10)
+            .map(bytes::Bytes::copy_from_slice)
+            .collect();
+        let first = chunks[0].clone();
+        let app = Router::new()
+            // Never reads the body: once the socket buffers fill, no byte moves.
+            .route(
+                "/stall-upload",
+                post(|| async {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    "late"
+                }),
+            )
+            // Sends the start of an archive, then nothing.
+            .route(
+                "/stall-download",
+                post(move || {
+                    let first = first.clone();
+                    async move {
+                        let head = futures_util::stream::iter([Ok::<_, std::io::Error>(first)]);
+                        Body::from_stream(head.chain(futures_util::stream::pending()))
+                    }
+                }),
+            )
+            // Sends a whole archive slowly, a chunk every 5 ms.
+            .route(
+                "/download",
+                post(move || {
+                    let chunks = chunks.clone();
+                    async move {
+                        let slow = futures_util::stream::iter(chunks).then(|c| async move {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            Ok::<_, std::io::Error>(c)
+                        });
+                        Body::from_stream(slow)
+                    }
+                }),
+            );
+        let base = serve(app).await;
+        let http = reqwest::Client::new();
+        let idle = Duration::from_secs(1);
+
+        let started = Instant::now();
+        let err = upload_stream(
+            &http,
+            &format!("{base}/stall-upload"),
+            "tok",
+            src.path(),
+            vec!["big.bin".to_string()],
+            idle,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("no progress for 1s"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(20));
+
+        let dest = tempfile::tempdir().unwrap();
+        let resp = http
+            .post(format!("{base}/stall-download"))
+            .send()
+            .await
+            .unwrap();
+        let err = download_unpack(resp, dest.path(), idle).await.unwrap_err();
+        assert!(format!("{err:#}").contains("no progress for 1s"), "{err:#}");
+
+        // A slow transfer that keeps moving is not cut, and arrives whole.
+        let resp = http.post(format!("{base}/download")).send().await.unwrap();
+        assert_eq!(download_unpack(resp, dest.path(), idle).await.unwrap(), 1);
+        assert_eq!(
+            std::fs::read(dest.path().join("small.bin")).unwrap(),
+            std::fs::read(src.path().join("small.bin")).unwrap()
+        );
+    }
 
     #[test]
     fn strip_credentials_from_git_url() {

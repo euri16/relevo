@@ -10,6 +10,8 @@ client_worker = "workstation"
 
 renew_interval_secs = 20
 connect_timeout_secs = 5
+# An upload or fetch fails when no byte moves for this long (there is no total limit).
+sync_timeout_secs = 300
 
 # Longest a local job waits for its memory turn on client_worker's admission hook before
 # it runs anyway.

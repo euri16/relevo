@@ -126,6 +126,8 @@ Service mode needs no SSH accounts. The client talks to the worker's HTTP API, t
 - **Down:** after the command ends, the worker sends back the files matching the kind's fetch globs (Gradle: `**/build/outputs/**`, `**/build/reports/**`, `**/build/test-results/**`) the same way. Only then does the client exit with the command's code.
 - **Cancel:** if the client goes away, the worker cancels the job 30 s later unless the client reattaches (`GET /v1/jobs/<id>/follow`). `DELETE /v1/jobs/<id>` kills the whole process tree.
 
+Both transfers stream on both ends: the client packs the upload while it sends it and unpacks the fetched archive while it arrives, through a few chunks of buffer, so neither side holds an archive in memory whatever the workspace's or the outputs' size. A transfer has no total time limit; it fails when no byte moves for the client's `sync_timeout_secs` (default 300). `relevo place --prepare` prints `[relevo] uploading to <worker> (<n> MB so far)` lines while it uploads, which the Gradle init script reads as progress.
+
 ## Gradle client
 
 `relevo.gradle`, installed in `~/.gradle/init.d/`, applies only to the root build (`gradle.parent == null`). It must work with the configuration cache, isolated projects and Gradle 8 and 9, so it never mutates projects. Its work is limited to:

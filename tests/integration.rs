@@ -867,3 +867,139 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
         2
     );
 }
+
+/// Peak resident memory of a running process in KiB (`VmHWM`, Linux).
+fn peak_rss_kib(pid: u32) -> Option<u64> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status
+        .lines()
+        .find(|l| l.starts_with("VmHWM:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_uploads_and_fetches_stream_with_bounded_client_memory() {
+    if !std::path::Path::new("/proc/self/status").exists() {
+        eprintln!("skipped: measuring the client's peak memory needs /proc");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let tenant_tok = "t-secret";
+    let w_tok = "w-secret";
+    let coord_cfg = CoordinatorConfig {
+        db_path: tmp.path().join("coord-big.db"),
+        tenants: vec![TenantConfig {
+            name: "team".to_string(),
+            token_hash: hash_token(tenant_tok),
+            client_token_hashes: Vec::new(),
+            clients: Vec::new(),
+            client_uid: None,
+        }],
+        workers: vec![CoordinatorWorkerConfig {
+            name: "builder".to_string(),
+            tenant: "team".to_string(),
+            token_hash: hash_token(w_tok),
+            speed: 1.0,
+            max_jobs: 2,
+            priority: 1,
+            last_resort: false,
+            kinds: Vec::new(),
+            max_job_mb: None,
+            machine: None,
+            url: None,
+            client_url: None,
+        }],
+        ..Default::default()
+    };
+    let c_state = CoordinatorState::new(coord_cfg, Store::open_in_memory().unwrap()).unwrap();
+    let (c_addr, _) = start_server_with_state(c_state, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let coord_url = format!("http://{c_addr}");
+    let w_cfg = WorkerConfig {
+        name: "builder".to_string(),
+        tenant: "team".to_string(),
+        coordinator_url: coord_url.clone(),
+        token: w_tok.to_string(),
+        bind: "127.0.0.1:0".to_string(),
+        data_dir: tmp.path().join("w"),
+        ..Default::default()
+    };
+    let (w_addr, w_state, _) = worker::start_server(w_cfg).await.unwrap();
+    w_state
+        .send_heartbeat(&format!("http://{w_addr}"))
+        .await
+        .unwrap();
+
+    // 160 MB that zstd cannot shrink: holding the archive in memory would show.
+    const SIZE: usize = 160 << 20;
+    let workdir = tmp.path().join("proj");
+    fs::create_dir_all(&workdir).unwrap();
+    {
+        use std::io::Write;
+        let mut f = std::io::BufWriter::new(fs::File::create(workdir.join("big.bin")).unwrap());
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        for _ in 0..SIZE / 8 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            f.write_all(&x.to_le_bytes()).unwrap();
+        }
+        f.flush().unwrap();
+    }
+
+    // The job checks the uploaded copy and hands it back as an output to fetch.
+    let script = format!(
+        "cmp big.bin {}/big.bin && mkdir -p out && cp big.bin out/fetched.bin && echo same",
+        workdir.display()
+    );
+    let mut child = Command::new(relevo_bin())
+        .args([
+            "run",
+            "--dir",
+            workdir.to_str().unwrap(),
+            "--fetch",
+            "out/**",
+            "--",
+            "sh",
+            "-c",
+            &script,
+        ])
+        .env("RELEVO_COORDINATOR_URL", &coord_url)
+        .env("RELEVO_TOKEN", tenant_tok)
+        .env("RELEVO_CLIENT_WORKER", "client")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap();
+    let mut peak_kib = 0;
+    while child.try_wait().unwrap().is_none() {
+        if let Some(kib) = peak_rss_kib(pid) {
+            peak_kib = peak_kib.max(kib);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let out = child.wait_with_output().await.unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(stderr.contains("[relevo] running on builder"), "{stderr}");
+    assert!(stdout.contains("same"), "{stdout}");
+    assert!(
+        fs::read(workdir.join("out/fetched.bin")).unwrap()
+            == fs::read(workdir.join("big.bin")).unwrap(),
+        "the fetched output differs from what was uploaded"
+    );
+    assert!(peak_kib > 0, "could not read the client's memory");
+    eprintln!("client peak resident memory: {} MiB", peak_kib / 1024);
+    assert!(
+        peak_kib < 96 * 1024,
+        "the client peaked at {} MiB moving {} MiB each way",
+        peak_kib / 1024,
+        SIZE >> 20
+    );
+}

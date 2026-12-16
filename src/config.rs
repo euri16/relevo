@@ -952,6 +952,7 @@ pub struct ClientConfig {
     pub connect_timeout_secs: u64,
     #[serde(default = "default_request_timeout_secs")]
     pub request_timeout_secs: u64,
+    /// An upload or fetch fails when no byte moves for this many seconds.
     #[serde(default = "default_sync_timeout_secs")]
     pub sync_timeout_secs: u64,
     #[serde(default = "default_stream_idle_timeout_secs")]
@@ -1194,6 +1195,7 @@ memory_sources = [
         let client = ClientConfig::load(Some(&root.join("client.toml"))).unwrap();
         assert_eq!(client.client_worker, "workstation");
         assert_eq!(client.admission_wait_secs, 1800);
+        assert_eq!(client.sync_timeout_secs, 300);
     }
 
     #[test]
