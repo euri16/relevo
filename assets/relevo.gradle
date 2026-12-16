@@ -24,6 +24,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
+// `relevo.turn` tells other init scripts that relevo took care of this build's memory
+// turn: `held` (a turn held on this machine, its own or that of the build it runs inside)
+// or `remote` (it runs on a worker). It is unset when relevo stepped aside or holds no
+// turn. A reused daemon must not carry it over from an earlier build, so every root build
+// starts without it; included builds share their root build's.
+if (gradle.parent == null) {
+    System.clearProperty('relevo.turn')
+}
+
 // Apply only to the root build and honor explicit disable.
 if (gradle.parent != null) {
     return
@@ -200,10 +209,16 @@ abstract class RelevoPlaceValueSource implements ValueSource<String, RelevoPlace
 
         // Reuse an in-flight decision made milliseconds ago during the CC fingerprint check
         // of the same build invocation so we never double-place or leak a ticket.
+        // On a configuration cache hit only this runs, not the script, so `relevo.turn`
+        // is cleared and set here too.
+        System.clearProperty('relevo.turn')
         Map<String, Object> cached = RelevoEphemeralState.PENDING_DECISION.get()
         if (cached != null
             && cached.invKey == invKey
             && (nowNanos - (cached.createdNanos as long)) < TimeUnit.SECONDS.toNanos(15L)) {
+            if (cached.turn != null) {
+                System.setProperty('relevo.turn', cached.turn as String)
+            }
             return cached.decision as String
         }
 
@@ -305,10 +320,17 @@ abstract class RelevoPlaceValueSource implements ValueSource<String, RelevoPlace
                 // The build's time starts now, after any wait for its memory turn.
                 RelevoEphemeralState.startLocalLease(bin, ticketId, System.nanoTime())
             }
+            // `admitted`: the worker holds this build's turn; `inherited`: the build runs
+            // inside another build that holds one.
+            String turn = (placement.admission in ['admitted', 'inherited']) ? 'held' : null
+            if (turn != null) {
+                System.setProperty('relevo.turn', turn)
+            }
             RelevoEphemeralState.PENDING_DECISION.set([
                 invKey: invKey,
                 decision: 'local',
                 placement: placement,
+                turn: turn,
                 createdNanos: System.nanoTime()
             ])
             return 'local'
@@ -327,10 +349,12 @@ abstract class RelevoPlaceValueSource implements ValueSource<String, RelevoPlace
         ]), 'UTF-8')
         System.err.println("[relevo] running on ${workerName} (${reason})")
         String decision = "remote:${workerName}"
+        System.setProperty('relevo.turn', 'remote')
         RelevoEphemeralState.PENDING_DECISION.set([
             invKey: invKey,
             decision: decision,
             placement: placement,
+            turn: 'remote',
             createdNanos: System.nanoTime()
         ])
         return decision

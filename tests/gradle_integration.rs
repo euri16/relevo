@@ -773,7 +773,8 @@ impl Drop for StopDaemons {
 /// turn instead of asking for a second one, which the worker would hold back until the
 /// outer build ended: through an Exec task the inner build steps aside (RELEVO_ACTIVE),
 /// and from a plain child process `relevo place` finds the outer build among its
-/// ancestors.
+/// ancestors. `relevo.turn` says `held` in both builds, and a reused daemon starts every
+/// build without it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gradle_a_task_that_runs_gradlew_builds_under_its_builds_turn() {
     let tmp = tempfile::tempdir().unwrap();
@@ -964,6 +965,8 @@ tasks.register('innerViaProcess') {
         false,
     )
     .await;
+    assert!(out.contains("TURN outer=held"), "{out}");
+    assert!(out.contains("TURN inner=null"), "{out}");
     assert_eq!(out.matches("[relevo] running locally").count(), 1, "{out}");
     assert_eq!(asks(), 1, "only the outer build asks for a turn");
     // The same with isolated projects on.
@@ -978,7 +981,7 @@ tasks.register('innerViaProcess') {
         false,
     )
     .await;
-    assert_eq!(out.matches("[relevo] running locally").count(), 1, "{out}");
+    assert!(out.contains("TURN inner=null"), "{out}");
     assert!(!out.contains("problems were found"), "{out}");
     assert!(!out.contains("problem was found"), "{out}");
     assert_eq!(asks(), 2, "only the outer build asks for a turn");
@@ -993,7 +996,23 @@ tasks.register('innerViaProcess') {
         out.contains("INNER: [relevo] running locally on dev-laptop (inside a build that holds a memory turn on dev-laptop; using its turn)"),
         "{out}"
     );
+    assert!(out.contains("INNER: TURN inner=held"), "{out}");
+    assert!(out.contains("TURN outer=held"), "{out}");
     assert_eq!(asks(), 3, "only the outer build asks for a turn");
+
+    // 3. A reused daemon: `relevo.turn` is set on a configuration cache hit too, and a
+    //    build in which relevo steps aside does not see the previous build's value.
+    let out = gradle(&["printTurn", "--daemon", "--configuration-cache"], false).await;
+    assert!(out.contains("TURN outer=held"), "{out}");
+    let out = gradle(&["printTurn", "--daemon", "--configuration-cache"], false).await;
+    assert!(out.contains("Reusing configuration cache"), "{out}");
+    assert!(!out.contains("Starting a Gradle Daemon"), "{out}");
+    assert!(out.contains("TURN outer=held"), "{out}");
+    let out = gradle(&["printTurn", "--daemon"], true).await;
+    assert!(!out.contains("Starting a Gradle Daemon"), "{out}");
+    assert!(!out.contains("[relevo]"), "{out}");
+    assert!(out.contains("TURN outer=null"), "{out}");
+    assert_eq!(asks(), 5);
 
     // Every ticket was finished and no record of a held turn is left behind.
     let status: StatusResponse = reqwest::Client::new()

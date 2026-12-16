@@ -221,6 +221,7 @@ Useful Gradle controls:
 - `RELEVO_BIN=/path/to/relevo` sets the binary path if `relevo` is not on `PATH`.
 - Tasks matching `local_only` (`install*`, `uninstall*`, `connected*`, `device*`, `run`, `bootRun`) always stay local.
 - A task that runs `gradlew` builds under its own build's memory turn instead of waiting for a second one: `Exec` tasks of a local build get `RELEVO_ACTIVE=1`, and `relevo place` recognises a build started from a process inside one that holds a turn.
+- Other init scripts that take a memory turn of their own read the system property `relevo.turn`: `held` when relevo holds the build's turn on this machine, `remote` when the build runs on a worker, unset otherwise.
 - Optional wrapper: `relevo gradlew-wrapper > ~/bin/gradlew-relevo && chmod +x ~/bin/gradlew-relevo` skips the ~1-2 s local Gradle JVM startup before routing remote builds through `relevo run`.
 
 Full lifecycle notes are in [docs/design.md](docs/design.md) and [docs/design-v2.md](docs/design-v2.md).
