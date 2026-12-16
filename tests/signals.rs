@@ -450,3 +450,156 @@ fn wait_for_text(path: &std::path::Path, text: &str, secs: u64) -> bool {
     }
     false
 }
+
+/// A second signal must end relevo at once. While a remote job's output is being written
+/// to a stdout nobody reads (a pager, a paused terminal), the stream task holds the stdout
+/// lock in a blocked write, and `die_of` waits for that lock to flush stdout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_sigterm_ends_relevo_while_its_stdout_is_stalled() {
+    use relevo::config::{CoordinatorConfig, CoordinatorWorkerConfig, TenantConfig, WorkerConfig};
+    use relevo::coordinator::{CoordinatorState, start_server_with_state};
+    use relevo::security::hash_token;
+    use relevo::store::Store;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let coord_cfg = CoordinatorConfig {
+        db_path: tmp.path().join("coord.db"),
+        tenants: vec![TenantConfig {
+            name: "t".to_string(),
+            token_hash: hash_token("client-tok"),
+            client_token_hashes: Vec::new(),
+            clients: Vec::new(),
+            client_uid: None,
+        }],
+        workers: vec![CoordinatorWorkerConfig {
+            name: "w".to_string(),
+            tenant: "t".to_string(),
+            token_hash: hash_token("worker-tok"),
+            speed: 0.4,
+            max_jobs: 2,
+            priority: 10,
+            last_resort: false,
+            kinds: Vec::new(),
+            max_job_mb: None,
+            machine: None,
+            url: None,
+            client_url: None,
+        }],
+        ..Default::default()
+    };
+    let store = Store::open(&coord_cfg.db_path).unwrap();
+    let c_state = CoordinatorState::new(coord_cfg, store).unwrap();
+    let (c_addr, _c) = start_server_with_state(c_state, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let coord = format!("http://{c_addr}");
+    let (w_addr, w_state, _w) = relevo::worker::start_server(WorkerConfig {
+        name: "w".to_string(),
+        tenant: "t".to_string(),
+        coordinator_url: coord.clone(),
+        token: "worker-tok".to_string(),
+        bind: "127.0.0.1:0".to_string(),
+        data_dir: tmp.path().join("wdata"),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    w_state
+        .send_heartbeat(&format!("http://{w_addr}"))
+        .await
+        .unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join("a.txt"), "x").unwrap();
+
+    let mut cmd = Command::new(relevo_bin());
+    cmd.args(["run", "--dir"])
+        .arg(&proj)
+        .args([
+            "--",
+            "sh",
+            "-c",
+            "i=0; while [ $i -lt 4000 ]; do echo line-$i-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done; sleep 20",
+        ])
+        .env("RELEVO_COORDINATOR_URL", &coord)
+        .env("RELEVO_TOKEN", "client-tok")
+        .env("RELEVO_CLIENT_WORKER", "laptop")
+        .env("RELEVO_STATE_DIR", tmp.path().join("state"))
+        .env_remove("RELEVO_CONFIG")
+        .env_remove("RELEVO_ACTIVE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // No terminal, as from a supervisor.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    // Nobody reads stdout: wait until relevo is blocked writing it.
+    let mut err = child.stderr.take().unwrap();
+    let errbuf = Arc::new(Mutex::new(String::new()));
+    let errbuf2 = Arc::clone(&errbuf);
+    std::thread::spawn(move || {
+        let mut b = [0u8; 4096];
+        while let Ok(n) = err.read(&mut b) {
+            if n == 0 {
+                break;
+            }
+            errbuf2
+                .lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(&b[..n]));
+        }
+    });
+    let started = Instant::now();
+    while !errbuf.lock().unwrap().contains("running on")
+        && started.elapsed() < Duration::from_secs(30)
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let pid = child.id() as i32;
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut ended = None;
+    while Instant::now() < deadline {
+        if let Some(s) = child.try_wait().unwrap() {
+            ended = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let wchan = std::fs::read_to_string(format!("/proc/{pid}/wchan")).unwrap_or_default();
+    // Unblock and clean up whatever happened.
+    let mut out = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        let mut b = [0u8; 65536];
+        while let Ok(n) = out.read(&mut b) {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+    let after_unblock = {
+        let d = Instant::now() + Duration::from_secs(5);
+        let mut s = ended;
+        while s.is_none() && Instant::now() < d {
+            s = child.try_wait().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        s
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        ended.is_some(),
+        "relevo outlived a second SIGTERM by 5 s with a stalled stdout (wchan {wchan}); once stdout was read it ended: {:?}; stderr: {}",
+        after_unblock.map(|s| s.signal()),
+        errbuf.lock().unwrap()
+    );
+}

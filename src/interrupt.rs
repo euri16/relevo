@@ -152,11 +152,10 @@ fn force_end(code: i32) -> ! {
 
 /// End relevo by the signal that `code` stands for (130 Ctrl-C, 143 SIGTERM), with its
 /// default effect, so whoever waits for relevo sees it die of that signal, as it would
-/// have without relevo listening.
+/// have without relevo listening. Nothing is flushed: output still buffered is lost rather
+/// than waited for, since a stdout nobody reads (a pager, a paused terminal) would block
+/// relevo here, a second signal included.
 pub fn die_of(code: i32) -> ! {
-    use std::io::Write;
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
     #[cfg(unix)]
     {
         let sig = if code == 130 {
