@@ -26,8 +26,8 @@ use crate::protocol::{
     TicketFinishRequest,
 };
 use crate::runs::{
-    RunMeta, RunResultOutput, ensure_run_dir, extract_errors_and_failures, format_summary_text,
-    generate_run_id, load_run_meta, now_epoch, read_log_text, save_run_meta,
+    RunMeta, RunResultOutput, ensure_run_dir, exit_code, extract_errors_and_failures,
+    format_summary_text, generate_run_id, load_run_meta, now_epoch, read_log_text, save_run_meta,
 };
 use crate::security::{current_uid, verify_dir_ownership};
 use crate::shard::{ShardBy, TestShardPlan, plan_test_shards, summarize_junit_xml};
@@ -1130,6 +1130,9 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         );
     }
 
+    let exit = exit_info.unwrap_or(JobExit::interrupted(1));
+    let mut code = exit.code;
+    let mut reason = placement.reason.clone();
     if !fetch_globs.is_empty()
         && let Err(err) = sync_down(
             &http,
@@ -1142,16 +1145,20 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         )
         .await
     {
-        warn!(error = %err, "artifact fetch failed");
-        if !suppress_raw_stdio {
-            eprintln!("[relevo] warning: failed to fetch artifacts: {err}");
+        let failure = fetch_failure(&placement.worker, exit.code, &err);
+        warn!(error = %format!("{err:#}"), command_exit = exit.code, "output fetch failed");
+        if let Some(lp) = &log_path {
+            append_log_line(lp, &format!("[relevo] error: {failure}"));
         }
+        if !suppress_raw_stdio {
+            eprintln!("[relevo] error: {failure}");
+        }
+        reason = format!("{reason}; {failure}");
+        code = fetch_failed_code(exit.code);
     }
 
     renewer.abort();
 
-    let exit = exit_info.unwrap_or(JobExit::interrupted(1));
-    let code = exit.code;
     let _ = finish_ticket(
         &http,
         cfg,
@@ -1164,9 +1171,34 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         placement.worker,
         false,
         Some(placement.ticket),
-        placement.reason,
+        reason,
         code,
     ))
+}
+
+/// What to say when fetching a remote command's outputs failed.
+fn fetch_failure(worker: &str, command_exit: i32, err: &anyhow::Error) -> String {
+    format!(
+        "the command exited {command_exit} on {worker}, but fetching its outputs failed ({err:#}); \
+         outputs fetched before the failure are whole, the others were left as they were"
+    )
+}
+
+/// The run's exit code when the fetch failed: the command's own when it failed, else
+/// [`exit_code::FETCH_FAILED`].
+fn fetch_failed_code(command_exit: i32) -> i32 {
+    if command_exit != 0 {
+        command_exit
+    } else {
+        exit_code::FETCH_FAILED
+    }
+}
+
+/// Append a line to a recorded run's log, so `relevo logs` shows it.
+fn append_log_line(log_path: &Path, line: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(log_path) {
+        let _ = writeln!(f, "{line}");
+    }
 }
 
 /// Run a command through relevo and return its exit code.
@@ -2124,9 +2156,11 @@ async fn execute_one_shard(
         }
     }
 
+    let exit = exit_info.unwrap_or(JobExit::interrupted(1));
+    let mut code = exit.code;
     // Fetch test results without deleting sibling shards' or local files.
-    if !fetch_globs.is_empty() {
-        let _ = sync_down(
+    if !fetch_globs.is_empty()
+        && let Err(err) = sync_down(
             &http,
             &cfg,
             &worker_url,
@@ -2135,12 +2169,16 @@ async fn execute_one_shard(
             &abs_dir,
             &fetch_globs,
         )
-        .await;
+        .await
+    {
+        eprintln!(
+            "{prefix}[relevo] error: {}",
+            fetch_failure(&placement.worker, exit.code, &err)
+        );
+        code = fetch_failed_code(exit.code);
     }
 
     renewer.abort();
-    let exit = exit_info.unwrap_or(JobExit::interrupted(1));
-    let code = exit.code;
     let _ = finish_ticket(
         &http,
         &cfg,

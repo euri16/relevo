@@ -297,6 +297,7 @@ While waiting for a busy worker slot or a detached build, non-JSON `relevo run` 
 | `65` | Authentication or authorization failure (bad token, or client key used on admin API) |
 | `66` | Requested run ID or placement ticket not found |
 | `69` | Coordinator unavailable when local fallback does not apply |
+| `74` | The command succeeded but fetching its outputs failed (a failed command keeps its own code) |
 | `124` | `relevo wait --timeout` expired while the build is still running |
 | `130` | Cancelled by `SIGINT` |
 | `143` | Cancelled by `SIGTERM` or `relevo cancel` |

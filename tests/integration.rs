@@ -209,6 +209,42 @@ fi
         String::from_utf8_lossy(&output_fail.stderr)
     );
 
+    // 2b. A fetch that fails fails the run, and says the command's own exit code. Here
+    // the output directory is a symlink the client does not follow.
+    let elsewhere = tmp.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::remove_dir_all(project_dir.join("out")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, project_dir.join("out")).unwrap();
+    let output_fetch = Command::new(relevo_bin())
+        .args([
+            "run",
+            "--dir",
+            project_dir.to_str().unwrap(),
+            "--fetch",
+            "out/**",
+            "--",
+            "./build.sh",
+        ])
+        .env("RELEVO_COORDINATOR_URL", &coord_url)
+        .env("RELEVO_TOKEN", alice_token)
+        .env("RELEVO_CLIENT_WORKER", "alice-laptop")
+        .output()
+        .await
+        .unwrap();
+    let fetch_stderr = String::from_utf8_lossy(&output_fetch.stderr);
+    assert_eq!(
+        output_fetch.status.code(),
+        Some(74),
+        "stderr={fetch_stderr}"
+    );
+    assert!(
+        fetch_stderr
+            .contains("the command exited 0 on alice-remote, but fetching its outputs failed"),
+        "stderr={fetch_stderr}"
+    );
+    assert!(fs::read_dir(&elsewhere).unwrap().next().is_none());
+    fs::remove_file(project_dir.join("out")).unwrap();
+
     // 3. Verify tenant isolation via `relevo status` and `/v1/placements?days=7`.
     let bob_status_out = Command::new(relevo_bin())
         .args(["status", "--json"])
@@ -237,9 +273,11 @@ fi
         .json()
         .await
         .unwrap();
-    assert_eq!(alice_hist.placements.len(), 2);
-    assert_eq!(alice_hist.placements[0].exit_code, Some(42));
-    assert_eq!(alice_hist.placements[1].exit_code, Some(0));
+    // The placement keeps the command's own code; only the run failed on its fetch.
+    assert_eq!(alice_hist.placements.len(), 3);
+    assert_eq!(alice_hist.placements[0].exit_code, Some(0));
+    assert_eq!(alice_hist.placements[1].exit_code, Some(42));
+    assert_eq!(alice_hist.placements[2].exit_code, Some(0));
 
     // 4. Kill Alice's remote worker while coordinator still thinks it is healthy ->
     //    `relevo run` must fall back to local and still succeed!

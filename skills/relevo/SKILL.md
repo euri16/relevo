@@ -122,6 +122,7 @@ If your agent environment connects to `relevo mcp` over stdio, use the equivalen
 | `65` | Authentication or authorization failure (bad token, or client key used on admin endpoint) |
 | `66` | Requested run ID or placement ticket not found |
 | `69` | Coordinator or remote service unavailable when local fallback does not apply |
+| `74` | The command succeeded but fetching its outputs failed; the message says why (a failed command keeps its own code) |
 | `124` | `relevo wait --timeout` reached before the build completed (job is still running) |
 | `130` | Cancelled by `SIGINT` |
 | `143` | Cancelled by `SIGTERM` or `relevo cancel` |

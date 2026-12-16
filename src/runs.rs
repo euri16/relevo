@@ -17,6 +17,9 @@ pub mod exit_code {
     pub const NOT_FOUND: i32 = 66;
     /// Coordinator or remote service unavailable when local fallback does not apply.
     pub const UNAVAILABLE: i32 = 69;
+    /// The command succeeded on a worker but fetching its outputs failed (a failed
+    /// command keeps its own code).
+    pub const FETCH_FAILED: i32 = 74;
     /// Wait operation timed out (`relevo wait --timeout`).
     pub const TIMEOUT: i32 = 124;
     /// Cancelled by SIGINT.
