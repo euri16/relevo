@@ -391,6 +391,7 @@ Give coding agents a tenant **client key** (`client_token_hashes` in `coordinato
 | `RELEVO_JOB_CGROUPS`, `RELEVO_JOB_MEMORY_MARGIN`, `RELEVO_JOB_MEMORY_FLOOR_MB` | Worker | Per-job memory caps under a delegated cgroup (off by default), the margin over the reserved peak (default `0.5`) and the lowest cap per kind (`gradle=8000,default=2048`; Gradle 8000 and others 1024 unless set) |
 | `RELEVO_COORDINATOR_URL`, `RELEVO_TOKEN`, `RELEVO_ADMIN_TOKEN`, `RELEVO_CLIENT_WORKER` | Client | Coordinator URL, tenant client token, admin token and local worker name |
 | `RELEVO_STATE_DIR`, `RELEVO_LIFELINE_SECS` | Client | Detached run metadata/log root and waiting lifeline interval |
+| `RELEVO_FORWARD_ENV` | Client | `:`-separated names of client variables a remote job gets; when set (even empty) it replaces `forward_env`. The values go only to that job: they are not logged, not sent to the coordinator and not shown by `relevo explain` |
 | `RELEVO_FOLLOW_LINKS` | Client | `:`-separated directories that workspace symlinks may point into; such links are synced as their targets (default: none, links are skipped) |
 | `RELEVO_SYNC_TIMEOUT_SECS` | Client | Seconds an upload or fetch may go without moving a byte before it fails (default `300`) |
 | `RELEVO_ADMISSION_WAIT_SECS` | Client | Longest a local job waits for its memory turn on the client's own worker (default `1800`) |

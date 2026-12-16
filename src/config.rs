@@ -1021,6 +1021,8 @@ pub struct ClientConfig {
     pub tls_ca_cert: Option<PathBuf>,
     #[serde(default = "default_kinds", deserialize_with = "deserialize_kinds")]
     pub kinds: HashMap<String, KindConfig>,
+    /// Names of client environment variables a remote job gets. `RELEVO_FORWARD_ENV` (a
+    /// `:`-separated list), when set, replaces it.
     #[serde(default)]
     pub forward_env: Vec<String>,
     /// Directories outside the workspace that symlinks in it may point into. Such a link,
@@ -1155,6 +1157,14 @@ impl ClientConfig {
             && let Ok(parsed) = v.parse()
         {
             self.admission_wait_secs = parsed;
+        }
+        if let Ok(v) = std::env::var("RELEVO_FORWARD_ENV") {
+            self.forward_env = v
+                .split(':')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(String::from)
+                .collect();
         }
         if let Some(v) = std::env::var_os("RELEVO_FOLLOW_LINKS") {
             self.follow_links = std::env::split_paths(&v)

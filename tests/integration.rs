@@ -1274,6 +1274,129 @@ async fn large_uploads_and_fetches_stream_with_bounded_client_memory() {
     );
 }
 
+/// `RELEVO_FORWARD_ENV`, when set, replaces the client's `forward_env`: the job gets
+/// exactly those variables, and their values reach neither the coordinator's database nor
+/// `relevo status`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relevo_forward_env_replaces_forward_env() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("coord-env.db");
+    let coord_cfg = CoordinatorConfig {
+        db_path: db.clone(),
+        tenants: vec![TenantConfig {
+            name: "team".to_string(),
+            token_hash: hash_token("t-secret"),
+            client_token_hashes: Vec::new(),
+            clients: Vec::new(),
+            client_uid: None,
+        }],
+        workers: vec![CoordinatorWorkerConfig {
+            name: "builder".to_string(),
+            tenant: "team".to_string(),
+            token_hash: hash_token("w-secret"),
+            speed: 1.0,
+            max_jobs: 2,
+            priority: 1,
+            last_resort: false,
+            kinds: Vec::new(),
+            max_job_mb: None,
+            machine: None,
+            url: None,
+            client_url: None,
+        }],
+        ..Default::default()
+    };
+    let c_state = CoordinatorState::new(coord_cfg, Store::open(&db).unwrap()).unwrap();
+    let (c_addr, _) = start_server_with_state(c_state, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let coord_url = format!("http://{c_addr}");
+    let w_cfg = WorkerConfig {
+        name: "builder".to_string(),
+        tenant: "team".to_string(),
+        coordinator_url: coord_url.clone(),
+        token: "w-secret".to_string(),
+        bind: "127.0.0.1:0".to_string(),
+        data_dir: tmp.path().join("w"),
+        ..Default::default()
+    };
+    let (w_addr, w_state, _) = worker::start_server(w_cfg).await.unwrap();
+    w_state
+        .send_heartbeat(&format!("http://{w_addr}"))
+        .await
+        .unwrap();
+    let workdir = tmp.path().join("proj");
+    fs::create_dir_all(&workdir).unwrap();
+
+    let run = |forward: Option<&str>| {
+        let mut cmd = Command::new(relevo_bin());
+        cmd.args([
+            "run",
+            "--dir",
+            workdir.to_str().unwrap(),
+            "--where",
+            "builder",
+            "--",
+            "sh",
+            "-c",
+            "echo \"tok=${STANDIN_TOKEN:-unset} ci=${CI:-unset}\"",
+        ])
+        .env("RELEVO_COORDINATOR_URL", &coord_url)
+        .env("RELEVO_TOKEN", "t-secret")
+        .env("RELEVO_CLIENT_WORKER", "laptop")
+        .env("STANDIN_TOKEN", "standin-value-7f3a")
+        .env("CI", "yes")
+        .env_remove("RELEVO_FORWARD_ENV");
+        if let Some(list) = forward {
+            cmd.env("RELEVO_FORWARD_ENV", list);
+        }
+        cmd.output()
+    };
+
+    // Unset: the configured list (CI among the defaults), not the token.
+    let out = run(None).await.unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout.trim(), "tok=unset ci=yes");
+    // Set: exactly the listed variables.
+    let out = run(Some("STANDIN_TOKEN")).await.unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout.trim(), "tok=standin-value-7f3a ci=unset");
+    // Set but empty: nothing.
+    let out = run(Some("")).await.unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "tok=unset ci=unset"
+    );
+
+    let status = Command::new(relevo_bin())
+        .args(["status", "--json"])
+        .env("RELEVO_COORDINATOR_URL", &coord_url)
+        .env("RELEVO_TOKEN", "t-secret")
+        .output()
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&status.stdout).contains("standin-value"));
+    for file in [db.clone(), db.with_extension("db-wal")] {
+        if let Ok(bytes) = fs::read(&file) {
+            assert!(
+                !bytes.windows(18).any(|w| w == b"standin-value-7f3a"),
+                "{} holds the forwarded value",
+                file.display()
+            );
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn follow_links_syncs_and_fetches_through_links_into_allowed_roots() {
     let tmp = tempfile::tempdir().unwrap();
