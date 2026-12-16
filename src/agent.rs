@@ -399,6 +399,9 @@ pub fn format_explain_text(p: &PlacementRecord) -> String {
         p.expected_peak_mb
     ));
     s.push_str(&format!("Reason: {}\n", p.reason));
+    if let Some(admission) = &p.admission {
+        s.push_str(&format!("Admission: {admission}\n"));
+    }
     s.push_str(&format!(
         "Outcome: status={} exit={} actual_secs={} actual_peak_mb={}{}\n",
         p.status,

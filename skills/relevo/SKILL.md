@@ -7,6 +7,8 @@ description: Run remote or local builds and tests with relevo, inspect compact c
 
 `relevo` runs each build on the machine that will finish it first, streaming output back and fetching build artifacts into the local workspace. If the coordinator or worker is unreachable before the remote job starts, `relevo` falls back to local execution automatically.
 
+A build that runs locally may first wait for its memory turn on this machine: stderr then shows `[relevo] waiting for a memory turn on <worker> (<n>s so far)` until the turn comes. That is the build queuing for memory, not a hang; let it wait. If the turn does not come in time, relevo says so and runs the build anyway.
+
 ## When to use `relevo run`
 
 - Use `relevo run --summary -- <cmd...>` for compile, assemble, lint, or test commands that produce verbose logs. `--summary` keeps your context small by printing only compiler errors, failed tests, exit code, and the path to the full log file.

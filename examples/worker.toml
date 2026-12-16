@@ -29,7 +29,9 @@ disconnect_grace_secs = 30
 workspace_ttl_days = 7
 min_free_gb = 5
 
-# Optional external memory broker hook (`hook acquire <mb> <label>`, `renew`, `release`):
+# Optional external memory broker hook (`hook acquire <mb> <label>`, `renew`, `release`).
+# A local job's acquire may wait for room: it gets RELEVO_ADMISSION_WAIT seconds, plus
+# admission_timeout_secs, to answer.
 # admission_hook = "/usr/local/bin/mem-broker-hook"
 # admission_timeout_secs = 10
 

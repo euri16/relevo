@@ -13,16 +13,17 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::agent::{RelevoCliError, append_log_bytes};
 use crate::config::ClientConfig;
 use crate::memory::sample_process_tree_anon_mb;
 use crate::protocol::{
-    BatchPlacementRequest, BatchPlacementResponse, BatchShardSpec, FetchDownloadRequest,
-    FetchManifestRequest, FetchManifestResponse, JobKey, JobStartRequest, JobStreamEvent,
-    ManifestEntry, ManifestRequest, ManifestResponse, PlacementRequest, PlacementResponse,
-    StatusResponse, TicketFinishRequest,
+    AdmissionOutcome, BatchPlacementRequest, BatchPlacementResponse, BatchShardSpec,
+    FetchDownloadRequest, FetchManifestRequest, FetchManifestResponse, JobKey, JobStartRequest,
+    JobStreamEvent, ManifestEntry, ManifestRequest, ManifestResponse, PlacementRequest,
+    PlacementResponse, StatusResponse, TicketAdmitRequest, TicketAdmitResponse,
+    TicketFinishRequest,
 };
 use crate::runs::{
     RunMeta, RunResultOutput, ensure_run_dir, extract_errors_and_failures, format_summary_text,
@@ -41,6 +42,9 @@ pub struct PlaceOutput {
     pub reason: String,
     pub prepared: bool,
     pub upload_seconds: Option<f64>,
+    /// How a prepared local job's memory turn went (`admitted`, `rejected`, `timed_out`...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -256,6 +260,7 @@ pub async fn place(
                 reason: format!("workspace scan failed ({err}); running locally"),
                 prepared: false,
                 upload_seconds: None,
+                admission: None,
             });
         }
         Err(_) => {
@@ -266,6 +271,7 @@ pub async fn place(
                 reason: "workspace scan failed; running locally".to_string(),
                 prepared: false,
                 upload_seconds: None,
+                admission: None,
             });
         }
     };
@@ -294,10 +300,34 @@ pub async fn place(
                 reason: format!("coordinator unavailable ({err}); running locally"),
                 prepared: false,
                 upload_seconds: None,
+                admission: None,
             });
         }
     };
 
+    if placement.local && prepare {
+        // A prepared local job (the Gradle init script) takes its memory turn before
+        // Gradle goes on, renewing the ticket while it waits.
+        let renewer = spawn_ticket_renewer(
+            http.clone(),
+            cfg.coordinator_url.clone(),
+            cfg.token.clone(),
+            placement.ticket.clone(),
+            cfg.renew_interval_secs,
+        );
+        let admission =
+            take_local_turn(&http, cfg, &placement.ticket, &placement.worker, true).await;
+        renewer.abort();
+        return Ok(PlaceOutput {
+            worker: placement.worker,
+            ticket: Some(placement.ticket),
+            local: true,
+            reason: placement.reason,
+            prepared: false,
+            upload_seconds: None,
+            admission,
+        });
+    }
     if placement.local || !prepare {
         return Ok(PlaceOutput {
             worker: placement.worker,
@@ -306,6 +336,7 @@ pub async fn place(
             reason: placement.reason,
             prepared: false,
             upload_seconds: None,
+            admission: None,
         });
     }
 
@@ -320,6 +351,7 @@ pub async fn place(
             reason: "remote worker missing URL; falling back to local".to_string(),
             prepared: false,
             upload_seconds: None,
+            admission: None,
         });
     };
     let Some(job_token) = placement.job_token.as_deref() else {
@@ -331,6 +363,7 @@ pub async fn place(
             reason: "remote placement missing job token; falling back to local".to_string(),
             prepared: false,
             upload_seconds: None,
+            admission: None,
         });
     };
 
@@ -354,6 +387,7 @@ pub async fn place(
             ),
             prepared: false,
             upload_seconds: None,
+            admission: None,
         });
     }
 
@@ -387,6 +421,7 @@ pub async fn place(
             reason: placement.reason,
             prepared: true,
             upload_seconds: Some(upload_secs),
+            admission: None,
         }),
         Err(err) => {
             cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
@@ -400,6 +435,7 @@ pub async fn place(
                 ),
                 prepared: false,
                 upload_seconds: None,
+                admission: None,
             })
         }
     }
@@ -715,6 +751,14 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
     );
 
     if placement.local {
+        take_local_turn(
+            &http,
+            cfg,
+            &placement.ticket,
+            &placement.worker,
+            !(opts.json_output || opts.detached_id.is_some()),
+        )
+        .await;
         let (code, seconds, peak_mb) = run_local_measured_capture(
             &abs_dir,
             &opts.command,
@@ -799,12 +843,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         if lifeline_silent {
             return;
         }
-        let lifeline_secs = std::env::var("RELEVO_LIFELINE_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(10)
-            .max(1);
-        let mut interval = tokio::time::interval(Duration::from_secs(lifeline_secs));
+        let mut interval = tokio::time::interval(Duration::from_secs(lifeline_secs()));
         interval.tick().await;
         let t0 = Instant::now();
         loop {
@@ -1684,6 +1723,7 @@ async fn execute_one_shard(
     );
 
     if placement.local {
+        take_local_turn(&http, &cfg, &placement.ticket, &placement.worker, true).await;
         let (code, seconds, peak_mb) =
             run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env).await?;
         renewer.abort();
@@ -1964,6 +2004,121 @@ async fn fetch_existing_ticket(
     resp.json::<PlacementResponse>()
         .await
         .context("invalid ticket response")
+}
+
+/// Take a local job's memory turn on the client's own worker before it runs, through
+/// `POST /v1/tickets/{id}/admit`, for up to `admission_wait_secs`. The caller keeps the
+/// ticket renewed. Asks again every few seconds while the answer is `waiting`, printing a
+/// `[relevo] waiting for a memory turn` line each time when `announce` is set (the Gradle
+/// init script reads those lines as progress). Never fails: a refusal, a timeout or an
+/// error means the job runs without a turn. Returns the outcome to report, or `None`
+/// when the coordinator does not offer local admission.
+async fn take_local_turn(
+    http: &reqwest::Client,
+    cfg: &ClientConfig,
+    ticket: &str,
+    worker: &str,
+    announce: bool,
+) -> Option<String> {
+    let url = format!(
+        "{}/v1/tickets/{}/admit",
+        cfg.coordinator_url.trim_end_matches('/'),
+        ticket
+    );
+    let answer_within = lifeline_secs().min(60);
+    let deadline = Instant::now() + Duration::from_secs(cfg.admission_wait_secs + 120);
+    let note = |msg: String| {
+        if announce {
+            eprintln!("[relevo] {msg}");
+        } else {
+            info!("{msg}");
+        }
+    };
+    let mut failures = 0u32;
+    let answer = loop {
+        let resp = http
+            .post(&url)
+            .bearer_auth(&cfg.token)
+            .timeout(Duration::from_secs(answer_within + 30))
+            .json(&TicketAdmitRequest {
+                wait_secs: Some(cfg.admission_wait_secs),
+                answer_within_secs: Some(answer_within),
+            })
+            .send()
+            .await;
+        let err = match resp {
+            Ok(r) if r.status().is_success() => match r.json::<TicketAdmitResponse>().await {
+                Ok(a) if a.outcome == AdmissionOutcome::Waiting => {
+                    failures = 0;
+                    if Instant::now() >= deadline {
+                        break None;
+                    }
+                    note(format!(
+                        "waiting for a memory turn on {worker} ({:.0}s so far)",
+                        a.waited_secs
+                    ));
+                    continue;
+                }
+                Ok(a) => break Some(a),
+                Err(e) => format!("unreadable answer: {e}"),
+            },
+            Ok(r)
+                if r.status() == reqwest::StatusCode::NOT_FOUND
+                    || r.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED =>
+            {
+                debug!(ticket, status = %r.status(), "coordinator offers no local admission");
+                return None;
+            }
+            Ok(r) => format!("coordinator answered {}", r.status()),
+            Err(e) => e.to_string(),
+        };
+        failures += 1;
+        if failures >= 5 || Instant::now() >= deadline {
+            note(format!(
+                "could not take a memory turn on {worker} ({err}); running locally anyway"
+            ));
+            return Some(AdmissionOutcome::Unavailable.as_str().to_string());
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
+    let Some(answer) = answer else {
+        note(format!(
+            "no memory turn on {worker} in time; running locally anyway"
+        ));
+        return Some(AdmissionOutcome::TimedOut.as_str().to_string());
+    };
+    let waited = answer.waited_secs;
+    let why = answer
+        .reason
+        .as_deref()
+        .map(|r| format!(": {r}"))
+        .unwrap_or_default();
+    match answer.outcome {
+        AdmissionOutcome::Admitted if waited >= 1.0 => {
+            note(format!("memory turn on {worker} after {waited:.0}s"))
+        }
+        AdmissionOutcome::Admitted | AdmissionOutcome::NoHook | AdmissionOutcome::Waiting => {}
+        AdmissionOutcome::Rejected => note(format!(
+            "{worker} gave no memory turn (rejected{why}); running locally anyway"
+        )),
+        AdmissionOutcome::TimedOut => note(format!(
+            "no memory turn on {worker} after {waited:.0}s; running locally anyway"
+        )),
+        AdmissionOutcome::Cancelled | AdmissionOutcome::Unavailable => note(format!(
+            "could not take a memory turn on {worker} ({}{why}); running locally anyway",
+            answer.outcome.as_str()
+        )),
+    }
+    Some(answer.outcome.as_str().to_string())
+}
+
+/// Seconds between progress lines (`RELEVO_LIFELINE_SECS`, default 10).
+fn lifeline_secs() -> u64 {
+    std::env::var("RELEVO_LIFELINE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(10)
+        .max(1)
 }
 
 fn spawn_ticket_renewer(

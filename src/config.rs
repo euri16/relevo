@@ -414,6 +414,10 @@ pub struct CoordinatorConfig {
     pub default_upload_overhead_secs: f64,
     #[serde(default = "default_admission_timeout_secs")]
     pub admission_timeout_secs: u64,
+    /// Longest a local job may wait for its memory turn on its own worker
+    /// (`POST /v1/tickets/{id}/admit`); longer client requests are cut to this.
+    #[serde(default = "default_admission_max_wait_secs")]
+    pub admission_max_wait_secs: u64,
     #[serde(default)]
     pub cache_dir: Option<PathBuf>,
     #[serde(default = "default_max_cache_gb")]
@@ -483,6 +487,14 @@ fn default_admission_timeout_secs() -> u64 {
     10
 }
 
+fn default_admission_max_wait_secs() -> u64 {
+    3600
+}
+
+fn default_admission_wait_secs() -> u64 {
+    1800
+}
+
 fn default_max_cache_gb() -> u64 {
     10
 }
@@ -502,6 +514,7 @@ impl Default for CoordinatorConfig {
             default_upload_bytes_per_sec: default_upload_bytes_per_sec(),
             default_upload_overhead_secs: default_upload_overhead_secs(),
             admission_timeout_secs: default_admission_timeout_secs(),
+            admission_max_wait_secs: default_admission_max_wait_secs(),
             cache_dir: None,
             max_cache_gb: default_max_cache_gb(),
             max_cache_bytes: None,
@@ -943,6 +956,10 @@ pub struct ClientConfig {
     pub sync_timeout_secs: u64,
     #[serde(default = "default_stream_idle_timeout_secs")]
     pub stream_idle_timeout_secs: u64,
+    /// Longest a local job waits for its memory turn on the client's own worker before it
+    /// runs anyway (the coordinator may cut it to its `admission_max_wait_secs`).
+    #[serde(default = "default_admission_wait_secs")]
+    pub admission_wait_secs: u64,
     #[serde(default)]
     pub enable_build_cache: bool,
     #[serde(default = "default_true")]
@@ -995,6 +1012,7 @@ impl Default for ClientConfig {
             request_timeout_secs: default_request_timeout_secs(),
             sync_timeout_secs: default_sync_timeout_secs(),
             stream_idle_timeout_secs: default_stream_idle_timeout_secs(),
+            admission_wait_secs: default_admission_wait_secs(),
             enable_build_cache: false,
             build_cache_push: true,
             tls_ca_cert: None,
@@ -1074,6 +1092,11 @@ impl ClientConfig {
         {
             self.stream_idle_timeout_secs = parsed;
         }
+        if let Ok(v) = std::env::var("RELEVO_ADMISSION_WAIT_SECS")
+            && let Ok(parsed) = v.parse()
+        {
+            self.admission_wait_secs = parsed;
+        }
         if let Ok(v) = std::env::var("RELEVO_CACHE") {
             self.enable_build_cache = matches!(v.as_str(), "1" | "true" | "TRUE");
         }
@@ -1143,6 +1166,7 @@ mod tests {
         );
         assert_eq!(coord.workers.len(), 2);
         assert!(coord.workers.iter().any(|w| w.last_resort));
+        assert_eq!(coord.admission_max_wait_secs, 3600);
 
         let worker = WorkerConfig::load(Some(&root.join("worker.toml"))).unwrap();
         assert_eq!(worker.name, "builder-1");
@@ -1169,6 +1193,7 @@ memory_sources = [
 
         let client = ClientConfig::load(Some(&root.join("client.toml"))).unwrap();
         assert_eq!(client.client_worker, "workstation");
+        assert_eq!(client.admission_wait_secs, 1800);
     }
 
     #[test]

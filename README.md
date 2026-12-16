@@ -60,7 +60,7 @@ finish(w) = wait(w) + upload(w) + duration(w) * contention(w)
 ```mermaid
 flowchart TD
     Start["POST /v1/placements"] --> CheckLocal{"local_only pattern,<br/>RELEVO_WHERE=local,<br/>or no other healthy worker?"}
-    CheckLocal -- Yes --> Local["Run on client_worker"]
+    CheckLocal -- Yes --> Local["Run on client_worker<br/>(client takes its turn via<br/>POST /v1/tickets/{id}/admit)"]
     CheckLocal -- No --> Filter["Filter by healthy, kinds,<br/>max_job_mb, and total capacity"]
     Filter --> Policy{"Coordinator policy"}
 
@@ -76,9 +76,9 @@ flowchart TD
     Tier1 --> Admit
     Tier2 --> Admit
     Admit -- No --> Done["Issue ticket + job_token"]
-    Admit -- Yes --> Hook["POST /v1/admit -> hook acquire"]
+    Admit -- Yes --> Hook["Reserve, release the placement lock,<br/>POST /v1/admit -> hook acquire"]
     Hook -- Admitted --> Done
-    Hook -- Rejected/Timeout --> Next["Try next ranked worker<br/>or fall back to local"]
+    Hook -- Rejected/Timeout --> Next["Leave that worker out and evaluate again,<br/>or fall back to local"]
 ```
 
 ## Sync, streaming and fetch lifecycle
@@ -388,6 +388,8 @@ Give coding agents a tenant **client key** (`client_token_hashes` in `coordinato
 | `RELEVO_JOB_CGROUPS`, `RELEVO_JOB_MEMORY_MARGIN` | Worker | Per-job memory caps under a delegated cgroup (on by default) and the margin over the reserved peak (default `0.25`) |
 | `RELEVO_COORDINATOR_URL`, `RELEVO_TOKEN`, `RELEVO_ADMIN_TOKEN`, `RELEVO_CLIENT_WORKER` | Client | Coordinator URL, tenant client token, admin token and local worker name |
 | `RELEVO_STATE_DIR`, `RELEVO_LIFELINE_SECS` | Client | Detached run metadata/log root and waiting lifeline interval |
+| `RELEVO_ADMISSION_WAIT_SECS` | Client | Longest a local job waits for its memory turn on the client's own worker (default `1800`) |
+| `RELEVO_PLACE_TIMEOUT_SECS` | Gradle | Seconds `relevo place` may go without printing a line before the init script builds locally without it (default `120`) |
 | `RELEVO_WHERE`, `RELEVO_CONFIG`, `RELEVO_BIN`, `RELEVO_DISABLE` | Client / Gradle | Placement override, config file path, binary path, disable init script |
 
 ### HTTP API
@@ -397,6 +399,7 @@ Coordinator:
 - `GET /metrics` (admin key or metrics key from `metrics_token_hashes`; aggregate Prometheus counters only)
 - `POST /v1/placements`, `POST /v1/placements/batch`, `GET /v1/placements?days=N`, `GET /v1/placements/{id}` (tenant client token)
 - `GET /v1/tickets/{id}`, `POST /v1/tickets/{id}/renew`, `DELETE /v1/tickets/{id}` (tenant client token)
+- `POST /v1/tickets/{id}/admit` (tenant client token; takes a local job's memory turn on the client's own worker, answering `waiting` until it comes)
 - `GET /v1/status` (tenant client token)
 - `GET /v1/cache/{key}`, `HEAD /v1/cache/{key}`, `PUT /v1/cache/{key}` (tenant Bearer/Basic or per-job Basic token)
 - `POST /v1/workers/heartbeat`, `POST /v1/workers/verify-job-token` (worker token)

@@ -11,6 +11,10 @@ client_worker = "workstation"
 renew_interval_secs = 20
 connect_timeout_secs = 5
 
+# Longest a local job waits for its memory turn on client_worker's admission hook before
+# it runs anyway.
+admission_wait_secs = 1800
+
 # Optional Remote Build Cache and custom TLS CA
 enable_build_cache = false
 build_cache_push = true

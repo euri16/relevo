@@ -164,6 +164,53 @@ pub struct AdmitRequest {
     pub ticket_id: String,
     pub memory_mb: u64,
     pub label: String,
+    /// How long the hook may wait for a turn. `None` is the short check of a remote
+    /// placement (`admission_timeout_secs`); `Some` is a local job waiting its turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_secs: Option<u64>,
+    /// Keep the lease until it is released, instead of dropping it when no job starts on
+    /// this worker (local jobs run on the client, not through the worker).
+    #[serde(default)]
+    pub hold: bool,
+}
+
+/// How an admission request ended.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionOutcome {
+    /// The hook granted a lease.
+    Admitted,
+    /// The hook refused or failed.
+    Rejected,
+    /// The hook did not answer within its wait.
+    TimedOut,
+    /// The request was withdrawn (ticket finished or expired) before the hook answered.
+    Cancelled,
+    /// The worker has no admission hook, so there is nothing to wait for.
+    NoHook,
+    /// The worker that should admit the job is not reachable or not known.
+    Unavailable,
+    /// The turn has not come yet; ask again.
+    Waiting,
+}
+
+impl AdmissionOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Admitted => "admitted",
+            Self::Rejected => "rejected",
+            Self::TimedOut => "timed_out",
+            Self::Cancelled => "cancelled",
+            Self::NoHook => "no_hook",
+            Self::Unavailable => "unavailable",
+            Self::Waiting => "waiting",
+        }
+    }
+
+    /// Whether the job may run with the memory it reserved.
+    pub fn grants(self) -> bool {
+        matches!(self, Self::Admitted | Self::NoHook)
+    }
 }
 
 /// Worker response to `/v1/admit`.
@@ -172,6 +219,32 @@ pub struct AdmitResponse {
     pub admitted: bool,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<AdmissionOutcome>,
+}
+
+/// Request to `POST /v1/tickets/{id}/admit`: take the job's memory turn on the worker it
+/// was placed on (the client's own worker for a local placement). The first request
+/// starts the wait, of up to `wait_secs`; each request answers within
+/// `answer_within_secs` with the outcome or `waiting`, and the client asks again.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TicketAdmitRequest {
+    #[serde(default)]
+    pub wait_secs: Option<u64>,
+    #[serde(default)]
+    pub answer_within_secs: Option<u64>,
+}
+
+/// Response to `POST /v1/tickets/{id}/admit`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketAdmitResponse {
+    pub worker: String,
+    pub outcome: AdmissionOutcome,
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Seconds spent waiting for the turn.
+    #[serde(default)]
+    pub waited_secs: f64,
 }
 
 /// File entry in a sync manifest.
@@ -316,6 +389,9 @@ pub struct PlacementRecord {
     /// The job was killed at its memory cap on the worker.
     #[serde(default)]
     pub oom_killed: bool,
+    /// How the job's admission turn went (`admitted after 12s`, `rejected`, `no_hook`...).
+    #[serde(default)]
+    pub admission: Option<String>,
 }
 
 /// Response returned by `GET /v1/status`.

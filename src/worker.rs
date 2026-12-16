@@ -26,16 +26,16 @@ use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::admission::AdmissionManager;
+use crate::admission::{AcquireOptions, AdmissionManager};
 use crate::config::WorkerConfig;
 use crate::memory::{
     DelegatedJobCgroup, JobCgroup, JobCgroupRoot, cpu_cores, detect_live_daemons, free_disk_bytes,
     job_memory_cap_mb, read_load_1m, read_memory_sources_mb, sample_job_and_daemons_anon_mb,
 };
 use crate::protocol::{
-    AdmitRequest, AdmitResponse, FetchDownloadRequest, FetchManifestRequest, FetchManifestResponse,
-    JobStartRequest, JobStreamEvent, ManifestRequest, ManifestResponse, RunningJobInfo,
-    VerifyJobTokenRequest, VerifyJobTokenResponse, WorkerHeartbeat,
+    AdmissionOutcome, AdmitRequest, AdmitResponse, FetchDownloadRequest, FetchManifestRequest,
+    FetchManifestResponse, JobStartRequest, JobStreamEvent, ManifestRequest, ManifestResponse,
+    RunningJobInfo, VerifyJobTokenRequest, VerifyJobTokenResponse, WorkerHeartbeat,
 };
 use crate::security::{constant_time_eq, current_uid, generate_random_token};
 use crate::sync::{
@@ -47,6 +47,18 @@ use crate::tls;
 
 /// Maximum buffered output bytes retained per job in memory (4 MiB).
 const MAX_JOB_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+/// Longest wait for a memory turn a coordinator can ask of this worker's hook.
+const MAX_ADMISSION_WAIT_SECS: u64 = 6 * 3600;
+/// A lease whose ticket the coordinator no longer has is released once it is this old.
+const ORPHAN_LEASE_MIN_AGE_SECS: u64 = 120;
+
+/// The coordinator's answer to a heartbeat. `tickets` lists the tickets it still has on
+/// this worker; older coordinators leave it out.
+#[derive(Debug, Default, serde::Deserialize)]
+struct HeartbeatAck {
+    #[serde(default)]
+    tickets: Option<Vec<String>>,
+}
 
 #[derive(Debug, Clone)]
 struct VerifiedJobToken {
@@ -401,6 +413,11 @@ impl WorkerState {
             "{}/v1/workers/heartbeat",
             self.config.coordinator_url.trim_end_matches('/')
         );
+        let running_tickets: HashSet<String> = hb
+            .running_jobs
+            .iter()
+            .map(|j| j.ticket_id.clone())
+            .collect();
         let resp = self
             .http
             .post(url)
@@ -411,6 +428,19 @@ impl WorkerState {
             .context("heartbeat request failed")?;
         if !resp.status().is_success() {
             anyhow::bail!("heartbeat rejected with status {}", resp.status());
+        }
+        // The coordinator answers with the tickets it still has on this worker. A lease
+        // whose ticket is gone (ended while the release could not reach this worker, or
+        // lost in a coordinator restart) and that no running job uses is given back.
+        if self.admission.is_enabled()
+            && let Ok(ack) = resp.json::<HeartbeatAck>().await
+            && let Some(tickets) = ack.tickets
+        {
+            let mut keep: HashSet<String> = tickets.into_iter().collect();
+            keep.extend(running_tickets);
+            self.admission
+                .release_unlisted(&keep, Duration::from_secs(ORPHAN_LEASE_MIN_AGE_SECS))
+                .await;
         }
         Ok(())
     }
@@ -631,21 +661,25 @@ async fn admit_job(
     if !state.verify_admit_token(&headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let ok = state
+    let opts = AcquireOptions {
+        wait_secs: req.wait_secs.map(|w| w.min(MAX_ADMISSION_WAIT_SECS)),
+        hold: req.hold,
+    };
+    let outcome = state
         .admission
-        .acquire(&req.ticket_id, req.memory_mb, &req.label)
+        .acquire_with(&req.ticket_id, req.memory_mb, &req.label, opts)
         .await;
-    if ok {
-        Ok(Json(AdmitResponse {
-            admitted: true,
-            reason: None,
-        }))
-    } else {
-        Ok(Json(AdmitResponse {
-            admitted: false,
-            reason: Some("admission hook rejected".to_string()),
-        }))
-    }
+    let reason = match outcome {
+        AdmissionOutcome::Rejected => Some("admission hook rejected".to_string()),
+        AdmissionOutcome::TimedOut => Some("admission hook timed out".to_string()),
+        AdmissionOutcome::Cancelled => Some("admission request withdrawn".to_string()),
+        _ => None,
+    };
+    Ok(Json(AdmitResponse {
+        admitted: outcome.grants(),
+        reason,
+        outcome: Some(outcome),
+    }))
 }
 
 async fn release_admit(

@@ -678,3 +678,192 @@ async fn client_reaches_pinned_client_url_through_http_proxy() {
         "every proxied request must target client_url: {seen:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tenant_tok = "t-secret";
+    let w_tok = "w-secret";
+
+    // A hook that takes three seconds to grant a turn and logs what it is asked.
+    let log = tmp.path().join("hook.log");
+    let hook = tmp.path().join("hook.sh");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nlog={log}\ncase \"$1\" in\n  acquire) echo \"acquire $2 $3 wait=$RELEVO_ADMISSION_WAIT queue=$RELEVO_QUEUE_WAIT\" >> \"$log\"; sleep 3; echo lease-$$ ;;\n  release) echo \"release $2\" >> \"$log\" ;;\nesac\nexit 0\n",
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let coord_cfg = CoordinatorConfig {
+        db_path: tmp.path().join("coord-turn.db"),
+        tenants: vec![TenantConfig {
+            name: "team".to_string(),
+            token_hash: hash_token(tenant_tok),
+            client_token_hashes: Vec::new(),
+            clients: Vec::new(),
+            client_uid: None,
+        }],
+        workers: vec![CoordinatorWorkerConfig {
+            name: "box".to_string(),
+            tenant: "team".to_string(),
+            token_hash: hash_token(w_tok),
+            speed: 1.0,
+            max_jobs: 2,
+            priority: 1,
+            last_resort: false,
+            kinds: Vec::new(),
+            max_job_mb: None,
+            machine: None,
+            url: None,
+            client_url: None,
+        }],
+        ..Default::default()
+    };
+    let c_state = CoordinatorState::new(coord_cfg, Store::open_in_memory().unwrap()).unwrap();
+    let (c_addr, _) = start_server_with_state(c_state, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let coord_url = format!("http://{c_addr}");
+
+    let w_cfg = WorkerConfig {
+        name: "box".to_string(),
+        tenant: "team".to_string(),
+        coordinator_url: coord_url.clone(),
+        token: w_tok.to_string(),
+        bind: "127.0.0.1:0".to_string(),
+        data_dir: tmp.path().join("w"),
+        admission_hook: Some(hook.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let (w_addr, w_state, _) = worker::start_server(w_cfg).await.unwrap();
+    w_state
+        .send_heartbeat(&format!("http://{w_addr}"))
+        .await
+        .unwrap();
+
+    let workdir = tmp.path().join("proj");
+    fs::create_dir_all(&workdir).unwrap();
+    let client = |args: &[&str]| {
+        let mut cmd = Command::new(relevo_bin());
+        cmd.args(args)
+            .env("RELEVO_COORDINATOR_URL", &coord_url)
+            .env("RELEVO_TOKEN", tenant_tok)
+            .env("RELEVO_CLIENT_WORKER", "box")
+            .env("RELEVO_ADMISSION_WAIT_SECS", "30")
+            .env("RELEVO_LIFELINE_SECS", "1");
+        cmd
+    };
+
+    // `relevo run` on the client's own worker waits for the turn, then runs the job.
+    let probe = format!("grep -c acquire {}", log.display());
+    let out = client(&[
+        "run",
+        "--dir",
+        workdir.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        &probe,
+    ])
+    .output()
+    .await
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stderr={stderr}");
+    assert!(
+        stderr.contains("[relevo] running locally on box"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("[relevo] waiting for a memory turn on box"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("[relevo] memory turn on box after"),
+        "{stderr}"
+    );
+    assert_eq!(
+        stdout.trim(),
+        "1",
+        "the job must run after the turn: {stdout}"
+    );
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("acquire ") && logged.contains("wait=30 queue=30"),
+        "{logged}"
+    );
+    assert_eq!(logged.matches("release lease-").count(), 1, "{logged}");
+
+    // `relevo place --prepare` (the Gradle init script) takes the turn before answering.
+    let out = client(&[
+        "place",
+        "--kind",
+        "gradle",
+        "--dir",
+        workdir.to_str().unwrap(),
+        "--prepare",
+        "--json",
+        "--",
+        "assembleDebug",
+    ])
+    .output()
+    .await
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr={stderr}");
+    assert!(
+        stderr.contains("[relevo] waiting for a memory turn on box"),
+        "{stderr}"
+    );
+    let placed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(placed["local"], true);
+    assert_eq!(placed["admission"], "admitted");
+    let ticket = placed["ticket"].as_str().unwrap().to_string();
+    assert_eq!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .matches("release lease-")
+            .count(),
+        1,
+        "the lease is held until the build ends"
+    );
+
+    // `relevo explain` shows the outcome, and finishing the build releases the lease.
+    let out = client(&["explain", &ticket]).output().await.unwrap();
+    let explained = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        explained.contains("Admission: admitted after"),
+        "{explained}"
+    );
+    let out = client(&[
+        "ticket",
+        "finish",
+        &ticket,
+        "--exit",
+        "0",
+        "--seconds",
+        "1",
+        "--peak-mb",
+        "10",
+    ])
+    .output()
+    .await
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .matches("release lease-")
+            .count(),
+        2
+    );
+}

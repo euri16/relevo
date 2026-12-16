@@ -33,9 +33,10 @@ Never pass plaintext tokens on a command line or commit them to git.
   ```
 - To cap each job's memory, add `Delegate=yes` to the worker's systemd unit and size the unit's own `MemoryMax`/`MemoryHigh` for the jobs it runs, since they cover the job cgroups too. The worker then runs each job in `<unit cgroup>/job-<id>` with `memory.max` at the reserved peak times `1 + job_memory_margin` (default 0.25) and logs `per-job memory cgroups on`; without delegation it logs why they are off and only measures. `job_cgroups = false` turns them off.
 - If the host uses an external memory broker, set `admission_hook` to a script implementing:
-  - `hook acquire <mb> <label>` (prints a lease handle on stdout, exits 0 if granted)
+  - `hook acquire <mb> <label>` (prints a lease handle on stdout, exits 0 if granted). For a remote placement it is a quick check within `admission_timeout_secs`. For a local job on the client's own worker it may wait for room: `RELEVO_ADMISSION_WAIT` (and `RELEVO_QUEUE_WAIT`) hold the wait in seconds, and the worker gives it that wait plus `admission_timeout_secs`.
   - `hook renew <handle>` (called every 20 s)
-  - `hook release <handle>` (called on completion, cancel, or ticket expiry)
+  - `hook release <handle>` (called on completion, cancel, ticket expiry, or when the coordinator no longer lists the ticket)
+- Local jobs take their turn only from the hook of the worker named like the client's `client_worker`, so give each client machine with a broker a `[[workers]]` entry of that name. The client's `admission_wait_secs` (default 1800) and the coordinator's `admission_max_wait_secs` (default 3600) bound the wait. `relevo explain <ticket>` shows the outcome on its `Admission:` line, and the coordinator logs each one as `local admission`.
 
 ## Policy tuning
 

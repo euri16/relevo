@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use axum::body::Body;
@@ -24,14 +24,16 @@ use crate::cache::CacheStore;
 use crate::config::{
     ClientKeyMatch, CoordinatorConfig, CoordinatorWorkerConfig, TenantClientKey, TenantConfig,
 };
-use crate::placement::{ActiveTicketInfo, PlacementParams, WorkerSnapshot, evaluate_placement};
+use crate::placement::{
+    ActiveTicketInfo, PlacementDecision, PlacementParams, WorkerSnapshot, evaluate_placement,
+};
 use crate::protocol::{
     AdminConfigResponse, AdminTenantKeyRequest, AdminTenantSummary, AdminWorkerSummary,
-    AdmitRequest, AdmitResponse, BatchPlacementRequest, BatchPlacementResponse,
-    BatchShardPlacement, LiveDaemonInfo, PlacementRecord, PlacementRequest, PlacementResponse,
-    PlacementsHistoryResponse, RunningJobInfo, StatusResponse, StatusWorkerInfo,
-    TicketFinishRequest, TicketRenewResponse, VerifyJobTokenRequest, VerifyJobTokenResponse,
-    WorkerHeartbeat, workspace_hash,
+    AdmissionOutcome, AdmitRequest, AdmitResponse, BatchPlacementRequest, BatchPlacementResponse,
+    BatchShardPlacement, CandidateEval, LiveDaemonInfo, PlacementRecord, PlacementRequest,
+    PlacementResponse, PlacementsHistoryResponse, RunningJobInfo, StatusResponse, StatusWorkerInfo,
+    TicketAdmitRequest, TicketAdmitResponse, TicketFinishRequest, TicketRenewResponse,
+    VerifyJobTokenRequest, VerifyJobTokenResponse, WorkerHeartbeat, workspace_hash,
 };
 use crate::security::{
     generate_random_token, validate_clean_abs_dir, verify_dir_ownership, verify_token,
@@ -71,11 +73,17 @@ struct ActiveTicketRecord {
     worker_url: Option<String>,
     job_token: String,
     workspace_hash: String,
+    /// `kind:repo`, the label the admission hook gets.
+    label: String,
     expected_peak_mb: u64,
     expected_duration_secs: f64,
     warm: bool,
     wait_secs: f64,
+    /// A lease may exist on the worker's admission hook (granted or still being asked
+    /// for), so ending the ticket must release it.
     admitted: bool,
+    /// A local job's wait for its turn, started by `POST /v1/tickets/{id}/admit`.
+    local_admission: Option<Arc<LocalAdmission>>,
     created_at: i64,
     expires_at: i64,
 }
@@ -175,6 +183,18 @@ impl CoordinatorState {
             );
         }
         ids
+    }
+
+    /// Store how a placement's admission went, as `admitted after 12s` or `rejected`.
+    fn record_admission(&self, id: &str, tenant: &str, outcome: AdmissionOutcome, waited: f64) {
+        let text = if waited >= 1.0 {
+            format!("{} after {:.0}s", outcome.as_str(), waited)
+        } else {
+            outcome.as_str().to_string()
+        };
+        if let Err(e) = self.store.set_placement_admission(id, tenant, &text) {
+            warn!(ticket = %id, error = %e, "could not record the admission outcome");
+        }
     }
 
     async fn release_worker_admission(&self, tenant: &str, worker: &str, ticket_id: &str) {
@@ -302,11 +322,124 @@ impl CoordinatorState {
             .map(|t| t.name.clone())
     }
 
+    /// Snapshots of this tenant's workers for placement, with the memory that other
+    /// tenants reserved on the same physical machine taken off their free memory.
+    async fn placement_snapshots(
+        &self,
+        tenant_cfg: &TenantConfig,
+        now: i64,
+    ) -> Vec<WorkerSnapshot> {
+        let live = self.live_workers.read().await;
+        let tickets = self.active_tickets.read().await;
+        let workers_cfg = self.workers.read().await;
+        let timeout = self.config.worker_timeout_secs as i64;
+
+        let mut worker_machine: HashMap<(&str, &str), String> = HashMap::new();
+        for wcfg in workers_cfg.iter() {
+            let url = live
+                .get(&(wcfg.tenant.clone(), wcfg.name.clone()))
+                .map(|lr| lr.url.as_str());
+            if let Some(mkey) = derive_machine_key(wcfg, url) {
+                worker_machine.insert((wcfg.tenant.as_str(), wcfg.name.as_str()), mkey);
+            }
+        }
+
+        let mut list = Vec::new();
+        for wcfg in workers_cfg.iter().filter(|w| w.tenant == tenant_cfg.name) {
+            let live_rec = live.get(&(tenant_cfg.name.clone(), wcfg.name.clone()));
+            let this_machine = worker_machine.get(&(wcfg.tenant.as_str(), wcfg.name.as_str()));
+
+            let active_for_worker: Vec<ActiveTicketInfo> = tickets
+                .values()
+                .filter(|t| t.tenant == tenant_cfg.name && t.worker == wcfg.name)
+                .map(|t| ActiveTicketInfo {
+                    ticket_id: t.ticket_id.clone(),
+                    expected_peak_mb: t.expected_peak_mb,
+                    expected_duration_secs: t.expected_duration_secs,
+                    created_at: t.created_at,
+                })
+                .collect();
+
+            // Memory reserved by OTHER tenants on the same physical machine (opaque total,
+            // never exposing another tenant's identity, jobs, or tickets).
+            let other_tenant_reserved_mb: u64 = match this_machine {
+                Some(mkey) => tickets
+                    .values()
+                    .filter(|t| {
+                        t.tenant != tenant_cfg.name
+                            && worker_machine
+                                .get(&(t.tenant.as_str(), t.worker.as_str()))
+                                .map(|m| m == mkey)
+                                .unwrap_or(false)
+                    })
+                    .map(|t| t.expected_peak_mb)
+                    .sum(),
+                None => 0,
+            };
+
+            match live_rec {
+                Some(lr) => {
+                    let healthy = (now - lr.last_seen) <= timeout;
+                    list.push(WorkerSnapshot {
+                        name: wcfg.name.clone(),
+                        url: Some(lr.url.clone()),
+                        healthy,
+                        speed: wcfg.speed,
+                        max_jobs: lr.max_jobs,
+                        priority: wcfg.priority,
+                        last_resort: wcfg.last_resort,
+                        kinds: wcfg.kinds.clone(),
+                        max_job_mb: wcfg.max_job_mb,
+                        free_mb: lr.free_mb.saturating_sub(other_tenant_reserved_mb),
+                        total_mb: lr.total_mb,
+                        cores: lr.cores,
+                        load_1m: lr.load_1m,
+                        has_admission_hook: lr.has_admission_hook,
+                        admit_token: lr.admit_token.clone(),
+                        running_jobs: lr.running_jobs.clone(),
+                        warm_workspaces: lr.warm_workspaces.clone(),
+                        live_daemons: lr.live_daemons.clone(),
+                        active_tickets: active_for_worker,
+                    });
+                }
+                None => {
+                    list.push(WorkerSnapshot {
+                        name: wcfg.name.clone(),
+                        url: None,
+                        healthy: false,
+                        speed: wcfg.speed,
+                        max_jobs: wcfg.max_jobs,
+                        priority: wcfg.priority,
+                        last_resort: wcfg.last_resort,
+                        kinds: wcfg.kinds.clone(),
+                        max_job_mb: wcfg.max_job_mb,
+                        free_mb: 0,
+                        total_mb: 0,
+                        cores: 1,
+                        load_1m: 0.0,
+                        has_admission_hook: false,
+                        admit_token: None,
+                        running_jobs: Vec::new(),
+                        warm_workspaces: HashSet::new(),
+                        live_daemons: Vec::new(),
+                        active_tickets: active_for_worker,
+                    });
+                }
+            }
+        }
+        list
+    }
+
+    /// Place one job. Each round evaluates the workers under `placement_lock` and
+    /// reserves the job's memory on the chosen one as a pending ticket; the lock is
+    /// released before asking a remote worker's admission hook, so other placements and
+    /// their admission calls go on meanwhile. A worker whose hook refuses is left out and
+    /// the next round evaluates again. A local placement asks for no admission here: the
+    /// client takes its memory turn afterwards through `POST /v1/tickets/{id}/admit`.
     async fn place_one(
         &self,
         tenant_cfg: &TenantConfig,
         req: &PlacementRequest,
-        now: i64,
     ) -> Result<PlacementResponse, (StatusCode, String)> {
         let ws_hash = workspace_hash(&req.client_worker, &req.dir);
         let key_hash = req.key.hash_hex(&req.kind);
@@ -317,199 +450,238 @@ impl CoordinatorState {
             .load_history(&tenant_cfg.name, &req.kind, &key_hash, &ws_hash)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-        // Build worker snapshots exclusively for this tenant, while accounting for active
-        // memory reservations of other tenants sharing the same physical machine.
-        let snapshots = {
-            let live = self.live_workers.read().await;
-            let tickets = self.active_tickets.read().await;
-            let workers_cfg = self.workers.read().await;
-            let timeout = self.config.worker_timeout_secs as i64;
-
-            let mut worker_machine: HashMap<(&str, &str), String> = HashMap::new();
-            for wcfg in workers_cfg.iter() {
-                let url = live
-                    .get(&(wcfg.tenant.clone(), wcfg.name.clone()))
-                    .map(|lr| lr.url.as_str());
-                if let Some(mkey) = derive_machine_key(wcfg, url) {
-                    worker_machine.insert((wcfg.tenant.as_str(), wcfg.name.as_str()), mkey);
-                }
-            }
-
-            let mut list = Vec::new();
-            for wcfg in workers_cfg.iter().filter(|w| w.tenant == tenant_cfg.name) {
-                let live_rec = live.get(&(tenant_cfg.name.clone(), wcfg.name.clone()));
-                let this_machine = worker_machine.get(&(wcfg.tenant.as_str(), wcfg.name.as_str()));
-
-                let active_for_worker: Vec<ActiveTicketInfo> = tickets
-                    .values()
-                    .filter(|t| t.tenant == tenant_cfg.name && t.worker == wcfg.name)
-                    .map(|t| ActiveTicketInfo {
-                        ticket_id: t.ticket_id.clone(),
-                        expected_peak_mb: t.expected_peak_mb,
-                        expected_duration_secs: t.expected_duration_secs,
-                        created_at: t.created_at,
-                    })
-                    .collect();
-
-                // Memory reserved by OTHER tenants on the same physical machine (opaque total,
-                // never exposing another tenant's identity, jobs, or tickets).
-                let other_tenant_reserved_mb: u64 = match this_machine {
-                    Some(mkey) => tickets
-                        .values()
-                        .filter(|t| {
-                            t.tenant != tenant_cfg.name
-                                && worker_machine
-                                    .get(&(t.tenant.as_str(), t.worker.as_str()))
-                                    .map(|m| m == mkey)
-                                    .unwrap_or(false)
-                        })
-                        .map(|t| t.expected_peak_mb)
-                        .sum(),
-                    None => 0,
-                };
-
-                match live_rec {
-                    Some(lr) => {
-                        let healthy = (now - lr.last_seen) <= timeout;
-                        list.push(WorkerSnapshot {
-                            name: wcfg.name.clone(),
-                            url: Some(lr.url.clone()),
-                            healthy,
-                            speed: wcfg.speed,
-                            max_jobs: lr.max_jobs,
-                            priority: wcfg.priority,
-                            last_resort: wcfg.last_resort,
-                            kinds: wcfg.kinds.clone(),
-                            max_job_mb: wcfg.max_job_mb,
-                            free_mb: lr.free_mb.saturating_sub(other_tenant_reserved_mb),
-                            total_mb: lr.total_mb,
-                            cores: lr.cores,
-                            load_1m: lr.load_1m,
-                            has_admission_hook: lr.has_admission_hook,
-                            admit_token: lr.admit_token.clone(),
-                            running_jobs: lr.running_jobs.clone(),
-                            warm_workspaces: lr.warm_workspaces.clone(),
-                            live_daemons: lr.live_daemons.clone(),
-                            active_tickets: active_for_worker,
-                        });
-                    }
-                    None => {
-                        list.push(WorkerSnapshot {
-                            name: wcfg.name.clone(),
-                            url: None,
-                            healthy: false,
-                            speed: wcfg.speed,
-                            max_jobs: wcfg.max_jobs,
-                            priority: wcfg.priority,
-                            last_resort: wcfg.last_resort,
-                            kinds: wcfg.kinds.clone(),
-                            max_job_mb: wcfg.max_job_mb,
-                            free_mb: 0,
-                            total_mb: 0,
-                            cores: 1,
-                            load_1m: 0.0,
-                            has_admission_hook: false,
-                            admit_token: None,
-                            running_jobs: Vec::new(),
-                            warm_workspaces: HashSet::new(),
-                            live_daemons: Vec::new(),
-                            active_tickets: active_for_worker,
-                        });
-                    }
-                }
-            }
-            list
-        };
-
-        let params = PlacementParams {
-            policy: self.config.policy,
-            alpha: self.config.alpha,
-            memory_margin_mb: self.config.memory_margin_mb,
-            peak_margin_ratio: self.config.peak_margin_ratio,
-            default_upload_bytes_per_sec: self.config.default_upload_bytes_per_sec,
-            default_upload_overhead_secs: self.config.default_upload_overhead_secs,
-            kind_cfg: &kind_cfg,
-            workspace_hash: &ws_hash,
-            now,
-        };
-
-        let mut decision = evaluate_placement(&params, req, &snapshots, &history);
         let ticket_id = uuid::Uuid::new_v4().to_string();
         let job_token = generate_random_token();
+        let label = format!("{}:{}", req.kind, req.key.repo);
+        let mut refused: Vec<CandidateEval> = Vec::new();
+        let mut refused_names: HashSet<String> = HashSet::new();
 
-        let mut chosen_worker = req.client_worker.clone();
-        let mut reason = decision.reason.clone();
-        let mut admitted = false;
+        loop {
+            let guard = self.placement_lock.lock().await;
+            let now = now_epoch();
+            self.reap_expired_tickets(now).await;
 
-        if !decision.forced_local {
-            let mut selected = None;
-            for wname in &decision.ranked_workers {
-                let Some(snap) = snapshots.iter().find(|s| s.name == *wname) else {
-                    continue;
-                };
-                if snap.has_admission_hook
-                    && let (Some(url), Some(admit_tok)) = (&snap.url, &snap.admit_token)
-                {
-                    let admit_url = format!("{}/v1/admit", url.trim_end_matches('/'));
-                    let label = format!("{}:{}", req.kind, req.key.repo);
-                    let resp = self
-                        .http
-                        .post(&admit_url)
-                        .bearer_auth(admit_tok)
-                        .json(&AdmitRequest {
-                            ticket_id: ticket_id.clone(),
-                            memory_mb: decision.expected_peak_mb,
-                            label,
-                        })
-                        .send()
-                        .await;
+            let snapshots: Vec<WorkerSnapshot> = self
+                .placement_snapshots(tenant_cfg, now)
+                .await
+                .into_iter()
+                .filter(|s| !refused_names.contains(&s.name))
+                .collect();
+            let params = PlacementParams {
+                policy: self.config.policy,
+                alpha: self.config.alpha,
+                memory_margin_mb: self.config.memory_margin_mb,
+                peak_margin_ratio: self.config.peak_margin_ratio,
+                default_upload_bytes_per_sec: self.config.default_upload_bytes_per_sec,
+                default_upload_overhead_secs: self.config.default_upload_overhead_secs,
+                kind_cfg: &kind_cfg,
+                workspace_hash: &ws_hash,
+                now,
+            };
+            let mut decision = evaluate_placement(&params, req, &snapshots, &history);
+            decision.candidates.extend(refused.iter().cloned());
 
-                    let ok = match resp {
-                        Ok(r) if r.status().is_success() => r
-                            .json::<AdmitResponse>()
-                            .await
-                            .map(|a| a.admitted)
-                            .unwrap_or(false),
-                        _ => false,
-                    };
-
-                    if !ok {
-                        warn!(worker = %wname, ticket = %ticket_id, "admission hook rejected worker");
-                        // Best-effort release in case the worker granted the lease right as HTTP timed out.
-                        let release_url =
-                            format!("{}/v1/admit/{}", url.trim_end_matches('/'), ticket_id);
-                        let _ = self
-                            .http
-                            .delete(release_url)
-                            .bearer_auth(admit_tok)
-                            .send()
-                            .await;
-                        if let Some(c) = decision.candidates.iter_mut().find(|c| c.worker == *wname)
-                        {
-                            c.eligible = false;
-                            c.can_run_now = false;
-                            c.reject_reason =
-                                Some("admission hook rejected or timed out".to_string());
-                        }
-                        continue;
+            let mut reason = decision.reason.clone();
+            let chosen_worker = match decision.ranked_workers.first() {
+                Some(top) if !decision.forced_local => top.clone(),
+                _ => {
+                    if !refused_names.is_empty() {
+                        reason =
+                            "all eligible workers rejected by admission hook; falling back to local"
+                                .to_string();
                     }
-                    admitted = true;
+                    req.client_worker.clone()
                 }
-                selected = Some(wname.clone());
-                break;
+            };
+            let local = chosen_worker == req.client_worker;
+            let admission_target = if local {
+                None
+            } else {
+                snapshots
+                    .iter()
+                    .find(|s| s.name == chosen_worker && s.has_admission_hook)
+                    .and_then(|s| Some((s.url.clone()?, s.admit_token.clone()?)))
+            };
+
+            let chosen_cand = decision
+                .candidates
+                .iter()
+                .find(|c| c.worker == chosen_worker);
+            let warm = chosen_cand.map(|c| c.warm).unwrap_or(false);
+            let wait_secs = chosen_cand.map(|c| c.wait_secs).unwrap_or(0.0);
+            let expected_duration_secs = chosen_cand
+                .map(|c| c.duration_secs)
+                .unwrap_or(kind_cfg.default_duration_secs);
+            let ttl = self.config.ticket_ttl_secs as i64;
+            let record = ActiveTicketRecord {
+                ticket_id: ticket_id.clone(),
+                tenant: tenant_cfg.name.clone(),
+                worker: chosen_worker.clone(),
+                local,
+                reason: reason.clone(),
+                worker_url: None,
+                job_token: job_token.clone(),
+                workspace_hash: ws_hash.clone(),
+                label: label.clone(),
+                expected_peak_mb: decision.expected_peak_mb,
+                expected_duration_secs,
+                warm,
+                wait_secs,
+                admitted: admission_target.is_some(),
+                local_admission: None,
+                created_at: now,
+                // A pending reservation outlives the admission call it waits for.
+                expires_at: now
+                    + ttl
+                    + if admission_target.is_some() {
+                        self.config.admission_timeout_secs as i64 + 10
+                    } else {
+                        0
+                    },
+            };
+
+            let Some((admit_base, admit_tok)) = admission_target else {
+                let resp = self
+                    .commit_placement(tenant_cfg, req, &key_hash, record, &decision)
+                    .await;
+                drop(guard);
+                return resp;
+            };
+
+            // Reserve the memory on the chosen worker while its hook is asked, without
+            // holding the placement lock.
+            self.active_tickets
+                .write()
+                .await
+                .insert(ticket_id.clone(), record.clone());
+            drop(guard);
+
+            let admitted = self
+                .admit_remote(
+                    &admit_base,
+                    &admit_tok,
+                    &ticket_id,
+                    decision.expected_peak_mb,
+                    &label,
+                )
+                .await;
+            if admitted {
+                let _guard = self.placement_lock.lock().await;
+                return self
+                    .commit_placement(tenant_cfg, req, &key_hash, record, &decision)
+                    .await;
             }
 
-            if let Some(w) = selected {
-                chosen_worker = w;
-            } else {
-                chosen_worker = req.client_worker.clone();
-                reason = "all eligible workers rejected by admission hook; falling back to local"
-                    .to_string();
+            warn!(worker = %chosen_worker, ticket = %ticket_id, "admission hook rejected worker");
+            self.active_tickets.write().await.remove(&ticket_id);
+            // Best-effort release in case the worker granted the lease right as HTTP timed out.
+            let release_url = format!(
+                "{}/v1/admit/{}",
+                admit_base.trim_end_matches('/'),
+                ticket_id
+            );
+            let _ = self
+                .http
+                .delete(release_url)
+                .bearer_auth(&admit_tok)
+                .send()
+                .await;
+            refused_names.insert(chosen_worker.clone());
+            if let Some(mut cand) = chosen_cand.cloned() {
+                cand.eligible = false;
+                cand.can_run_now = false;
+                cand.reject_reason = Some("admission hook rejected or timed out".to_string());
+                refused.push(cand);
             }
         }
+    }
 
-        let local = chosen_worker == req.client_worker;
-        if local {
+    /// Ask a remote worker's admission hook for a quick turn (`admission_timeout_secs`).
+    async fn admit_remote(
+        &self,
+        base_url: &str,
+        admit_token: &str,
+        ticket_id: &str,
+        memory_mb: u64,
+        label: &str,
+    ) -> bool {
+        let admit_url = format!("{}/v1/admit", base_url.trim_end_matches('/'));
+        let resp = self
+            .http
+            .post(&admit_url)
+            .bearer_auth(admit_token)
+            .json(&AdmitRequest {
+                ticket_id: ticket_id.to_string(),
+                memory_mb,
+                label: label.to_string(),
+                wait_secs: None,
+                hold: false,
+            })
+            .send()
+            .await;
+        match resp {
+            Ok(r) if r.status().is_success() => r
+                .json::<AdmitResponse>()
+                .await
+                .map(|a| a.admitted)
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// Record a placement: the store row, the active ticket with its job token, and the
+    /// response for the client. On a store error the reservation and any lease are undone.
+    async fn commit_placement(
+        &self,
+        tenant_cfg: &TenantConfig,
+        req: &PlacementRequest,
+        key_hash: &str,
+        mut record: ActiveTicketRecord,
+        decision: &PlacementDecision,
+    ) -> Result<PlacementResponse, (StatusCode, String)> {
+        let now = now_epoch();
+        record.expires_at = now + self.config.ticket_ttl_secs as i64;
+        // Clients get the worker's client-side URL; admission used `url`.
+        record.worker_url = if record.local {
+            None
+        } else {
+            self.live_workers
+                .read()
+                .await
+                .get(&(tenant_cfg.name.clone(), record.worker.clone()))
+                .map(|lr| lr.client_url.clone())
+        };
+
+        let stored = self.store.insert_placement(&NewPlacement {
+            id: &record.ticket_id,
+            tenant: &tenant_cfg.name,
+            kind: &req.kind,
+            key_hash,
+            repo: &req.key.repo,
+            tasks: &req.key.tasks,
+            dir: &req.dir,
+            workspace_hash: &record.workspace_hash,
+            client_worker: &req.client_worker,
+            chosen_worker: &record.worker,
+            local: record.local,
+            policy: self.config.policy,
+            reason: &record.reason,
+            warm: record.warm,
+            expected_peak_mb: record.expected_peak_mb,
+            expected_duration_secs: record.expected_duration_secs,
+            candidates: &decision.candidates,
+            created_at: record.created_at,
+        });
+        if let Err(e) = stored {
+            self.active_tickets.write().await.remove(&record.ticket_id);
+            if record.admitted {
+                self.release_worker_admission(&record.tenant, &record.worker, &record.ticket_id)
+                    .await;
+            }
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+        }
+
+        if record.local {
             self.metrics
                 .placements_local
                 .fetch_add(1, Ordering::Relaxed);
@@ -519,99 +691,35 @@ impl CoordinatorState {
                 .fetch_add(1, Ordering::Relaxed);
         }
 
-        let chosen_cand = decision
-            .candidates
-            .iter()
-            .find(|c| c.worker == chosen_worker);
-        let warm = chosen_cand.map(|c| c.warm).unwrap_or(false);
-        let wait_secs = chosen_cand.map(|c| c.wait_secs).unwrap_or(0.0);
-        let expected_duration_secs = chosen_cand
-            .map(|c| c.duration_secs)
-            .unwrap_or(kind_cfg.default_duration_secs);
-        // Clients get the worker's client-side URL; admission above used `url`.
-        let worker_url = if snapshots.iter().any(|s| s.name == chosen_worker) {
-            self.live_workers
-                .read()
-                .await
-                .get(&(tenant_cfg.name.clone(), chosen_worker.clone()))
-                .map(|lr| lr.client_url.clone())
-        } else {
-            None
-        };
-
-        let expires_at = now + self.config.ticket_ttl_secs as i64;
-
-        self.store
-            .insert_placement(&NewPlacement {
-                id: &ticket_id,
-                tenant: &tenant_cfg.name,
-                kind: &req.kind,
-                key_hash: &key_hash,
-                repo: &req.key.repo,
-                tasks: &req.key.tasks,
-                dir: &req.dir,
-                workspace_hash: &ws_hash,
-                client_worker: &req.client_worker,
-                chosen_worker: &chosen_worker,
-                local,
-                policy: self.config.policy,
-                reason: &reason,
-                warm,
-                expected_peak_mb: decision.expected_peak_mb,
-                expected_duration_secs,
-                candidates: &decision.candidates,
-                created_at: now,
-            })
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
         {
             let mut tickets = self.active_tickets.write().await;
             let mut tokens = self.job_tokens.write().await;
-            tokens.insert(job_token.clone(), ticket_id.clone());
-            tickets.insert(
-                ticket_id.clone(),
-                ActiveTicketRecord {
-                    ticket_id: ticket_id.clone(),
-                    tenant: tenant_cfg.name.clone(),
-                    worker: chosen_worker.clone(),
-                    local,
-                    reason: reason.clone(),
-                    worker_url: worker_url.clone(),
-                    job_token: job_token.clone(),
-                    workspace_hash: ws_hash.clone(),
-                    expected_peak_mb: decision.expected_peak_mb,
-                    expected_duration_secs,
-                    warm,
-                    wait_secs,
-                    admitted,
-                    created_at: now,
-                    expires_at,
-                },
-            );
+            tokens.insert(record.job_token.clone(), record.ticket_id.clone());
+            tickets.insert(record.ticket_id.clone(), record.clone());
         }
 
         info!(
-            ticket = %ticket_id,
+            ticket = %record.ticket_id,
             tenant = %tenant_cfg.name,
             kind = %req.kind,
-            worker = %chosen_worker,
-            local,
+            worker = %record.worker,
+            local = record.local,
             policy = self.config.policy.as_str(),
-            reason = %reason,
+            reason = %record.reason,
             "placement created"
         );
 
         Ok(PlacementResponse {
-            worker: chosen_worker,
-            ticket: ticket_id,
-            local,
-            reason,
-            worker_url,
-            job_token: Some(job_token),
-            workspace_hash: ws_hash,
-            expected_peak_mb: decision.expected_peak_mb,
-            warm,
-            wait_secs,
+            worker: record.worker,
+            ticket: record.ticket_id,
+            local: record.local,
+            reason: record.reason,
+            worker_url: record.worker_url,
+            job_token: Some(record.job_token),
+            workspace_hash: record.workspace_hash,
+            expected_peak_mb: record.expected_peak_mb,
+            warm: record.warm,
+            wait_secs: record.wait_secs,
         })
     }
 }
@@ -635,6 +743,7 @@ pub fn build_router(state: Arc<CoordinatorState>) -> Router {
         .route("/v1/placements/{id}", get(get_placement_detail))
         .route("/v1/tickets/{id}", get(get_ticket).delete(finish_ticket))
         .route("/v1/tickets/{id}/renew", post(renew_ticket))
+        .route("/v1/tickets/{id}/admit", post(admit_ticket))
         .route("/v1/workers/heartbeat", post(worker_heartbeat))
         .route("/v1/workers/verify-job-token", post(verify_job_token))
         .route("/v1/status", get(get_status))
@@ -909,8 +1018,18 @@ async fn worker_heartbeat(
         last_seen: now,
     };
     live.insert(key, record);
+    drop(live);
 
-    Ok(Json(serde_json::json!({ "ok": true })))
+    // The worker releases admission leases of tickets missing from this list.
+    let tickets: Vec<String> = state
+        .active_tickets
+        .read()
+        .await
+        .values()
+        .filter(|t| t.tenant == wcfg.tenant && t.worker == wcfg.name)
+        .map(|t| t.ticket_id.clone())
+        .collect();
+    Ok(Json(serde_json::json!({ "ok": true, "tickets": tickets })))
 }
 
 async fn verify_job_token(
@@ -989,11 +1108,7 @@ async fn create_placement(
         verify_dir_ownership(dir_path, uid).map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
     }
 
-    let _guard = state.placement_lock.lock().await;
-    let now = now_epoch();
-    state.reap_expired_tickets(now).await;
-
-    let resp = state.place_one(&tenant_cfg, &req, now).await?;
+    let resp = state.place_one(&tenant_cfg, &req).await?;
     Ok(Json(resp))
 }
 
@@ -1064,10 +1179,6 @@ async fn create_batch_placement(
         verify_dir_ownership(dir_path, uid).map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
     }
 
-    let _guard = state.placement_lock.lock().await;
-    let now = now_epoch();
-    state.reap_expired_tickets(now).await;
-
     // Order shards by historical EWMA duration descending (Longest Processing Time first).
     let mut order: Vec<(usize, f64)> = req
         .shards
@@ -1102,7 +1213,7 @@ async fn create_batch_placement(
             dir_size_bytes: req.dir_size_bytes,
             where_override: req.where_override.clone(),
         };
-        let placement = state.place_one(&tenant_cfg, &single_req, now).await?;
+        let placement = state.place_one(&tenant_cfg, &single_req).await?;
         placements_by_idx[idx] = Some(BatchShardPlacement {
             shard_id: shard.shard_id.clone(),
             placement,
@@ -1170,6 +1281,254 @@ async fn renew_ticket(
         ticket: id,
         expires_at: t.expires_at,
     }))
+}
+
+/// Take a job's memory turn on the worker it was placed on. For a local placement that
+/// is the client's own worker: its admission hook gets the job's expected peak and may
+/// wait up to `wait_secs` (cut to `admission_max_wait_secs`) for room, and the lease is
+/// held until the ticket ends. The first request starts that wait in the background and
+/// every request (the client asks again while the answer is `waiting`) answers within
+/// `answer_within_secs` and renews the ticket, so no HTTP request stays open for the
+/// whole wait. The placement lock is not involved. The outcome is recorded on the
+/// placement; the client runs the job whatever it is.
+async fn admit_ticket(
+    State(state): State<Arc<CoordinatorState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<TicketAdmitRequest>>,
+) -> Result<Json<TicketAdmitResponse>, StatusCode> {
+    let Some(tenant_cfg) = state.authenticate_tenant(&headers).await else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let max_wait = state.config.admission_max_wait_secs;
+    let wait_secs = req.wait_secs.unwrap_or(max_wait).min(max_wait);
+    let answer_within = Duration::from_secs(req.answer_within_secs.unwrap_or(20).clamp(1, 60));
+
+    let now = now_epoch();
+    state.reap_expired_tickets(now).await;
+    let worker = {
+        let tickets = state.active_tickets.read().await;
+        match tickets.get(&id) {
+            Some(t) if t.tenant == tenant_cfg.name => t.worker.clone(),
+            _ => return Err(StatusCode::NOT_FOUND),
+        }
+    };
+    let target = {
+        let live = state.live_workers.read().await;
+        live.get(&(tenant_cfg.name.clone(), worker.clone()))
+            .map(|w| (w.url.clone(), w.admit_token.clone(), w.has_admission_hook))
+    };
+
+    enum Next {
+        /// An answer known at once; `true` when it is a local job's, to record.
+        Answer(AdmissionAnswer, bool),
+        Wait(Arc<LocalAdmission>),
+    }
+    let next = {
+        let mut tickets = state.active_tickets.write().await;
+        let Some(t) = tickets.get_mut(&id).filter(|t| t.tenant == tenant_cfg.name) else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        t.expires_at = now + state.config.ticket_ttl_secs as i64;
+        if let Some(pending) = &t.local_admission {
+            Next::Wait(Arc::clone(pending))
+        } else if !t.local {
+            // A remote placement took its turn when it was placed.
+            let outcome = if t.admitted {
+                AdmissionOutcome::Admitted
+            } else {
+                AdmissionOutcome::NoHook
+            };
+            Next::Answer(AdmissionAnswer::new(outcome, None, 0.0), false)
+        } else {
+            match target {
+                None => Next::Answer(
+                    AdmissionAnswer::new(
+                        AdmissionOutcome::Unavailable,
+                        Some(format!("no live worker named {worker:?}")),
+                        0.0,
+                    ),
+                    true,
+                ),
+                Some((_, _, false)) => Next::Answer(
+                    AdmissionAnswer::new(AdmissionOutcome::NoHook, None, 0.0),
+                    true,
+                ),
+                Some((_, None, true)) => Next::Answer(
+                    AdmissionAnswer::new(
+                        AdmissionOutcome::Unavailable,
+                        Some("the worker sent no admission token".to_string()),
+                        0.0,
+                    ),
+                    true,
+                ),
+                Some((url, Some(admit_token), true)) => {
+                    // From here a lease may exist, so ending the ticket releases it (or
+                    // withdraws the request while the hook still waits).
+                    t.admitted = true;
+                    let pending = LocalAdmission::start(
+                        Arc::clone(&state),
+                        AdmissionCall {
+                            ticket_id: id.clone(),
+                            tenant: tenant_cfg.name.clone(),
+                            worker: worker.clone(),
+                            url,
+                            admit_token,
+                            memory_mb: t.expected_peak_mb,
+                            label: t.label.clone(),
+                            wait_secs,
+                        },
+                    );
+                    t.local_admission = Some(Arc::clone(&pending));
+                    Next::Wait(pending)
+                }
+            }
+        }
+    };
+
+    let answer = match next {
+        Next::Answer(answer, record) => {
+            if record {
+                state.record_admission(&id, &tenant_cfg.name, answer.outcome, 0.0);
+            }
+            answer
+        }
+        Next::Wait(pending) => pending.answer_within(answer_within).await,
+    };
+    Ok(Json(TicketAdmitResponse {
+        worker,
+        outcome: answer.outcome,
+        reason: answer.reason,
+        waited_secs: answer.waited_secs,
+    }))
+}
+
+/// How an admission request ended, or `Waiting` while it goes on.
+#[derive(Debug, Clone)]
+struct AdmissionAnswer {
+    outcome: AdmissionOutcome,
+    reason: Option<String>,
+    waited_secs: f64,
+}
+
+impl AdmissionAnswer {
+    fn new(outcome: AdmissionOutcome, reason: Option<String>, waited_secs: f64) -> Self {
+        Self {
+            outcome,
+            reason,
+            waited_secs,
+        }
+    }
+}
+
+/// One local job's wait for its turn on its own worker's admission hook.
+struct AdmissionCall {
+    ticket_id: String,
+    tenant: String,
+    worker: String,
+    url: String,
+    admit_token: String,
+    memory_mb: u64,
+    label: String,
+    wait_secs: u64,
+}
+
+/// A local job's admission in progress, shared by the requests that ask about it.
+#[derive(Debug)]
+struct LocalAdmission {
+    started: Instant,
+    result: tokio::sync::watch::Receiver<Option<AdmissionAnswer>>,
+}
+
+impl LocalAdmission {
+    /// Ask the worker in the background; the answer lands in `result`.
+    fn start(state: Arc<CoordinatorState>, call: AdmissionCall) -> Arc<Self> {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let started = Instant::now();
+        tokio::spawn(async move {
+            let answer = call_worker_admission(&state, &call).await;
+            info!(
+                ticket = %call.ticket_id,
+                tenant = %call.tenant,
+                worker = %call.worker,
+                memory_mb = call.memory_mb,
+                outcome = answer.outcome.as_str(),
+                waited_secs = answer.waited_secs.round() as u64,
+                "local admission"
+            );
+            state.record_admission(
+                &call.ticket_id,
+                &call.tenant,
+                answer.outcome,
+                answer.waited_secs,
+            );
+            let _ = tx.send(Some(answer));
+        });
+        Arc::new(Self {
+            started,
+            result: rx,
+        })
+    }
+
+    /// The outcome, or `Waiting` if it does not come within `within`.
+    async fn answer_within(&self, within: Duration) -> AdmissionAnswer {
+        let mut rx = self.result.clone();
+        match tokio::time::timeout(within, rx.wait_for(|a| a.is_some())).await {
+            Ok(Ok(answer)) => answer.clone().expect("checked by wait_for"),
+            _ => AdmissionAnswer::new(
+                AdmissionOutcome::Waiting,
+                None,
+                self.started.elapsed().as_secs_f64(),
+            ),
+        }
+    }
+}
+
+async fn call_worker_admission(state: &CoordinatorState, call: &AdmissionCall) -> AdmissionAnswer {
+    let started = Instant::now();
+    let resp = state
+        .http
+        .post(format!("{}/v1/admit", call.url.trim_end_matches('/')))
+        .bearer_auth(&call.admit_token)
+        .timeout(Duration::from_secs(
+            call.wait_secs + state.config.admission_timeout_secs + 15,
+        ))
+        .json(&AdmitRequest {
+            ticket_id: call.ticket_id.clone(),
+            memory_mb: call.memory_mb,
+            label: call.label.clone(),
+            wait_secs: Some(call.wait_secs),
+            hold: true,
+        })
+        .send()
+        .await;
+    let (outcome, reason) = match resp {
+        Ok(r) if r.status().is_success() => match r.json::<AdmitResponse>().await {
+            Ok(a) => {
+                let outcome = a.outcome.unwrap_or(if a.admitted {
+                    AdmissionOutcome::Admitted
+                } else {
+                    AdmissionOutcome::Rejected
+                });
+                (outcome, a.reason)
+            }
+            Err(e) => (
+                AdmissionOutcome::Unavailable,
+                Some(format!("unreadable admission answer: {e}")),
+            ),
+        },
+        Ok(r) => (
+            AdmissionOutcome::Unavailable,
+            Some(format!("worker answered {}", r.status())),
+        ),
+        Err(e) if e.is_timeout() => (AdmissionOutcome::TimedOut, None),
+        Err(e) => (
+            AdmissionOutcome::Unavailable,
+            Some(format!("worker unreachable: {e}")),
+        ),
+    };
+    AdmissionAnswer::new(outcome, reason, started.elapsed().as_secs_f64())
 }
 
 fn self_or_state(state: &Arc<CoordinatorState>) -> &CoordinatorState {
@@ -1665,6 +2024,7 @@ mod tests {
                         Json(AdmitResponse {
                             admitted: true,
                             reason: None,
+                            outcome: None,
                         })
                     }
                 }),
@@ -1812,6 +2172,258 @@ mod tests {
                 .unwrap();
             assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         }
+    }
+
+    /// Calls a stand-in worker admission endpoint received.
+    #[derive(Default)]
+    struct FakeAdmission {
+        admits: std::sync::Mutex<Vec<AdmitRequest>>,
+        releases: std::sync::Mutex<Vec<String>>,
+        reject: std::sync::atomic::AtomicBool,
+    }
+
+    /// A stand-in worker admission endpoint that answers after `delay`.
+    async fn spawn_fake_admission(delay: Duration) -> (String, Arc<FakeAdmission>) {
+        let fake = Arc::new(FakeAdmission::default());
+        let for_admit = Arc::clone(&fake);
+        let for_release = Arc::clone(&fake);
+        let app = Router::new()
+            .route(
+                "/v1/admit",
+                post(move |Json(req): Json<AdmitRequest>| {
+                    let fake = Arc::clone(&for_admit);
+                    async move {
+                        fake.admits.lock().unwrap().push(req);
+                        tokio::time::sleep(delay).await;
+                        let reject = fake.reject.load(Ordering::SeqCst);
+                        Json(AdmitResponse {
+                            admitted: !reject,
+                            reason: reject.then(|| "admission hook rejected".to_string()),
+                            outcome: Some(if reject {
+                                AdmissionOutcome::Rejected
+                            } else {
+                                AdmissionOutcome::Admitted
+                            }),
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/v1/admit/{ticket}",
+                delete(move |AxumPath(ticket): AxumPath<String>| {
+                    let fake = Arc::clone(&for_release);
+                    async move {
+                        fake.releases.lock().unwrap().push(ticket);
+                        Json(serde_json::json!({"ok": true}))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (format!("http://{addr}"), fake)
+    }
+
+    #[tokio::test]
+    async fn local_jobs_wait_for_their_turn_without_holding_placements() {
+        // alice-box asks its hook slowly; laptop is the client's own worker.
+        let (slow_url, slow) = spawn_fake_admission(Duration::from_millis(2000)).await;
+        let (laptop_url, laptop) = spawn_fake_admission(Duration::from_millis(1500)).await;
+        let mut cfg = test_config();
+        cfg.workers[0].url = Some(slow_url.clone());
+        let mut laptop_cfg = cfg.workers[0].clone();
+        laptop_cfg.name = "laptop".to_string();
+        laptop_cfg.token_hash = hash_token("w-laptop");
+        laptop_cfg.url = Some(laptop_url.clone());
+        cfg.workers.push(laptop_cfg);
+        let state = CoordinatorState::new(cfg, Store::open_in_memory().unwrap()).unwrap();
+        let (addr, _h) = start_server_with_state(Arc::clone(&state), "127.0.0.1:0")
+            .await
+            .unwrap();
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        for (name, token) in [("alice-box", "w-alice"), ("laptop", "w-laptop")] {
+            let mut hb = test_heartbeat(name, "alice", "http://127.0.0.1:1");
+            hb.has_admission_hook = true;
+            hb.admit_token = Some("admit-secret".to_string());
+            let r = http
+                .post(format!("{base}/v1/workers/heartbeat"))
+                .bearer_auth(token)
+                .json(&hb)
+                .send()
+                .await
+                .unwrap();
+            assert!(r.status().is_success());
+        }
+
+        // A remote placement waits two seconds on alice-box's hook...
+        let remote = {
+            let http = http.clone();
+            let base = base.clone();
+            tokio::spawn(async move {
+                let mut req = test_placement_request("laptop");
+                req.where_override = Some("alice-box".to_string());
+                http.post(format!("{base}/v1/placements"))
+                    .bearer_auth("alice-secret")
+                    .json(&req)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<PlacementResponse>()
+                    .await
+                    .unwrap()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // ...while a local placement goes through at once: the lock is not held.
+        let started = Instant::now();
+        let mut req = test_placement_request("laptop");
+        req.where_override = Some("local".to_string());
+        let local: PlacementResponse = http
+            .post(format!("{base}/v1/placements"))
+            .bearer_auth("alice-secret")
+            .json(&req)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(local.local);
+        assert!(
+            started.elapsed() < Duration::from_millis(1000),
+            "local placement waited {:?} behind a remote admission",
+            started.elapsed()
+        );
+        assert!(!remote.is_finished());
+        // Placing it asked no hook; the job takes its turn through the ticket.
+        assert!(laptop.admits.lock().unwrap().is_empty());
+
+        // The turn: the first answer comes before the hook does, so it is `waiting`.
+        let admit = |wait: u64| {
+            http.post(format!("{base}/v1/tickets/{}/admit", local.ticket))
+                .bearer_auth("alice-secret")
+                .json(&TicketAdmitRequest {
+                    wait_secs: Some(wait),
+                    answer_within_secs: Some(1),
+                })
+                .send()
+        };
+        let first: TicketAdmitResponse = admit(30).await.unwrap().json().await.unwrap();
+        assert_eq!(first.outcome, AdmissionOutcome::Waiting);
+        assert_eq!(first.worker, "laptop");
+        let second: TicketAdmitResponse = admit(30).await.unwrap().json().await.unwrap();
+        assert_eq!(second.outcome, AdmissionOutcome::Admitted);
+        {
+            let admits = laptop.admits.lock().unwrap();
+            assert_eq!(admits.len(), 1, "asking again must not ask the hook again");
+            assert_eq!(admits[0].ticket_id, local.ticket);
+            assert_eq!(admits[0].wait_secs, Some(30));
+            assert!(admits[0].hold);
+            assert_eq!(admits[0].memory_mb, local.expected_peak_mb);
+            assert_eq!(admits[0].label, "default:demo");
+        }
+        let rec = state
+            .store
+            .get_placement("alice", &local.ticket)
+            .unwrap()
+            .unwrap();
+        assert!(
+            rec.admission.as_deref().unwrap().starts_with("admitted"),
+            "{:?}",
+            rec.admission
+        );
+
+        // The remote placement finished on alice-box with the short check.
+        let remote = remote.await.unwrap();
+        assert_eq!(remote.worker, "alice-box");
+        {
+            let admits = slow.admits.lock().unwrap();
+            assert_eq!(admits.len(), 1);
+            assert_eq!(admits[0].wait_secs, None);
+            assert!(!admits[0].hold);
+        }
+        // A remote ticket's turn was taken when it was placed.
+        let r: TicketAdmitResponse = http
+            .post(format!("{base}/v1/tickets/{}/admit", remote.ticket))
+            .bearer_auth("alice-secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r.outcome, AdmissionOutcome::Admitted);
+
+        // The heartbeat answer lists the worker's tickets, so it can drop stale leases.
+        let mut hb = test_heartbeat("laptop", "alice", "http://127.0.0.1:1");
+        hb.has_admission_hook = true;
+        hb.admit_token = Some("admit-secret".to_string());
+        let ack: serde_json::Value = http
+            .post(format!("{base}/v1/workers/heartbeat"))
+            .bearer_auth("w-laptop")
+            .json(&hb)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ack["tickets"], serde_json::json!([local.ticket.clone()]));
+
+        // Ending the ticket gives the lease back.
+        let r = http
+            .delete(format!("{base}/v1/tickets/{}", local.ticket))
+            .bearer_auth("alice-secret")
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+        assert_eq!(*laptop.releases.lock().unwrap(), vec![local.ticket.clone()]);
+
+        // A refusal is recorded and answered; the client runs the job anyway.
+        laptop.reject.store(true, Ordering::SeqCst);
+        let refused: PlacementResponse = http
+            .post(format!("{base}/v1/placements"))
+            .bearer_auth("alice-secret")
+            .json(&req)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let answer: TicketAdmitResponse = http
+            .post(format!("{base}/v1/tickets/{}/admit", refused.ticket))
+            .bearer_auth("alice-secret")
+            .json(&TicketAdmitRequest {
+                wait_secs: Some(5),
+                answer_within_secs: Some(5),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(answer.outcome, AdmissionOutcome::Rejected);
+        let rec = state
+            .store
+            .get_placement("alice", &refused.ticket)
+            .unwrap()
+            .unwrap();
+        assert!(rec.admission.as_deref().unwrap().starts_with("rejected"));
+
+        // Another tenant's key cannot see or admit the ticket.
+        let r = http
+            .post(format!("{base}/v1/tickets/{}/admit", refused.ticket))
+            .bearer_auth("bob-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

@@ -60,13 +60,16 @@ pub struct NewPlacement<'a> {
 
 /// Columns added to `placements` after its first release, with their SQL type. Databases
 /// created earlier get them through `ALTER TABLE` when the store opens.
-const PLACEMENT_ADDED_COLUMNS: &[(&str, &str)] = &[("oom_killed", "INTEGER NOT NULL DEFAULT 0")];
+const PLACEMENT_ADDED_COLUMNS: &[(&str, &str)] = &[
+    ("oom_killed", "INTEGER NOT NULL DEFAULT 0"),
+    ("admission", "TEXT"),
+];
 
 /// Columns read into a [`PlacementRecord`], in the order `placement_from_row` expects.
 const PLACEMENT_COLUMNS: &str = "id, tenant, kind, repo, tasks_json, dir, client_worker, \
      chosen_worker, local, policy, reason, warm, expected_peak_mb, expected_duration_secs, \
      candidates_json, status, created_at, finished_at, exit_code, actual_seconds, \
-     actual_peak_mb, actual_upload_seconds, oom_killed";
+     actual_peak_mb, actual_upload_seconds, oom_killed, admission";
 
 fn placement_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlacementRecord> {
     let tasks_json: String = row.get(4)?;
@@ -100,6 +103,7 @@ fn placement_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlacementReco
         actual_peak_mb: row.get::<_, Option<i64>>(20)?.map(|v| v.max(0) as u64),
         actual_upload_seconds: row.get(21)?,
         oom_killed: row.get::<_, i64>(22)? != 0,
+        admission: row.get(23)?,
     })
 }
 
@@ -612,6 +616,16 @@ impl Store {
         Ok(true)
     }
 
+    /// Record how the placement's admission turn went (`admitted after 12s`, `rejected`).
+    pub fn set_placement_admission(&self, id: &str, tenant: &str, admission: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE placements SET admission = ?1 WHERE id = ?2 AND tenant = ?3",
+            params![admission, id, tenant],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn mark_placement_status(&self, id: &str, status: &str, finished_at: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -1022,7 +1036,20 @@ mod tests {
         let store = Store::open(&path).unwrap();
         let rec = store.get_placement("alice", "old1").unwrap().unwrap();
         assert!(!rec.oom_killed);
+        assert_eq!(rec.admission, None);
         assert_eq!(rec.actual_peak_mb, Some(50));
+        assert!(
+            store
+                .set_placement_admission("old1", "alice", "admitted after 3s")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .set_placement_admission("old1", "bob", "rejected")
+                .unwrap()
+        );
+        let rec = store.get_placement("alice", "old1").unwrap().unwrap();
+        assert_eq!(rec.admission.as_deref(), Some("admitted after 3s"));
         // Opening again is a no-op.
         drop(store);
         Store::open(&path).unwrap();
