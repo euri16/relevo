@@ -87,9 +87,13 @@ pub struct TicketFinishRequest {
     pub peak_mb: u64,
     #[serde(default)]
     pub upload_seconds: Option<f64>,
-    /// The worker killed the job at its memory cap; `peak_mb` is at least that cap.
+    /// The kernel OOM-killed the job on its worker, whatever limit ran out.
     #[serde(default)]
     pub oom_killed: bool,
+    /// The kill came from the job's own memory cap; `peak_mb` is then at least that cap,
+    /// and the coordinator raises the learned peak to it.
+    #[serde(default)]
+    pub cap_killed: bool,
 }
 
 /// Response for `POST /v1/tickets/<id>/renew`.
@@ -338,9 +342,13 @@ pub enum JobStreamEvent {
         code: i32,
         seconds: f64,
         peak_mb: u64,
-        /// The kernel killed the job at its memory cap (`memory_cap_mb`).
+        /// The kernel OOM-killed the job, whatever limit ran out.
         #[serde(default)]
         oom_killed: bool,
+        /// The kill came from the job's own cap (`memory_cap_mb`), not from a limit
+        /// above it or the machine running out of memory.
+        #[serde(default)]
+        cap_killed: bool,
         /// The job's `memory.max` in MB, when the worker capped it.
         #[serde(default)]
         memory_cap_mb: Option<u64>,
@@ -395,9 +403,12 @@ pub struct PlacementRecord {
     pub actual_seconds: Option<f64>,
     pub actual_peak_mb: Option<u64>,
     pub actual_upload_seconds: Option<f64>,
-    /// The job was killed at its memory cap on the worker.
+    /// The kernel OOM-killed the job on its worker.
     #[serde(default)]
     pub oom_killed: bool,
+    /// It was killed at its own memory cap.
+    #[serde(default)]
+    pub cap_killed: bool,
     /// How the job's admission turn went (`admitted after 12s`, `rejected`, `no_hook`...).
     #[serde(default)]
     pub admission: Option<String>,

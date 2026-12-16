@@ -698,17 +698,35 @@ pub struct WorkerConfig {
     #[serde(default)]
     pub job_env: HashMap<String, String>,
     /// Run each job in its own memory-capped cgroup when the worker's cgroup is
-    /// delegated (systemd `Delegate=yes`). Without delegation this does nothing.
-    #[serde(default = "default_true")]
+    /// delegated (systemd `Delegate=yes`). Off by default; without delegation it does
+    /// nothing. The cap guards against accidents, not against the job, which runs as
+    /// the worker's user.
+    #[serde(default)]
     pub job_cgroups: bool,
-    /// A job's `memory.max` is its reserved peak times `1 + job_memory_margin`.
+    /// A job's `memory.max` is its reserved peak times `1 + job_memory_margin`, and never
+    /// below its kind's floor (`job_memory_floor_mb`).
     #[serde(default = "default_job_memory_margin")]
     pub job_memory_margin: f64,
+    /// The lowest cap in MB per job kind. A kind not listed uses its built-in floor
+    /// (Gradle: 8000), then the `default` entry, then 1024.
+    #[serde(default)]
+    pub job_memory_floor_mb: HashMap<String, u64>,
 }
 
 fn default_job_memory_margin() -> f64 {
-    0.25
+    0.5
 }
+
+/// The built-in cap floor of a job kind, in MB, when `job_memory_floor_mb` does not set it.
+fn builtin_job_memory_floor_mb(kind: &str) -> Option<u64> {
+    match kind {
+        "gradle" => Some(8000),
+        _ => None,
+    }
+}
+
+/// The cap floor of a kind that neither `job_memory_floor_mb` nor the built-in floors set.
+const DEFAULT_JOB_MEMORY_FLOOR_MB: u64 = 1024;
 
 fn default_worker_bind() -> String {
     "127.0.0.1:7421".to_string()
@@ -769,13 +787,24 @@ impl Default for WorkerConfig {
             tls_key: None,
             tls_ca_cert: None,
             job_env: HashMap::new(),
-            job_cgroups: true,
+            job_cgroups: false,
             job_memory_margin: default_job_memory_margin(),
+            job_memory_floor_mb: HashMap::new(),
         }
     }
 }
 
 impl WorkerConfig {
+    /// The lowest memory cap of a job of `kind`, in MB.
+    pub fn job_memory_floor_mb(&self, kind: &str) -> u64 {
+        self.job_memory_floor_mb
+            .get(kind)
+            .copied()
+            .or_else(|| builtin_job_memory_floor_mb(kind))
+            .or_else(|| self.job_memory_floor_mb.get("default").copied())
+            .unwrap_or(DEFAULT_JOB_MEMORY_FLOOR_MB)
+    }
+
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let mut cfg = match path {
             Some(p) => {
@@ -897,6 +926,17 @@ impl WorkerConfig {
             && parsed >= 0.0
         {
             self.job_memory_margin = parsed;
+        }
+        if let Ok(v) = std::env::var("RELEVO_JOB_MEMORY_FLOOR_MB") {
+            // `kind=mb` pairs separated by commas, such as `gradle=8000,default=2048`.
+            for pair in v.split(',') {
+                if let Some((kind, mb)) = pair.split_once('=')
+                    && let Ok(mb) = mb.trim().parse::<u64>()
+                    && !kind.trim().is_empty()
+                {
+                    self.job_memory_floor_mb.insert(kind.trim().to_string(), mb);
+                }
+            }
         }
         if let Ok(v) = std::env::var("RELEVO_TLS_CERT")
             && !v.is_empty()
@@ -1183,8 +1223,12 @@ mod tests {
         let worker = WorkerConfig::load(Some(&root.join("worker.toml"))).unwrap();
         assert_eq!(worker.name, "builder-1");
         assert_eq!(worker.tenant, "dev");
-        assert!(worker.job_cgroups);
-        assert!((worker.job_memory_margin - 0.25).abs() < 1e-9);
+        assert!(!worker.job_cgroups);
+        assert!((worker.job_memory_margin - 0.5).abs() < 1e-9);
+        assert_eq!(worker.job_memory_floor_mb("gradle"), 8000);
+        assert_eq!(worker.job_memory_floor_mb("lint"), 3000);
+        assert_eq!(worker.job_memory_floor_mb("cargo"), 2048);
+        assert_eq!(WorkerConfig::default().job_memory_floor_mb("cargo"), 1024);
         assert_eq!(
             worker.effective_memory_sources(),
             vec![MemorySourceSpec::Simple(MemorySource::Machine)]

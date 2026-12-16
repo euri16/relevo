@@ -63,13 +63,14 @@ pub struct NewPlacement<'a> {
 const PLACEMENT_ADDED_COLUMNS: &[(&str, &str)] = &[
     ("oom_killed", "INTEGER NOT NULL DEFAULT 0"),
     ("admission", "TEXT"),
+    ("cap_killed", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// Columns read into a [`PlacementRecord`], in the order `placement_from_row` expects.
 const PLACEMENT_COLUMNS: &str = "id, tenant, kind, repo, tasks_json, dir, client_worker, \
      chosen_worker, local, policy, reason, warm, expected_peak_mb, expected_duration_secs, \
      candidates_json, status, created_at, finished_at, exit_code, actual_seconds, \
-     actual_peak_mb, actual_upload_seconds, oom_killed, admission";
+     actual_peak_mb, actual_upload_seconds, oom_killed, admission, cap_killed";
 
 fn placement_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlacementRecord> {
     let tasks_json: String = row.get(4)?;
@@ -104,6 +105,7 @@ fn placement_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlacementReco
         actual_upload_seconds: row.get(21)?,
         oom_killed: row.get::<_, i64>(22)? != 0,
         admission: row.get(23)?,
+        cap_killed: row.get::<_, i64>(24)? != 0,
     })
 }
 
@@ -575,14 +577,16 @@ impl Store {
         Ok(true)
     }
 
-    /// Record that a finished placement was killed at its memory cap, and make sure the
-    /// learned peak for its key is at least `peak_mb` (the cap), so the next placement
-    /// reserves more instead of hitting the same cap.
+    /// Record that a finished placement was OOM-killed. When the kill came from its own
+    /// memory cap (`at_cap`), also make sure the learned peak for its key is at least
+    /// `peak_mb` (the cap), so the next placement reserves more instead of hitting the
+    /// same cap. A kill from any other limit leaves the learned peak alone.
     pub fn record_oom_kill(
         &self,
         id: &str,
         tenant: &str,
         peak_mb: u64,
+        at_cap: bool,
         finished_at: i64,
     ) -> Result<bool> {
         let mut conn = self.conn.lock().unwrap();
@@ -598,10 +602,11 @@ impl Store {
             return Ok(false);
         };
         tx.execute(
-            "UPDATE placements SET oom_killed = 1 WHERE id = ?1 AND tenant = ?2",
-            params![id, tenant],
+            "UPDATE placements SET oom_killed = 1, cap_killed = MAX(cap_killed, ?3)
+             WHERE id = ?1 AND tenant = ?2",
+            params![id, tenant, at_cap as i64],
         )?;
-        if peak_mb > 0 {
+        if at_cap && peak_mb > 0 {
             tx.execute(
                 "INSERT INTO peak_stats
                     (tenant, kind, key_hash, ewma_peak_mb, samples, updated_at)
@@ -977,7 +982,7 @@ mod tests {
     }
 
     #[test]
-    fn oom_kill_raises_learned_peak_to_at_least_the_cap() {
+    fn cap_kill_raises_learned_peak_to_at_least_the_cap() {
         let store = Store::open_in_memory().unwrap();
         let key = JobKey {
             repo: "demo".to_string(),
@@ -994,13 +999,17 @@ mod tests {
         store
             .finish_placement("t2", "alice", 137, 12.0, 1250, None, 0.3, 1020)
             .unwrap();
-        assert!(store.record_oom_kill("t2", "alice", 1250, 1020).unwrap());
+        assert!(
+            store
+                .record_oom_kill("t2", "alice", 1250, true, 1020)
+                .unwrap()
+        );
         let hist = store
             .load_history("alice", "gradle", &key_hash, "ws1")
             .unwrap();
         assert!(hist.ewma_peak_mb.unwrap() >= 1250.0);
         let rec = store.get_placement("alice", "t2").unwrap().unwrap();
-        assert!(rec.oom_killed);
+        assert!(rec.oom_killed && rec.cap_killed);
         assert!(
             !store
                 .get_placement("alice", "t1")
@@ -1010,12 +1019,41 @@ mod tests {
         );
 
         // A lower OOM report never lowers the learned peak, and other tenants cannot mark it.
-        assert!(store.record_oom_kill("t2", "alice", 100, 1030).unwrap());
+        assert!(
+            store
+                .record_oom_kill("t2", "alice", 100, true, 1030)
+                .unwrap()
+        );
         let hist = store
             .load_history("alice", "gradle", &key_hash, "ws1")
             .unwrap();
         assert!(hist.ewma_peak_mb.unwrap() >= 1250.0);
-        assert!(!store.record_oom_kill("t2", "bob", 5000, 1030).unwrap());
+        assert!(
+            !store
+                .record_oom_kill("t2", "bob", 5000, true, 1030)
+                .unwrap()
+        );
+
+        // A kill from a limit other than the job's cap is recorded but teaches no peak.
+        let before = store
+            .load_history("alice", "gradle", &key_hash, "ws1")
+            .unwrap()
+            .ewma_peak_mb
+            .unwrap();
+        insert_test_placement(&store, "t3", &key_hash, &key.tasks);
+        assert!(
+            store
+                .record_oom_kill("t3", "alice", 99_000, false, 1040)
+                .unwrap()
+        );
+        let rec = store.get_placement("alice", "t3").unwrap().unwrap();
+        assert!(rec.oom_killed && !rec.cap_killed);
+        let after = store
+            .load_history("alice", "gradle", &key_hash, "ws1")
+            .unwrap()
+            .ewma_peak_mb
+            .unwrap();
+        assert!((after - before).abs() < 1e-9);
     }
 
     #[test]
@@ -1045,7 +1083,7 @@ mod tests {
         }
         let store = Store::open(&path).unwrap();
         let rec = store.get_placement("alice", "old1").unwrap().unwrap();
-        assert!(!rec.oom_killed);
+        assert!(!rec.oom_killed && !rec.cap_killed);
         assert_eq!(rec.admission, None);
         assert_eq!(rec.actual_peak_mb, Some(50));
         assert!(

@@ -38,10 +38,14 @@ min_free_gb = 5
 # Enable automatic per-job Remote Build Cache credentials for Gradle jobs
 enable_build_cache = false
 
-# Per-job memory caps, active only when the worker's cgroup is delegated (systemd Delegate=yes).
-# Each job's memory.max is its reserved peak times (1 + job_memory_margin).
-job_cgroups = true
-job_memory_margin = 0.25
+# Per-job memory caps, off by default and active only when the worker's cgroup is delegated
+# (systemd Delegate=yes). They guard against accidents, not against the job, which runs as
+# this worker's user. Each job's memory.max is its reserved peak times (1 + job_memory_margin),
+# never below its kind's floor in MB (Gradle 8000 unless set here; kinds not listed use
+# `default`, or 1024).
+# job_cgroups = true
+job_memory_margin = 0.5
+job_memory_floor_mb = { default = 2048, lint = 3000 }
 
 # Optional native TLS (rustls)
 # tls_cert = "/etc/relevo/worker.pem"

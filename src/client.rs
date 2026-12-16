@@ -83,6 +83,7 @@ struct JobExit {
     seconds: f64,
     peak_mb: u64,
     oom_killed: bool,
+    cap_killed: bool,
     memory_cap_mb: Option<u64>,
 }
 
@@ -94,6 +95,7 @@ impl JobExit {
             seconds: 0.0,
             peak_mb: 0,
             oom_killed: false,
+            cap_killed: false,
             memory_cap_mb: None,
         }
     }
@@ -105,21 +107,35 @@ impl JobExit {
             peak_mb: self.peak_mb,
             upload_seconds,
             oom_killed: self.oom_killed,
+            cap_killed: self.cap_killed,
         }
     }
 
-    /// The line printed when the worker killed the job at its memory cap.
+    /// The line printed when the kernel OOM-killed the job on its worker. A job killed at
+    /// its own cap runs again locally (see `rerun_after_cap_kill`).
     fn oom_note(&self) -> Option<String> {
-        if !self.oom_killed {
-            return None;
-        }
         let cap = self
             .memory_cap_mb
             .map(|mb| format!(" of {mb} MB"))
             .unwrap_or_default();
-        Some(format!(
-            "[relevo] the worker killed the job at its memory cap{cap}; relevo will reserve more memory for it next time"
-        ))
+        if self.cap_killed {
+            Some(format!(
+                "[relevo] the worker killed the job at its memory cap{cap}; running it again locally, and relevo will reserve more memory for it next time"
+            ))
+        } else if self.oom_killed {
+            Some(
+                "[relevo] the job was OOM-killed on the worker by a memory limit above its own cap or by the machine running out of memory"
+                    .to_string(),
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Whether the job should run again on this machine: it was killed at its own cap,
+    /// so the worker could not give it the memory it needs this time.
+    fn rerun_after_cap_kill(&self) -> bool {
+        self.cap_killed && self.code != 0
     }
 }
 
@@ -514,6 +530,7 @@ async fn run_with_fallback_turn(
                     peak_mb,
                     upload_seconds: Some(0.0),
                     oom_killed: false,
+                    cap_killed: false,
                 },
             )
             .await;
@@ -926,6 +943,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 peak_mb,
                 upload_seconds: Some(0.0),
                 oom_killed: false,
+                cap_killed: false,
             },
         )
         .await;
@@ -1288,6 +1306,40 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
     }
 
     let exit = exit_info.unwrap_or(JobExit::interrupted(1));
+    if exit.rerun_after_cap_kill() {
+        // Never lose a build: the worker could not give the job the memory it needed, so
+        // it runs again here, with its memory turn, and its outputs are made locally.
+        renewer.abort();
+        let _ = finish_ticket(
+            &http,
+            cfg,
+            &placement.ticket,
+            exit.finish_request(upload_seconds),
+        )
+        .await;
+        let reason = format!(
+            "killed at its memory cap on {}; ran again locally",
+            placement.worker
+        );
+        let (code, ticket) = run_local_fallback(
+            &http,
+            cfg,
+            &job_req,
+            &abs_dir,
+            &opts.command,
+            log_path.as_deref(),
+            suppress_raw_stdio,
+            announce,
+        )
+        .await?;
+        return Ok(finish_output(
+            cfg.client_worker.clone(),
+            true,
+            ticket,
+            reason,
+            code,
+        ));
+    }
     let mut code = exit.code;
     let mut reason = placement.reason.clone();
     if !fetch_globs.is_empty()
@@ -1305,7 +1357,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         let failure = fetch_failure(&placement.worker, exit.code, &err);
         warn!(error = %format!("{err:#}"), command_exit = exit.code, "output fetch failed");
         if let Some(lp) = &log_path {
-            append_log_line(lp, &format!("[relevo] error: {failure}"));
+            append_log_bytes(lp, format!("[relevo] error: {failure}\n").as_bytes());
         }
         if !suppress_raw_stdio {
             eprintln!("[relevo] error: {failure}");
@@ -1348,13 +1400,6 @@ fn fetch_failed_code(command_exit: i32) -> i32 {
         command_exit
     } else {
         exit_code::FETCH_FAILED
-    }
-}
-
-/// Append a line to a recorded run's log, so `relevo logs` shows it.
-fn append_log_line(log_path: &Path, line: &str) {
-    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(log_path) {
-        let _ = writeln!(f, "{line}");
     }
 }
 
@@ -1521,6 +1566,7 @@ fn handle_stream_event(
             seconds,
             peak_mb,
             oom_killed,
+            cap_killed,
             memory_cap_mb,
         } => {
             *last_seq = seq;
@@ -1529,6 +1575,7 @@ fn handle_stream_event(
                 seconds,
                 peak_mb,
                 oom_killed,
+                cap_killed,
                 memory_cap_mb,
             };
             if let Some(note) = exit.oom_note() {
@@ -2183,6 +2230,7 @@ async fn execute_one_shard(
                 peak_mb,
                 upload_seconds: Some(0.0),
                 oom_killed: false,
+                cap_killed: false,
             },
         )
         .await;
@@ -2307,6 +2355,7 @@ async fn execute_one_shard(
                         seconds,
                         peak_mb,
                         oom_killed,
+                        cap_killed,
                         memory_cap_mb,
                         ..
                     } => {
@@ -2315,6 +2364,7 @@ async fn execute_one_shard(
                             seconds,
                             peak_mb,
                             oom_killed,
+                            cap_killed,
                             memory_cap_mb,
                         };
                         if let Some(note) = exit.oom_note() {
@@ -2329,6 +2379,19 @@ async fn execute_one_shard(
     }
 
     let exit = exit_info.unwrap_or(JobExit::interrupted(1));
+    if exit.rerun_after_cap_kill() {
+        renewer.abort();
+        let _ = finish_ticket(
+            &http,
+            &cfg,
+            &placement.ticket,
+            exit.finish_request(upload_secs),
+        )
+        .await;
+        let run = run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env);
+        let (code, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
+        return Ok((plan.shard_id, cfg.client_worker, code));
+    }
     let mut code = exit.code;
     // Fetch test results without deleting sibling shards' or local files.
     if !fetch_globs.is_empty()
@@ -2717,6 +2780,7 @@ pub async fn ticket_finish_once(
             peak_mb,
             upload_seconds: Some(0.0),
             oom_killed: false,
+            cap_killed: false,
         })
         .send()
         .await

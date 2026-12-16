@@ -961,10 +961,15 @@ async fn start_job(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    // With a delegated cgroup, the job gets its own capped leaf. The child moves itself
-    // in before `exec`, so nothing it starts escapes the cap.
+    // With a delegated cgroup, the job gets its own capped leaf, which the child enters
+    // before `exec`. The cap guards against accidents only: the job runs as this user and
+    // could raise it or leave the leaf.
     let job_cgroup: Option<DelegatedJobCgroup> = state.job_cgroup_root.as_ref().and_then(|root| {
-        let cap = job_memory_cap_mb(tok.expected_peak_mb, state.config.job_memory_margin);
+        let cap = job_memory_cap_mb(
+            tok.expected_peak_mb,
+            state.config.job_memory_margin,
+            state.config.job_memory_floor_mb(&req.kind),
+        );
         root.create_job(&job_id, cap)
             .map_err(|err| warn!(error = %err, job_id = %job_id, "cannot create job cgroup"))
             .ok()
@@ -1091,12 +1096,18 @@ async fn start_job(
         let sampled_peak = run_handle.peak_mb.load(Ordering::Relaxed);
         let mut peak_mb = cgroup_peak.max(sampled_peak).max(final_daemon_mb);
         let memory_cap_mb = job_cgroup.as_ref().and_then(|cg| cg.cap_mb());
-        let oom_killed = job_cgroup.as_ref().is_some_and(|cg| cg.oom_killed());
-        if oom_killed && let Some(cap) = memory_cap_mb {
-            // The job needed more than the cap; report at least the cap so the coordinator
-            // reserves more next time.
+        let oom = job_cgroup
+            .as_ref()
+            .map(|cg| cg.oom_events())
+            .unwrap_or_default();
+        let cap_killed = oom.cap_killed && memory_cap_mb.is_some();
+        if cap_killed && let Some(cap) = memory_cap_mb {
+            // The job needed more than its cap; report at least the cap so the coordinator
+            // reserves more next time. A kill from any other limit says nothing about the
+            // job's own need, so it leaves the peak as measured.
             peak_mb = peak_mb.max(cap);
         }
+        let oom_killed = oom.oom_killed;
         // Moves a daemon the job started out of the capped leaf and removes the leaf.
         drop(job_cgroup);
         drop(measure_cgroup);
@@ -1120,6 +1131,7 @@ async fn start_job(
                 seconds,
                 peak_mb,
                 oom_killed,
+                cap_killed,
                 memory_cap_mb,
             })
             .await;
@@ -1139,6 +1151,7 @@ async fn start_job(
             seconds,
             peak_mb,
             oom_killed,
+            cap_killed,
             "job finished"
         );
 
@@ -1667,8 +1680,10 @@ mod tests {
 
     /// Needs a delegated cgroup v2 subtree with the memory controller, so it is ignored by
     /// default. Run it alone, in its own process, for example:
-    /// `systemd-run --user --scope -p Delegate=yes target/debug/deps/relevo-<hash>
+    /// `systemd-run --user --scope -p Delegate=yes -p MemoryMax=1G -p OOMPolicy=continue
+    ///   target/debug/deps/relevo-<hash>
     ///   --ignored --exact worker::tests::delegated_job_cgroup_caps_memory_and_reports_oom`
+    /// The scope's `MemoryMax` must stay well below 1.5 GB for the last check.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "needs a delegated cgroup (systemd-run --user --scope -p Delegate=yes)"]
     async fn delegated_job_cgroup_caps_memory_and_reports_oom() {
@@ -1708,6 +1723,8 @@ mod tests {
             token: "worker-tok".to_string(),
             bind: "127.0.0.1:0".to_string(),
             data_dir: tmp.path().join("wdata"),
+            job_cgroups: true,
+            job_memory_floor_mb: HashMap::from([("default".to_string(), 0)]),
             ..Default::default()
         })
         .await
@@ -1730,19 +1747,20 @@ mod tests {
                         code,
                         peak_mb,
                         oom_killed,
+                        cap_killed,
                         memory_cap_mb,
                         ..
-                    } => Some((*code, *peak_mb, *oom_killed, *memory_cap_mb)),
+                    } => Some((*code, *peak_mb, *cap_killed, *memory_cap_mb, *oom_killed)),
                     _ => None,
                 })
                 .expect("no exit event")
         };
 
-        // A small job runs under a 125 MB cap (100 MB reserved, 25% margin) and its leaf
-        // is gone afterwards.
+        // A small job runs under a 150 MB cap (100 MB reserved, 50% margin, no floor) and
+        // its leaf is gone afterwards.
         let (_, events) = run_remote_job(&http, &coord, &worker, "small", "echo ok").await;
-        let (code, _, oom, cap) = exit_of(&events);
-        assert_eq!((code, oom, cap), (0, false, Some(125)));
+        let (code, _, at_cap, cap, oom) = exit_of(&events);
+        assert_eq!((code, at_cap, cap, oom), (0, false, Some(150), false));
         let job_id = events
             .iter()
             .find_map(|e| match e {
@@ -1761,13 +1779,16 @@ mod tests {
             "head -c 400000000 /dev/zero | tail > /dev/null",
         )
         .await;
-        let (code, peak, oom, cap) = exit_of(&events);
-        assert!(oom, "expected an OOM kill, got code={code} peak={peak}");
+        let (code, peak, at_cap, cap, oom) = exit_of(&events);
+        assert!(
+            at_cap && oom,
+            "expected a kill at the cap, got code={code} peak={peak}"
+        );
         assert_ne!(code, 0);
-        assert_eq!(cap, Some(125));
-        assert!(peak >= 125, "peak {peak}");
+        assert_eq!(cap, Some(150));
+        assert!(peak >= 150, "peak {peak}");
 
-        // Finishing the ticket with the OOM flag makes the next placement reserve more.
+        // Finishing the ticket as killed at its cap makes the next placement reserve more.
         let r = http
             .delete(format!("{coord}/v1/tickets/{}", place.ticket))
             .bearer_auth("tenant-tok")
@@ -1777,6 +1798,7 @@ mod tests {
                 peak_mb: peak,
                 upload_seconds: None,
                 oom_killed: true,
+                cap_killed: true,
             })
             .send()
             .await
@@ -1784,9 +1806,29 @@ mod tests {
         assert!(r.status().is_success());
         let (next, _) = run_remote_job(&http, &coord, &worker, "hog", "true").await;
         assert!(
-            next.expected_peak_mb > 125,
-            "next reservation {} should exceed the old cap",
+            next.expected_peak_mb >= 150,
+            "next reservation {} should be at least the old cap",
             next.expected_peak_mb
+        );
+
+        // The cap guards against accidents only: a job can lift its own limits. When it
+        // then outgrows the limit above it (this scope's MemoryMax), the kill is an OOM
+        // kill but not a kill at its cap.
+        let (_, events) = run_remote_job(
+            &http,
+            &coord,
+            &worker,
+            "escape",
+            "cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); \
+             echo max > $cg/memory.high && echo max > $cg/memory.max && \
+             head -c 1500000000 /dev/zero | tail > /dev/null",
+        )
+        .await;
+        let (code, peak, at_cap, _, oom) = exit_of(&events);
+        assert_ne!(code, 0);
+        assert!(
+            oom && !at_cap,
+            "expected an OOM kill from the scope's limit, got code={code} peak={peak} at_cap={at_cap}"
         );
     }
 

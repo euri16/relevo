@@ -1682,10 +1682,10 @@ async fn finish_ticket(
             if !found && removed.is_none() {
                 return Err(StatusCode::NOT_FOUND);
             }
-            if req.oom_killed && (found || removed.is_some()) {
+            if (req.oom_killed || req.cap_killed) && (found || removed.is_some()) {
                 state
                     .store
-                    .record_oom_kill(&id, &tenant_cfg.name, req.peak_mb, now)
+                    .record_oom_kill(&id, &tenant_cfg.name, req.peak_mb, req.cap_killed, now)
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             }
             info!(
@@ -1695,6 +1695,7 @@ async fn finish_ticket(
                 seconds = req.seconds,
                 peak_mb = req.peak_mb,
                 oom_killed = req.oom_killed,
+                cap_killed = req.cap_killed,
                 "ticket finished"
             );
         }
@@ -2671,6 +2672,7 @@ mod tests {
             peak_mb: 10,
             upload_seconds: None,
             oom_killed: false,
+            cap_killed: false,
         };
         state.active_tickets.write().await.remove(&id);
         let r = http

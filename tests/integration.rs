@@ -8,7 +8,9 @@ use relevo::config::{
     CoordinatorConfig, CoordinatorWorkerConfig, PlacementPolicy, TenantConfig, WorkerConfig,
 };
 use relevo::coordinator::{CoordinatorState, start_server_with_state};
-use relevo::protocol::{PlacementsHistoryResponse, StatusResponse};
+use relevo::protocol::{
+    JobStreamEvent, ManifestResponse, PlacementsHistoryResponse, StatusResponse,
+};
 use relevo::security::hash_token;
 use relevo::store::Store;
 use relevo::worker;
@@ -765,7 +767,12 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
     let mut far = coord_cfg.workers[0].clone();
     far.name = "far".to_string();
     far.token_hash = hash_token("w-far");
-    coord_cfg.workers.push(far);
+    coord_cfg.workers.push(far.clone());
+    // A remote worker that kills every job at its memory cap.
+    let mut tight = far;
+    tight.name = "tight".to_string();
+    tight.token_hash = hash_token("w-tight");
+    coord_cfg.workers.push(tight);
     let c_state = CoordinatorState::new(coord_cfg, Store::open_in_memory().unwrap()).unwrap();
     let (c_addr, _) = start_server_with_state(c_state, "127.0.0.1:0")
         .await
@@ -803,6 +810,55 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
         .send_heartbeat("http://127.0.0.1:9")
         .await
         .unwrap();
+    // "tight" answers like a worker whose job was killed at its cap. A real worker sends
+    // its heartbeats with the fake one's address.
+    let fake = axum::Router::new()
+        .route(
+            "/v1/workspaces/{hash}/manifest",
+            axum::routing::post(|| async {
+                axum::Json(ManifestResponse {
+                    needed: Vec::new(),
+                    deleted: 0,
+                })
+            }),
+        )
+        .route(
+            "/v1/jobs",
+            axum::routing::post(|| async {
+                [
+                    JobStreamEvent::Started {
+                        job_id: "capped".to_string(),
+                    },
+                    JobStreamEvent::Exit {
+                        seq: 1,
+                        code: 137,
+                        seconds: 1.0,
+                        peak_mb: 8000,
+                        oom_killed: true,
+                        cap_killed: true,
+                        memory_cap_mb: Some(8000),
+                    },
+                ]
+                .iter()
+                .map(|e| serde_json::to_string(e).unwrap() + "\n")
+                .collect::<String>()
+            }),
+        );
+    let fake_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_url = format!("http://{}", fake_listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(fake_listener, fake).await });
+    let tight_cfg = WorkerConfig {
+        name: "tight".to_string(),
+        tenant: "team".to_string(),
+        coordinator_url: coord_url.clone(),
+        token: "w-tight".to_string(),
+        bind: "127.0.0.1:0".to_string(),
+        advertise_url: Some(fake_url.clone()),
+        data_dir: tmp.path().join("w-tight"),
+        ..Default::default()
+    };
+    let (_, tight_state, _) = worker::start_server(tight_cfg).await.unwrap();
+    tight_state.send_heartbeat(&fake_url).await.unwrap();
 
     let workdir = tmp.path().join("proj");
     fs::create_dir_all(&workdir).unwrap();
@@ -957,6 +1013,44 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
             .count(),
         3
     );
+
+    // A job killed at its memory cap runs again here, once, with its turn, and the
+    // coordinator records the kill on the remote placement.
+    let out = client(&[
+        "run",
+        "--dir",
+        workdir.to_str().unwrap(),
+        "--where",
+        "tight",
+        "--",
+        "sh",
+        "-c",
+        &probe,
+    ])
+    .output()
+    .await
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stderr={stderr}");
+    assert!(
+        stderr.contains("killed the job at its memory cap of 8000 MB; running it again locally"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("[relevo] memory turn on box after"),
+        "{stderr}"
+    );
+    assert_eq!(stdout.trim(), "4", "the rerun must run after its turn");
+    let out = client(&["status", "--json"]).output().await.unwrap();
+    let status: StatusResponse = serde_json::from_slice(&out.stdout).unwrap();
+    let capped = status
+        .recent_placements
+        .iter()
+        .find(|p| p.chosen_worker == "tight")
+        .expect("the remote placement");
+    assert!(capped.cap_killed && capped.oom_killed);
+    assert_eq!(capped.exit_code, Some(137));
 }
 
 /// Peak resident memory of a running process in KiB (`VmHWM`, Linux).

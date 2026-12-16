@@ -414,8 +414,10 @@ pub fn format_explain_text(p: &PlacementRecord) -> String {
         p.actual_peak_mb
             .map(|m| m.to_string())
             .unwrap_or_else(|| "-".to_string()),
-        if p.oom_killed {
+        if p.cap_killed {
             " (killed at its memory cap)"
+        } else if p.oom_killed {
+            " (OOM-killed by a memory limit above its cap or the machine running out)"
         } else {
             ""
         }

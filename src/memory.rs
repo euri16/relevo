@@ -682,28 +682,51 @@ fn read_cgroup_pids(dir: &Path) -> Vec<u32> {
 }
 
 /// Memory cap for a job that reserved `reserved_mb`: the reservation plus `margin`
-/// (a fraction, such as 0.25). `None` when nothing was reserved.
-pub fn job_memory_cap_mb(reserved_mb: u64, margin: f64) -> Option<u64> {
+/// (a fraction, such as 0.5), and at least `floor_mb`. `None` when nothing was reserved,
+/// since a job with no expected peak has nothing to size a cap from.
+pub fn job_memory_cap_mb(reserved_mb: u64, margin: f64, floor_mb: u64) -> Option<u64> {
     if reserved_mb == 0 {
         return None;
     }
     let margin = if margin.is_finite() {
         margin.max(0.0)
     } else {
-        0.25
+        0.5
     };
-    Some(((reserved_mb as f64) * (1.0 + margin)).ceil() as u64)
+    let cap = ((reserved_mb as f64) * (1.0 + margin)).ceil() as u64;
+    Some(cap.max(floor_mb))
 }
 
-/// Whether `memory.events` records an OOM kill (`oom_kill` or `oom_group_kill` above 0).
-pub fn memory_events_record_oom_kill(raw: &str) -> bool {
-    raw.lines().any(|line| {
+/// How the kernel's OOM handling touched a job's cgroup, from its `memory.events`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JobOomEvents {
+    /// Something in the job was OOM-killed, whatever limit ran out.
+    pub oom_killed: bool,
+    /// The kill came from the job's own cap: its cgroup hit `memory.max` (`max` above
+    /// 0) and something in it was OOM-killed. A kill from an ancestor's limit or from
+    /// the machine running out of memory does not count the job's `max` event.
+    pub cap_killed: bool,
+}
+
+/// Read a job cgroup's `memory.events` (`max`, `oom_kill`, `oom_group_kill` counters).
+pub fn parse_job_oom_events(raw: &str) -> JobOomEvents {
+    let mut max = 0u64;
+    let mut killed = 0u64;
+    for line in raw.lines() {
         let mut parts = line.split_whitespace();
-        matches!(
-            (parts.next(), parts.next().and_then(|v| v.parse::<u64>().ok())),
-            (Some("oom_kill" | "oom_group_kill"), Some(n)) if n > 0
-        )
-    })
+        let (Some(name), Some(Ok(n))) = (parts.next(), parts.next().map(str::parse::<u64>)) else {
+            continue;
+        };
+        match name {
+            "max" => max = n,
+            "oom_kill" | "oom_group_kill" => killed += n,
+            _ => {}
+        }
+    }
+    JobOomEvents {
+        oom_killed: killed > 0,
+        cap_killed: killed > 0 && max > 0,
+    }
 }
 
 /// Per-process result of setting up per-job cgroups; set up at most once because the
@@ -883,11 +906,12 @@ impl DelegatedJobCgroup {
         read_cgroup_file_mb(&self.path, "memory.peak")
     }
 
-    /// Whether the kernel OOM-killed anything in this job's cgroup.
-    pub fn oom_killed(&self) -> bool {
+    /// Whether the kernel OOM-killed anything in this job's cgroup, and whether at the
+    /// job's own cap.
+    pub fn oom_events(&self) -> JobOomEvents {
         fs::read_to_string(self.path.join("memory.events"))
-            .map(|raw| memory_events_record_oom_kill(&raw))
-            .unwrap_or(false)
+            .map(|raw| parse_job_oom_events(&raw))
+            .unwrap_or_default()
     }
 }
 
@@ -978,22 +1002,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn job_cap_adds_the_margin_and_memory_events_report_oom_kills() {
-        assert_eq!(job_memory_cap_mb(0, 0.25), None);
-        assert_eq!(job_memory_cap_mb(7000, 0.25), Some(8750));
-        assert_eq!(job_memory_cap_mb(1001, 0.1), Some(1102));
-        assert_eq!(job_memory_cap_mb(1000, -1.0), Some(1000));
-        assert_eq!(job_memory_cap_mb(1000, f64::NAN), Some(1250));
+    fn job_cap_adds_the_margin_over_a_floor_and_only_own_max_counts_as_a_cap_kill() {
+        assert_eq!(job_memory_cap_mb(0, 0.5, 8000), None);
+        assert_eq!(job_memory_cap_mb(7000, 0.5, 8000), Some(10500));
+        assert_eq!(job_memory_cap_mb(3000, 0.5, 8000), Some(8000));
+        assert_eq!(job_memory_cap_mb(1001, 0.1, 0), Some(1102));
+        assert_eq!(job_memory_cap_mb(1000, -1.0, 0), Some(1000));
+        assert_eq!(job_memory_cap_mb(1000, f64::NAN, 0), Some(1500));
 
-        assert!(!memory_events_record_oom_kill(
-            "low 0\nhigh 12\nmax 3\noom 0\noom_kill 0\noom_group_kill 0\n"
-        ));
-        assert!(memory_events_record_oom_kill(
-            "low 0\nhigh 12\nmax 3\noom 1\noom_kill 2\noom_group_kill 0\n"
-        ));
-        assert!(memory_events_record_oom_kill(
-            "oom_kill 0\noom_group_kill 1\n"
-        ));
+        let none = JobOomEvents::default();
+        assert_eq!(
+            parse_job_oom_events("low 0\nhigh 12\nmax 3\noom 0\noom_kill 0\noom_group_kill 0\n"),
+            none
+        );
+        // Killed at its own cap.
+        assert_eq!(
+            parse_job_oom_events("low 0\nhigh 12\nmax 3\noom 1\noom_kill 2\noom_group_kill 0\n"),
+            JobOomEvents {
+                oom_killed: true,
+                cap_killed: true
+            }
+        );
+        // Killed by an ancestor's limit or the machine running out: no `max` of its own.
+        assert_eq!(
+            parse_job_oom_events("max 0\noom 0\noom_kill 1\noom_group_kill 1\n"),
+            JobOomEvents {
+                oom_killed: true,
+                cap_killed: false
+            }
+        );
     }
 
     /// A plain directory standing in for a delegated cgroup: checks which files the layout
@@ -1047,8 +1084,8 @@ mod tests {
         // A daemon left in the leaf moves to `daemons` when the job ends.
         fs::write(leaf.join("cgroup.procs"), "777\n").unwrap();
         fs::write(own.join("daemons/cgroup.procs"), "").unwrap();
-        fs::write(leaf.join("memory.events"), "oom_kill 1\n").unwrap();
-        assert!(job.oom_killed());
+        fs::write(leaf.join("memory.events"), "max 2\noom_kill 1\n").unwrap();
+        assert!(job.oom_events().cap_killed);
         drop(job);
         assert_eq!(
             fs::read_to_string(own.join("daemons/cgroup.procs")).unwrap(),
