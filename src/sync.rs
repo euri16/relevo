@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use crate::protocol::{FetchManifestResponse, ManifestEntry, ManifestResponse};
 use crate::security::validate_relative_path;
 
+mod git;
 mod write;
+
+pub use git::{GitSource, GitWorkspace, is_git_path};
 
 /// The symlinks a client may follow when it syncs a workspace: links it owns that, once
 /// resolved, point inside one of the allowed roots at something it also owns. Workers
@@ -128,13 +131,20 @@ fn owned_by(_meta: &fs::Metadata, _uid: u32) -> bool {
 }
 
 /// A walker over `root` that follows exactly the symlinks `links` allows (none without
-/// a policy).
-fn walker_for(root: &Path, links: Option<&LinkPolicy>) -> WalkBuilder {
+/// a policy), and with `skip_git` leaves out the `.git` at the top of `root`.
+fn walker_for(root: &Path, links: Option<&LinkPolicy>, skip_git: bool) -> WalkBuilder {
     let mut walker = WalkBuilder::new(root);
     let links = links.filter(|p| !p.is_empty()).cloned();
     walker.follow_links(links.is_some());
-    if let Some(policy) = links {
-        walker.filter_entry(move |e| !e.path_is_symlink() || policy.allows(e.path()));
+    if links.is_some() || skip_git {
+        walker.filter_entry(move |e| {
+            if skip_git && e.depth() == 1 && e.file_name() == git::DOT_GIT {
+                return false;
+            }
+            links
+                .as_ref()
+                .is_none_or(|policy| !e.path_is_symlink() || policy.allows(e.path()))
+        });
     }
     walker
 }
@@ -193,6 +203,9 @@ fn file_mode_and_mtime(meta: &fs::Metadata) -> (u32, i64) {
 
 /// Scan `root` for syncable files, applying `excludes` and optional `.gitignore` filtering.
 /// Temporary files of writes are never listed, and stale ones are removed on the way.
+/// The `.git` at the top of `root` is never read as it is: the files listed under `.git/`
+/// are those of the self-contained repository [`GitWorkspace`] builds from it (none when
+/// it has no usable one), filtered by `excludes` too.
 /// Returns `(entries, total_bytes)`.
 pub fn build_manifest(
     root: &Path,
@@ -212,7 +225,7 @@ pub fn build_manifest_with(
 ) -> Result<(Vec<ManifestEntry>, u64)> {
     let exclude_set = build_globset(excludes)?;
 
-    let mut walker = walker_for(root, links);
+    let mut walker = walker_for(root, links, true);
     walker
         .hidden(false)
         .git_ignore(respect_gitignore)
@@ -257,8 +270,49 @@ pub fn build_manifest_with(
         });
     }
 
+    if let Some(git) = GitWorkspace::resolve(root) {
+        for (rel, source) in git.iter() {
+            if exclude_set.is_match(rel) {
+                continue;
+            }
+            // An object a concurrent `git gc` removed is left out, not a failed scan.
+            let Some(entry) = git_manifest_entry(rel, source) else {
+                continue;
+            };
+            total_bytes = total_bytes.saturating_add(entry.size);
+            entries.push(entry);
+        }
+    }
+
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok((entries, total_bytes))
+}
+
+/// The manifest entry of one file of the carried `.git`.
+fn git_manifest_entry(rel: &str, source: &GitSource) -> Option<ManifestEntry> {
+    let (size, mtime, mode, blake3) = match source {
+        GitSource::File(path) => {
+            let meta = fs::symlink_metadata(path).ok()?;
+            if !meta.file_type().is_file() {
+                return None;
+            }
+            let (mode, mtime) = file_mode_and_mtime(&meta);
+            (meta.len(), mtime, mode, hash_file_blake3(path).ok()?)
+        }
+        GitSource::Bytes(bytes) => (
+            bytes.len() as u64,
+            0,
+            0o644,
+            blake3::hash(bytes).to_hex().to_string(),
+        ),
+    };
+    Some(ManifestEntry {
+        path: rel.to_string(),
+        size,
+        mtime,
+        mode,
+        blake3,
+    })
 }
 
 /// Metadata of a walked entry that syncs as a regular file: a regular file, or a symlink
@@ -459,15 +513,29 @@ pub fn diff_workspace_manifest(
 /// written to any `Write` sink (enabling constant-memory streaming downloads). A path that
 /// crosses a symlink below `root` is left out.
 pub fn pack_zstd_tar_writer<W: Write>(root: &Path, paths: &[String], writer: W) -> Result<()> {
-    pack_zstd_tar_writer_with(root, paths, writer, None)
+    pack_paths(root, paths, writer, None, None)
 }
 
-/// [`pack_zstd_tar_writer`] that reads through the symlinks `links` allows.
+/// The client's upload: [`pack_zstd_tar_writer`] that reads through the symlinks `links`
+/// allows and takes every path under `.git/` from the workspace's [`GitWorkspace`], never
+/// from the files there, so the original config, hooks or anything else the manifest did
+/// not list cannot leave even when a worker asks for it.
 pub fn pack_zstd_tar_writer_with<W: Write>(
     root: &Path,
     paths: &[String],
     writer: W,
     links: Option<&LinkPolicy>,
+) -> Result<()> {
+    let git = GitWorkspace::resolve(root).unwrap_or_default();
+    pack_paths(root, paths, writer, links, Some(&git))
+}
+
+fn pack_paths<W: Write>(
+    root: &Path,
+    paths: &[String],
+    writer: W,
+    links: Option<&LinkPolicy>,
+    git: Option<&GitWorkspace>,
 ) -> Result<()> {
     let mut encoder =
         zstd::stream::Encoder::new(writer, 3).context("failed to initialize zstd encoder")?;
@@ -476,6 +544,17 @@ pub fn pack_zstd_tar_writer_with<W: Write>(
         tar_builder.follow_symlinks(false);
         for rel_str in paths {
             let rel = validate_relative_path(rel_str)?;
+            // Checked on the normalized path, so `./.git/config` is caught too.
+            let normalized = to_posix_rel(&rel);
+            if let Some(git) = git
+                && is_git_path(&normalized)
+            {
+                let source = git
+                    .get(&normalized)
+                    .with_context(|| format!("{rel_str} is not part of the workspace's git"))?;
+                append_git_file(&mut tar_builder, &rel, source)?;
+                continue;
+            }
             if is_part_file(&rel) || !crosses_only_allowed_links(links, root, &rel) {
                 continue;
             }
@@ -488,15 +567,7 @@ pub fn pack_zstd_tar_writer_with<W: Write>(
             let mut f =
                 File::open(&full).with_context(|| format!("failed to open {}", full.display()))?;
             let (mode, mtime) = file_mode_and_mtime(&meta);
-            let mut header = tar::Header::new_gnu();
-            header.set_size(meta.len());
-            header.set_mode(mode);
-            header.set_mtime(mtime.max(0) as u64);
-            header.set_entry_type(tar::EntryType::Regular);
-            header.set_cksum();
-            tar_builder
-                .append_data(&mut header, &rel, &mut f)
-                .with_context(|| format!("failed to append {} to tar", rel.display()))?;
+            append_regular(&mut tar_builder, &rel, &mut f, meta.len(), mode, mtime)?;
         }
         tar_builder
             .finish()
@@ -504,6 +575,55 @@ pub fn pack_zstd_tar_writer_with<W: Write>(
     }
     encoder.finish().context("failed to finish zstd stream")?;
     Ok(())
+}
+
+fn append_regular<W: Write>(
+    tar_builder: &mut tar::Builder<W>,
+    rel: &Path,
+    data: &mut impl Read,
+    size: u64,
+    mode: u32,
+    mtime: i64,
+) -> Result<()> {
+    let mut header = tar::Header::new_gnu();
+    header.set_size(size);
+    header.set_mode(mode);
+    header.set_mtime(mtime.max(0) as u64);
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_cksum();
+    tar_builder
+        .append_data(&mut header, rel, data)
+        .with_context(|| format!("failed to append {} to tar", rel.display()))
+}
+
+/// Append one file of the carried `.git` at `rel`; a file of the repository is read
+/// without following symlinks.
+fn append_git_file<W: Write>(
+    tar_builder: &mut tar::Builder<W>,
+    rel: &Path,
+    source: &GitSource,
+) -> Result<()> {
+    match source {
+        GitSource::File(path) => {
+            let meta = fs::symlink_metadata(path)
+                .with_context(|| format!("failed to stat {}", path.display()))?;
+            if !meta.file_type().is_file() {
+                anyhow::bail!("{} is not a regular file", path.display());
+            }
+            let mut f =
+                File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+            let (mode, mtime) = file_mode_and_mtime(&meta);
+            append_regular(tar_builder, rel, &mut f, meta.len(), mode, mtime)
+        }
+        GitSource::Bytes(bytes) => append_regular(
+            tar_builder,
+            rel,
+            &mut bytes.as_slice(),
+            bytes.len() as u64,
+            0o644,
+            0,
+        ),
+    }
 }
 
 /// Pack a selected list of relative paths under `root` into a zstd-compressed tar buffer.
@@ -756,7 +876,7 @@ pub fn build_fetch_manifest_with(
     }
     let set = build_globset(globs)?;
 
-    let mut walker = walker_for(root, links);
+    let mut walker = walker_for(root, links, false);
     walker
         .hidden(false)
         .git_ignore(false)
@@ -1336,5 +1456,109 @@ mod tests {
         let diff = diff_fetch_manifest(&w_files, &l_files);
         assert_eq!(diff.needed, vec!["app/build/outputs/apk/app.apk"]);
         assert_eq!(diff.deleted, vec!["app/build/outputs/apk/stale.apk"]);
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn a_worktree_carries_a_self_contained_git_and_never_its_original_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        fs::create_dir_all(&main).unwrap();
+        git(&main, &["init", "-q", "-b", "main"]);
+        fs::write(main.join("a.txt"), "a").unwrap();
+        git(&main, &["add", "a.txt"]);
+        git(&main, &["commit", "-q", "-m", "a"]);
+        git(
+            &main,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://u:secret@example.com/r.git",
+            ],
+        );
+        fs::write(main.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+        let wt = tmp.path().join("wt");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                wt.to_str().unwrap(),
+            ],
+        );
+        git(&main, &["pack-refs", "--all"]);
+
+        let (manifest, _) = build_manifest(&wt, &[], true).unwrap();
+        let paths: Vec<&str> = manifest.iter().map(|e| e.path.as_str()).collect();
+        for expected in [
+            ".git/HEAD",
+            ".git/config",
+            ".git/index",
+            ".git/packed-refs",
+            ".git/refs/.relevo-keep",
+            ".git/objects/.relevo-keep",
+            "a.txt",
+        ] {
+            assert!(
+                paths.contains(&expected),
+                "{expected} missing from {paths:?}"
+            );
+        }
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.starts_with(".git/objects/") && !p.ends_with(".relevo-keep"))
+        );
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.contains("hooks") || p.contains("worktrees"))
+        );
+
+        // The upload takes `.git/` from the carried repository only: the config is the
+        // minimal one, and a path the manifest never listed is refused.
+        let archive = |paths: &[&str]| {
+            let mut out = Vec::new();
+            let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+            pack_zstd_tar_writer_with(&wt, &paths, &mut out, None).map(|_| out)
+        };
+        let dest = tempfile::tempdir().unwrap();
+        unpack_zstd_tar(dest.path(), &archive(&[".git/config"]).unwrap()).unwrap();
+        let config = fs::read_to_string(dest.path().join(".git/config")).unwrap();
+        assert!(
+            !config.contains("secret") && !config.contains("origin"),
+            "{config}"
+        );
+        assert!(archive(&[".git/hooks/pre-commit"]).is_err());
+        assert!(archive(&[".git/worktrees/wt/HEAD"]).is_err());
+        // Spellings of the original config a worker could ask for are refused too.
+        assert!(archive(&["./.git/config"]).is_ok());
+        let dest = tempfile::tempdir().unwrap();
+        unpack_zstd_tar(dest.path(), &archive(&["./.git/config"]).unwrap()).unwrap();
+        let config = fs::read_to_string(dest.path().join(".git/config")).unwrap();
+        assert!(!config.contains("secret"), "{config}");
+        assert!(archive(&[".GIT/config"]).is_err());
     }
 }

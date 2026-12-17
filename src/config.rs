@@ -120,10 +120,9 @@ impl Default for KindConfig {
 
 pub fn default_generic_excludes() -> Vec<String> {
     vec![
-        // .git/config can hold credentials in remote URLs; builds that read
-        // HEAD or refs do not need it.
-        ".git/config".to_string(),
-        ".git/objects/**".to_string(),
+        // The client carries its own self-contained `.git` (see `sync::GitWorkspace`),
+        // which never holds these; excluding them also keeps what a build writes there
+        // on a worker.
         ".git/logs/**".to_string(),
         ".git/hooks/**".to_string(),
         ".git/lfs/**".to_string(),
@@ -152,8 +151,6 @@ pub fn default_gradle_kind() -> KindConfig {
             "**/.gradle/**".to_string(),
             ".idea/**".to_string(),
             "local.properties".to_string(),
-            ".git/config".to_string(),
-            ".git/objects/**".to_string(),
             ".git/logs/**".to_string(),
             ".git/hooks/**".to_string(),
             ".git/lfs/**".to_string(),
@@ -1246,14 +1243,25 @@ pub fn hostname_or_default() -> String {
 mod tests {
     use super::*;
 
+    /// The original `.git/config` stays home because the client carries a `.git` of its own
+    /// (`sync::GitWorkspace`, tested there); the defaults must leave that one whole.
     #[test]
-    fn default_excludes_keep_git_config_home() {
-        assert!(default_generic_excludes().contains(&".git/config".to_string()));
-        assert!(
-            default_gradle_kind()
-                .excludes
-                .contains(&".git/config".to_string())
-        );
+    fn default_excludes_leave_the_carried_git_whole() {
+        for excludes in [default_generic_excludes(), default_gradle_kind().excludes] {
+            let set = crate::sync::build_globset(&excludes).unwrap();
+            for path in [
+                ".git/HEAD",
+                ".git/config",
+                ".git/index",
+                ".git/packed-refs",
+                ".git/refs/heads/main",
+                ".git/objects/pack/pack-1234.pack",
+                ".git/objects/ab/cdef",
+            ] {
+                assert!(!set.is_match(path), "{path} is excluded");
+            }
+            assert!(set.is_match(".git/hooks/pre-commit"));
+        }
     }
 
     #[test]

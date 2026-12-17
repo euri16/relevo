@@ -1931,3 +1931,215 @@ fn place_is_not_delayed_by_sandboxed_turn_records_when_the_coordinator_hangs() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// Run git in `dir` for the test's repositories, with no user or system config.
+fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn commit_file(dir: &std::path::Path, name: &str) {
+    fs::write(dir.join(name), name).unwrap();
+    git(dir, &["add", name]);
+    git(dir, &["commit", "-q", "-m", &format!("add {name}")]);
+}
+
+/// A remote job can ask git about its checkout: the client carries a complete,
+/// self-contained `.git` from a linked worktree whose refs are all packed and from a
+/// clone that borrows its objects through alternates, with a config of its own instead of
+/// the original (which holds a credential here) and without hooks. A later run carries only
+/// what changed and still sees the new commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_jobs_get_a_self_contained_git_from_worktrees_and_shared_clones() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // The main clone: history in a pack, an annotated tag, a credential in a remote URL
+    // and a hook.
+    let main = tmp.path().join("main");
+    fs::create_dir_all(&main).unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    commit_file(&main, "a.txt");
+    git(&main, &["tag", "-a", "v1.0", "-m", "v1.0"]);
+    commit_file(&main, "b.txt");
+    git(
+        &main,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://user:secret-token@example.com/repo.git",
+        ],
+    );
+    fs::write(main.join(".git/hooks/pre-commit"), "#!/bin/sh\nexit 1\n").unwrap();
+    git(&main, &["gc", "-q"]);
+
+    // A linked worktree with a loose commit of its own, then every ref packed: nothing is
+    // left under refs/.
+    let wt = tmp.path().join("wt");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature",
+            wt.to_str().unwrap(),
+        ],
+    );
+    commit_file(&wt, "c.txt");
+    git(&main, &["pack-refs", "--all"]);
+    assert!(fs::metadata(wt.join(".git")).unwrap().is_file());
+    let loose_refs = walkdir_files(&main.join(".git/refs"));
+    assert!(loose_refs.is_empty(), "loose refs left: {loose_refs:?}");
+
+    // A clone that reads its objects from the main clone through alternates.
+    let shared = tmp.path().join("shared");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--shared",
+            main.to_str().unwrap(),
+            shared.to_str().unwrap(),
+        ],
+    );
+    assert!(shared.join(".git/objects/info/alternates").exists());
+
+    let tenant_tok = "t-secret";
+    let w_tok = "w-secret";
+    let coord_cfg = CoordinatorConfig {
+        db_path: tmp.path().join("coord-git.db"),
+        tenants: vec![TenantConfig {
+            name: "team".to_string(),
+            token_hash: hash_token(tenant_tok),
+            client_token_hashes: Vec::new(),
+            clients: Vec::new(),
+            client_uid: None,
+        }],
+        workers: vec![CoordinatorWorkerConfig {
+            name: "builder".to_string(),
+            tenant: "team".to_string(),
+            token_hash: hash_token(w_tok),
+            speed: 1.0,
+            max_jobs: 2,
+            priority: 1,
+            last_resort: false,
+            kinds: Vec::new(),
+            max_job_mb: None,
+            machine: None,
+            url: None,
+            client_url: None,
+        }],
+        ..Default::default()
+    };
+    let c_state = CoordinatorState::new(coord_cfg, Store::open_in_memory().unwrap()).unwrap();
+    let (c_addr, _) = start_server_with_state(c_state, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let coord_url = format!("http://{c_addr}");
+    let w_cfg = WorkerConfig {
+        name: "builder".to_string(),
+        tenant: "team".to_string(),
+        coordinator_url: coord_url.clone(),
+        token: w_tok.to_string(),
+        bind: "127.0.0.1:0".to_string(),
+        data_dir: tmp.path().join("w"),
+        ..Default::default()
+    };
+    let (w_addr, w_state, _) = worker::start_server(w_cfg).await.unwrap();
+    w_state
+        .send_heartbeat(&format!("http://{w_addr}"))
+        .await
+        .unwrap();
+
+    let script = "git rev-parse HEAD && git rev-list --count HEAD && git describe --tags \
+                  && git log -1 --format=%s && git status --porcelain && echo clean \
+                  && if test -e .git/hooks/pre-commit; then echo hook; fi \
+                  && if git config --get remote.origin.url; then :; else echo no-remote; fi";
+    let state_dir = tmp.path().join("state");
+    let remote = |dir: std::path::PathBuf| {
+        let mut cmd = Command::new(relevo_bin());
+        cmd.args([
+            "run",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--",
+            "sh",
+            "-c",
+            script,
+        ])
+        .env("RELEVO_COORDINATOR_URL", &coord_url)
+        .env("RELEVO_TOKEN", tenant_tok)
+        .env("RELEVO_CLIENT_WORKER", "client")
+        .env("RELEVO_STATE_DIR", &state_dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("RELEVO_CONFIG")
+        .env_remove("RELEVO_ACTIVE")
+        .env_remove("RELEVO_WHERE")
+        .env_remove("RELEVO_FOLLOW_LINKS");
+        cmd.output()
+    };
+    let expected = |dir: &std::path::Path| {
+        format!(
+            "{}{}{}{}clean\nno-remote\n",
+            git(dir, &["rev-parse", "HEAD"]),
+            git(dir, &["rev-list", "--count", "HEAD"]),
+            git(dir, &["describe", "--tags"]),
+            git(dir, &["log", "-1", "--format=%s"]),
+        )
+    };
+
+    for dir in [&wt, &shared] {
+        let out = remote(dir.clone()).await.unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
+        assert!(stderr.contains("[relevo] running on builder"), "{stderr}");
+        assert_eq!(stdout, expected(dir), "in {}: {stderr}", dir.display());
+    }
+
+    // A new commit in the worktree reaches the same workspace on the next run.
+    commit_file(&wt, "d.txt");
+    let out = remote(wt.clone()).await.unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
+    assert_eq!(stdout, expected(&wt), "{stderr}");
+    assert!(stdout.contains("v1.0-3-g"), "{stdout}");
+}
+
+/// The regular files below `dir`, recursively.
+fn walkdir_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in fs::read_dir(&d).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
