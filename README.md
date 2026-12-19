@@ -179,6 +179,20 @@ relevo run --fetch "out/**" -- ./build.sh
 
 Force a specific target for one run with `RELEVO_WHERE=local` or `RELEVO_WHERE=builder-1`.
 
+### Isolating jobs that run on the client
+
+A job that runs on your own machine (a local placement, or a fallback to local) can first go through a hook that moves it into a memory-capped unit of its own. Set `isolate_command` in `client.toml` (or `RELEVO_ISOLATE_COMMAND`):
+
+```toml
+isolate_command = "stack build isolate --mb {mb}"
+```
+
+- `{mb}` becomes the job's memory turn in megabytes: the peak the coordinator expects of the job, or the kind's `default_peak_mb` when the coordinator cannot be reached.
+- The command is split on whitespace and run without a shell. Its parent process is the one that then becomes the job (relevo runs it from a small shim that `exec`s the command when the hook returns), so a hook that caps "my parent and its children" caps exactly the job, and relevo stays outside the cap to report how the job ended.
+- Gradle builds (kind `gradle`, or a `gradlew` or `gradle` program) skip it: isolate those from a Gradle init script, which runs in the build's own JVM.
+- A hook that fails, cannot start or takes more than 30 s never stops the job. relevo prints `[relevo] isolate_command failed (...); running without isolation` and runs the command anyway; on success it prints `[relevo] isolated: <the hook's last line>`.
+- Without the key, or with `RELEVO_ISOLATE_COMMAND=""`, relevo runs local commands exactly as before.
+
 ## Gradle setup
 
 Install the init script once:
@@ -400,6 +414,7 @@ Give coding agents a tenant **client key** (`client_token_hashes` in `coordinato
 | `RELEVO_FOLLOW_LINKS` | Client | `:`-separated directories that workspace symlinks may point into; such links are synced as their targets (default: none, links are skipped) |
 | `RELEVO_SYNC_TIMEOUT_SECS` | Client | Seconds an upload or fetch may go without moving a byte before it fails (default `300`) |
 | `RELEVO_ADMISSION_WAIT_SECS` | Client | Longest a local job waits for its memory turn on the client's own worker (default `1800`) |
+| `RELEVO_ISOLATE_COMMAND` | Client | Hook run before a job that is not a Gradle build runs on this machine, `{mb}` replaced by its memory turn (`isolate_command`; empty turns it off) |
 | `RELEVO_PLACE_TIMEOUT_SECS` | Gradle | Seconds `relevo place` may go without printing a line before the init script builds locally without it (default `120`) |
 | `RELEVO_WHERE`, `RELEVO_CONFIG`, `RELEVO_BIN`, `RELEVO_DISABLE` | Client / Gradle | Placement override, config file path, binary path, disable init script |
 

@@ -6,6 +6,7 @@ pub mod config;
 pub mod coordinator;
 pub mod gradle;
 pub mod interrupt;
+pub mod isolate;
 pub mod mcp;
 pub mod memory;
 pub mod placement;

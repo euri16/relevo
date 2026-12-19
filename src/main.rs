@@ -177,6 +177,19 @@ enum Commands {
     /// Print an optional lightweight shell wrapper for `gradlew` that skips local Gradle JVM startup
     GradlewWrapper,
 
+    /// Internal: run the client's `isolate_command`, then replace this process with the
+    /// local command
+    #[command(name = "isolate-exec", hide = true)]
+    IsolateExec {
+        /// The hook command line, `{mb}` already replaced
+        #[arg(long, allow_hyphen_values = true)]
+        hook: String,
+
+        /// Command and arguments to run
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+
     /// Run tests distributed across multiple workers in parallel
     Test {
         /// Build kind (defaults to gradle)
@@ -601,6 +614,9 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Commands::GradleInit => {
             print!("{}", gradle::init_script());
             Ok(exit_code::OK)
+        }
+        Commands::IsolateExec { hook, command } => {
+            Ok(relevo::isolate::exec_isolated(&hook, &command))
         }
         Commands::GradlewWrapper => {
             print!("{}", gradle::gradlew_wrapper_script());

@@ -17,6 +17,7 @@ use tracing::{debug, info, warn};
 use crate::agent::{RelevoCliError, append_log_bytes};
 use crate::config::ClientConfig;
 use crate::interrupt::{Interrupted, or_signal};
+use crate::isolate::Isolation;
 use crate::memory::sample_process_tree_anon_mb;
 use crate::protocol::{
     AdmissionOutcome, BatchPlacementRequest, BatchPlacementResponse, BatchShardSpec,
@@ -608,33 +609,41 @@ async fn take_fallback_turn(
 }
 
 /// Run a job on this machine after its remote path failed: take its memory turn first
-/// (see [`take_fallback_turn`]), then await `run`, which runs the job and measures it,
-/// and finish the local ticket with the measurements. Returns the exit code and the
-/// local ticket, if one was placed.
-async fn run_with_fallback_turn(
+/// (see [`take_fallback_turn`]), then await `run`, which runs the job, isolated as it
+/// says, and measures it, and finish the local ticket with the measurements. Returns the
+/// exit code and the local ticket, if one was placed.
+async fn run_with_fallback_turn<F>(
     http: &reqwest::Client,
     cfg: &ClientConfig,
     req: &PlacementRequest,
     announce: bool,
-    run: impl std::future::Future<Output = Result<(i32, f64, u64)>>,
-) -> Result<(i32, Option<String>)> {
+    run: impl FnOnce(Option<Isolation>) -> F,
+) -> Result<(i32, Option<String>)>
+where
+    F: std::future::Future<Output = Result<(i32, f64, u64)>>,
+{
     let turn = take_fallback_turn(http, cfg, req, announce).await?;
+    let expected_peak_mb = turn.as_ref().map(|t| t.placement.expected_peak_mb);
+    let isolation = local_isolation(cfg, &req.kind, &req.args, expected_peak_mb);
     let Some(turn) = turn else {
-        return run.await.map(|(code, _, _)| (code, None));
+        return run(isolation).await.map(|(code, _, _)| (code, None));
     };
-    run_with_turn(http, cfg, turn, run).await
+    run_with_turn(http, cfg, turn, run(isolation)).await
 }
 
 /// Run a job killed at its memory cap again on this machine, once, with a memory turn
 /// held on the client's own worker (outcome `admitted`). Without one it does not run, and
 /// the answer says why.
-async fn rerun_with_held_turn(
+async fn rerun_with_held_turn<F>(
     http: &reqwest::Client,
     cfg: &ClientConfig,
     req: &PlacementRequest,
     announce: bool,
-    run: impl std::future::Future<Output = Result<(i32, f64, u64)>>,
-) -> Result<std::result::Result<(i32, Option<String>), String>> {
+    run: impl FnOnce(Option<Isolation>) -> F,
+) -> Result<std::result::Result<(i32, Option<String>), String>>
+where
+    F: std::future::Future<Output = Result<(i32, f64, u64)>>,
+{
     let Some(turn) = take_fallback_turn(http, cfg, req, announce).await? else {
         return Ok(Err(
             "the coordinator gave no local placement to hold a memory turn with".to_string(),
@@ -657,7 +666,9 @@ async fn rerun_with_held_turn(
             turn.placement.worker
         );
     }
-    run_with_turn(http, cfg, turn, run).await.map(Ok)
+    let expected_peak_mb = Some(turn.placement.expected_peak_mb);
+    let isolation = local_isolation(cfg, &req.kind, &req.args, expected_peak_mb);
+    run_with_turn(http, cfg, turn, run(isolation)).await.map(Ok)
 }
 
 /// Await `run` under `turn` and finish the local ticket with its measurements.
@@ -707,7 +718,9 @@ async fn run_local_fallback(
     suppress_raw_stdio: bool,
     announce: bool,
 ) -> Result<(i32, Option<String>)> {
-    let run = run_local_measured_capture(dir, command, log_path, suppress_raw_stdio);
+    let run = |isolation| {
+        run_local_measured_capture(dir, command, log_path, suppress_raw_stdio, isolation)
+    };
     run_with_fallback_turn(http, cfg, req, announce, run).await
 }
 
@@ -942,11 +955,13 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         if !suppress_raw_stdio {
             eprintln!("[relevo] {reason}");
         }
+        let isolation = local_isolation(cfg, &opts.kind, &opts.command, None);
         let code = run_local_capture(
             &abs_dir,
             &opts.command,
             log_path.as_deref(),
             suppress_raw_stdio,
+            isolation,
         )
         .await?;
         return Ok(finish_output(
@@ -1085,11 +1100,13 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 if !suppress_raw_stdio {
                     eprintln!("[relevo] {reason}");
                 }
+                let isolation = local_isolation(cfg, &opts.kind, &opts.command, None);
                 let code = run_local_capture(
                     &abs_dir,
                     &opts.command,
                     log_path.as_deref(),
                     suppress_raw_stdio,
+                    isolation,
                 )
                 .await?;
                 return Ok(finish_output(
@@ -1153,11 +1170,18 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         )
         .await
         .inspect_err(|_| renewer.abort())?;
+        let isolation = local_isolation(
+            cfg,
+            &opts.kind,
+            &opts.command,
+            Some(placement.expected_peak_mb),
+        );
         let (code, seconds, peak_mb) = run_local_measured_capture(
             &abs_dir,
             &opts.command,
             log_path.as_deref(),
             suppress_raw_stdio,
+            isolation,
         )
         .await?;
         renewer.abort();
@@ -1597,12 +1621,15 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         let rerun = match no_rerun_reason(cfg, &job_req) {
             Some(why) => Err(why),
             None => {
-                let run = run_local_measured_capture(
-                    &abs_dir,
-                    &opts.command,
-                    log_path.as_deref(),
-                    suppress_raw_stdio,
-                );
+                let run = |isolation| {
+                    run_local_measured_capture(
+                        &abs_dir,
+                        &opts.command,
+                        log_path.as_deref(),
+                        suppress_raw_stdio,
+                        isolation,
+                    )
+                };
                 rerun_with_held_turn(&http, cfg, &job_req, announce, run).await?
             }
         };
@@ -2200,6 +2227,8 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
         .with_context(|| format!("directory ownership check failed for {}", abs_dir.display()))?;
 
     let plans = plan_test_shards(&opts.kind, &abs_dir, &opts.command, opts.shards, opts.by);
+    // The whole command, run here when sharding cannot place it.
+    let whole_isolation = || local_isolation(cfg, &opts.kind, &opts.command, None);
     if plans.len() <= 1 {
         let out = run_detailed(
             cfg,
@@ -2249,11 +2278,11 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
         Ok(Ok(res)) => res,
         Ok(Err(err)) => {
             eprintln!("[relevo] workspace scan failed ({err}); running locally");
-            return run_local_plain(&abs_dir, &opts.command).await;
+            return run_local_plain(&abs_dir, &opts.command, whole_isolation()).await;
         }
         Err(_) => {
             eprintln!("[relevo] workspace scan failed; running locally");
-            return run_local_plain(&abs_dir, &opts.command).await;
+            return run_local_plain(&abs_dir, &opts.command, whole_isolation()).await;
         }
     };
 
@@ -2299,11 +2328,11 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
                 "[relevo] batch placement failed (HTTP {}); running locally",
                 r.status()
             );
-            return run_local_plain(&abs_dir, &opts.command).await;
+            return run_local_plain(&abs_dir, &opts.command, whole_isolation()).await;
         }
         Err(err) => {
             eprintln!("[relevo] coordinator unavailable ({err}); running locally");
-            return run_local_plain(&abs_dir, &opts.command).await;
+            return run_local_plain(&abs_dir, &opts.command, whole_isolation()).await;
         }
     };
 
@@ -2475,8 +2504,11 @@ async fn execute_one_shard(
         take_local_turn(&http, &cfg, &placement.ticket, &placement.worker, true)
             .await
             .inspect_err(|_| renewer.abort())?;
+        let isolation =
+            local_isolation(&cfg, &kind, &plan.command, Some(placement.expected_peak_mb));
         let (code, seconds, peak_mb) =
-            run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env).await?;
+            run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
+                .await?;
         renewer.abort();
         let _ = finish_ticket(
             &http,
@@ -2504,7 +2536,9 @@ async fn execute_one_shard(
                 "[relevo] {} upload to {} failed ({err}); falling back to local",
                 plan.shard_id, placement.worker
             );
-            let run = run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env);
+            let run = |isolation| {
+                run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
+            };
             let (code, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
             return Ok((plan.shard_id, cfg.client_worker, code));
         }
@@ -2516,7 +2550,9 @@ async fn execute_one_shard(
     else {
         renewer.abort();
         cancel_ticket_best_effort(&http, &cfg, &placement.ticket).await;
-        let run = run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env);
+        let run = |isolation| {
+            run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
+        };
         let (code, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
         return Ok((plan.shard_id, cfg.client_worker, code));
     };
@@ -2561,7 +2597,9 @@ async fn execute_one_shard(
                 placement.worker,
                 r.status()
             );
-            let run = run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env);
+            let run = |isolation| {
+                run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
+            };
             let (code, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
             return Ok((plan.shard_id, cfg.client_worker, code));
         }
@@ -2572,7 +2610,9 @@ async fn execute_one_shard(
                 "[relevo] {} worker {} failed before start ({err}); falling back to local",
                 plan.shard_id, placement.worker
             );
-            let run = run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env);
+            let run = |isolation| {
+                run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
+            };
             let (code, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
             return Ok((plan.shard_id, cfg.client_worker, code));
         }
@@ -2681,7 +2721,9 @@ async fn execute_one_shard(
             None => {
                 // Shards run again one at a time, each with its own turn.
                 let _one_at_a_time = reruns.lock().await;
-                let run = run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env);
+                let run = |isolation| {
+                    run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
+                };
                 match rerun_with_held_turn(&http, &cfg, &req, true, run).await? {
                     Ok((code, _)) => return Ok((plan.shard_id, cfg.client_worker, code)),
                     Err(why) => why,
@@ -2698,15 +2740,13 @@ async fn run_local_measured_with_env(
     dir: &Path,
     command: &[String],
     extra_env: &[(String, String)],
+    isolation: Option<Isolation>,
 ) -> Result<(i32, f64, u64)> {
     if let Some(code) = crate::interrupt::received() {
         return Ok((code, 0.0, 0));
     }
     let start = Instant::now();
-    let mut cmd = Command::new(&command[0]);
-    if command.len() > 1 {
-        cmd.args(&command[1..]);
-    }
+    let mut cmd = local_command(command, isolation.as_ref());
     cmd.current_dir(dir)
         .env("RELEVO_ACTIVE", "1")
         .stdin(Stdio::inherit())
@@ -3106,18 +3146,52 @@ pub async fn fetch_status(cfg: &ClientConfig) -> Result<StatusResponse> {
         .context("invalid status response")
 }
 
+/// The isolation for a job about to run on this machine (see [`crate::isolate`]). Its
+/// memory turn is the peak the coordinator expects of it (`expected_peak_mb`, the size of
+/// the turn it holds for the job), or the kind's `default_peak_mb` without a placement.
+fn local_isolation(
+    cfg: &ClientConfig,
+    kind: &str,
+    command: &[String],
+    expected_peak_mb: Option<u64>,
+) -> Option<Isolation> {
+    let template = cfg.isolate_command.as_deref()?;
+    let mb = expected_peak_mb
+        .filter(|mb| *mb > 0)
+        .unwrap_or_else(|| cfg.kind_config(kind).default_peak_mb)
+        .max(1);
+    Isolation::for_job(Some(template), kind, command, mb)
+}
+
+/// The process to spawn for a local job: `command` itself, or with `isolation`, relevo's
+/// shim that runs the hook first and then becomes `command`.
+fn local_command(command: &[String], isolation: Option<&Isolation>) -> Command {
+    if let Some(isolation) = isolation {
+        match isolation.command(command) {
+            Some(cmd) => return cmd,
+            None => eprintln!(
+                "[relevo] cannot find relevo's own executable to run isolate_command; running without isolation"
+            ),
+        }
+    }
+    let mut cmd = Command::new(&command[0]);
+    cmd.args(&command[1..]);
+    cmd
+}
+
 /// Run a command locally, optionally capturing combined stdout/stderr into `log_path`.
 async fn run_local_capture(
     dir: &Path,
     command: &[String],
     log_path: Option<&Path>,
     suppress_raw_stdio: bool,
+    isolation: Option<Isolation>,
 ) -> Result<i32> {
     if log_path.is_none() && !suppress_raw_stdio {
-        return run_local_plain(dir, command).await;
+        return run_local_plain(dir, command, isolation).await;
     }
     let (code, _, _) =
-        run_local_measured_capture(dir, command, log_path, suppress_raw_stdio).await?;
+        run_local_measured_capture(dir, command, log_path, suppress_raw_stdio, isolation).await?;
     Ok(code)
 }
 
@@ -3127,15 +3201,13 @@ async fn run_local_measured_capture(
     command: &[String],
     log_path: Option<&Path>,
     suppress_raw_stdio: bool,
+    isolation: Option<Isolation>,
 ) -> Result<(i32, f64, u64)> {
     if let Some(code) = crate::interrupt::received() {
         return Ok((code, 0.0, 0));
     }
     let start = Instant::now();
-    let mut cmd = Command::new(&command[0]);
-    if command.len() > 1 {
-        cmd.args(&command[1..]);
-    }
+    let mut cmd = local_command(command, isolation.as_ref());
     cmd.current_dir(dir)
         .env("RELEVO_ACTIVE", "1")
         .stdin(if suppress_raw_stdio {
@@ -3219,14 +3291,15 @@ async fn run_local_measured_capture(
 }
 
 /// Run a command directly in `dir` with inherited stdio (fallback path).
-async fn run_local_plain(dir: &Path, command: &[String]) -> Result<i32> {
+async fn run_local_plain(
+    dir: &Path,
+    command: &[String],
+    isolation: Option<Isolation>,
+) -> Result<i32> {
     if let Some(code) = crate::interrupt::received() {
         return Ok(code);
     }
-    let mut cmd = Command::new(&command[0]);
-    if command.len() > 1 {
-        cmd.args(&command[1..]);
-    }
+    let mut cmd = local_command(command, isolation.as_ref());
     cmd.current_dir(dir)
         .env("RELEVO_ACTIVE", "1")
         .stdin(Stdio::inherit())
