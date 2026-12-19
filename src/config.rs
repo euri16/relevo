@@ -1055,6 +1055,13 @@ pub struct ClientConfig {
     /// points to, and fetched outputs are written through it. Other links are skipped.
     #[serde(default)]
     pub follow_links: Vec<PathBuf>,
+    /// Command run before a job that is not a Gradle build runs on this machine, with
+    /// `{mb}` replaced by the job's memory turn in megabytes (for example
+    /// `stack build isolate --mb {mb}`). Its parent is the process that then becomes the
+    /// job, so it can move that process into a unit of its own. Unset, jobs run as they
+    /// are. See [`crate::isolate`].
+    #[serde(default)]
+    pub isolate_command: Option<String>,
 }
 
 fn default_coordinator_url() -> String {
@@ -1109,6 +1116,7 @@ impl Default for ClientConfig {
                 "TERM".to_string(),
             ],
             follow_links: Vec::new(),
+            isolate_command: None,
         }
     }
 }
@@ -1195,6 +1203,9 @@ impl ClientConfig {
             self.follow_links = std::env::split_paths(&v)
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect();
+        }
+        if let Ok(v) = std::env::var("RELEVO_ISOLATE_COMMAND") {
+            self.isolate_command = Some(v).filter(|v| !v.trim().is_empty());
         }
         if let Ok(v) = std::env::var("RELEVO_CACHE") {
             self.enable_build_cache = matches!(v.as_str(), "1" | "true" | "TRUE");

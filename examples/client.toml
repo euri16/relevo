@@ -30,6 +30,11 @@ forward_env = ["CI", "GRADLE_OPTS", "JAVA_OPTS", "TERM"]
 # Other symlinks are skipped.
 follow_links = ["~/src/shared-libs"]
 
+# Hook run before a job that is not a Gradle build runs on this machine, with {mb}
+# replaced by its memory turn in MB. It is split on whitespace and run without a shell;
+# its parent is the process that then becomes the job. A failing hook never stops the job.
+# isolate_command = "stack build isolate --mb {mb}"
+
 # Per-kind settings merge over the built-in kinds. rerun_after_cap_kill runs a job of the
 # kind again here, once and with a held memory turn, when a worker kills it at its memory
 # cap; only for commands that are safe to run twice (built-in gradle: true).
