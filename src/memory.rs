@@ -271,14 +271,15 @@ fn detect_self_cgroup_v2_dir() -> Option<PathBuf> {
     {
         return Some(root.root.clone());
     }
-    let dir = self_cgroup_v2_path()?;
+    let dir = cgroup_v2_dir_of("self")?;
     dir.join("memory.current").exists().then_some(dir)
 }
 
-/// The cgroup v2 directory this process belongs to, from `/proc/self/cgroup`.
+/// The cgroup v2 directory the process `pid` (`self` for this one) belongs to, from
+/// `/proc/<pid>/cgroup`.
 #[cfg(target_os = "linux")]
-fn self_cgroup_v2_path() -> Option<PathBuf> {
-    let raw = fs::read_to_string("/proc/self/cgroup").ok()?;
+pub fn cgroup_v2_dir_of(pid: &str) -> Option<PathBuf> {
+    let raw = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
     raw.lines().find_map(|line| {
         let rel = line.strip_prefix("0::")?.trim().trim_start_matches('/');
         Some(if rel.is_empty() {
@@ -287,6 +288,11 @@ fn self_cgroup_v2_path() -> Option<PathBuf> {
             PathBuf::from("/sys/fs/cgroup").join(rel)
         })
     })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn cgroup_v2_dir_of(_pid: &str) -> Option<PathBuf> {
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -760,6 +766,14 @@ pub fn parse_job_oom_events(raw: &str) -> JobOomEvents {
     }
 }
 
+/// The processes the kernel OOM-killed in a cgroup, from its `memory.events`.
+pub fn parse_oom_kills(raw: &str) -> u64 {
+    raw.lines()
+        .filter_map(|line| line.strip_prefix("oom_kill "))
+        .filter_map(|n| n.trim().parse::<u64>().ok())
+        .sum()
+}
+
 /// Per-process result of setting up per-job cgroups; set up at most once because the
 /// layout moves the whole process.
 static JOB_CGROUP_ROOT: std::sync::OnceLock<Result<JobCgroupRoot, String>> =
@@ -789,7 +803,7 @@ impl JobCgroupRoot {
             .get_or_init(|| {
                 #[cfg(target_os = "linux")]
                 {
-                    let own = self_cgroup_v2_path().ok_or_else(|| {
+                    let own = cgroup_v2_dir_of("self").ok_or_else(|| {
                         "this process is not in a cgroup v2 hierarchy".to_string()
                     })?;
                     Self::setup_at(&own, std::process::id())

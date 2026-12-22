@@ -18,6 +18,7 @@ use crate::agent::{RelevoCliError, append_log_bytes};
 use crate::config::ClientConfig;
 use crate::interrupt::{Interrupted, or_signal};
 use crate::isolate::Isolation;
+use crate::local_oom::OomWatch;
 use crate::memory::sample_process_tree_anon_mb;
 use crate::protocol::{
     AdmissionOutcome, BatchPlacementRequest, BatchPlacementResponse, BatchShardSpec,
@@ -139,6 +140,52 @@ impl JobExit {
     /// [`rerun_with_held_turn`] decide whether it does.
     fn rerun_after_cap_kill(&self) -> bool {
         self.cap_killed && self.code != 0
+    }
+}
+
+/// How a job that ran on this machine ended.
+#[derive(Debug, Clone, Copy)]
+struct LocalExit {
+    code: i32,
+    seconds: f64,
+    peak_mb: u64,
+    /// The kernel OOM-killed it, whatever limit ran out (see [`crate::local_oom`]).
+    oom_killed: bool,
+}
+
+impl LocalExit {
+    /// A job that a signal kept from starting.
+    fn interrupted(code: i32) -> Self {
+        Self {
+            code,
+            seconds: 0.0,
+            peak_mb: 0,
+            oom_killed: false,
+        }
+    }
+
+    /// The unit that capped the job is the hook's, not relevo's, so a kill in it is never
+    /// reported as one at relevo's own cap.
+    fn finish_request(&self) -> TicketFinishRequest {
+        TicketFinishRequest {
+            exit: self.code,
+            seconds: self.seconds,
+            peak_mb: self.peak_mb,
+            upload_seconds: Some(0.0),
+            oom_killed: self.oom_killed,
+            cap_killed: false,
+        }
+    }
+}
+
+/// Say that the kernel OOM-killed a job that ran on this machine.
+fn note_local_oom(log_path: Option<&Path>, quiet: bool) {
+    let note = "[relevo] the job was OOM-killed on this machine by its unit's memory limit, a limit above it or the machine running out of memory";
+    if let Some(lp) = log_path {
+        append_log_bytes(lp, format!("{note}\n").as_bytes());
+    }
+    if !quiet {
+        eprintln!("{note}");
     }
 }
 
@@ -610,23 +657,23 @@ async fn take_fallback_turn(
 
 /// Run a job on this machine after its remote path failed: take its memory turn first
 /// (see [`take_fallback_turn`]), then await `run`, which runs the job, isolated as it
-/// says, and measures it, and finish the local ticket with the measurements. Returns the
-/// exit code and the local ticket, if one was placed.
+/// says, and measures it, and finish the local ticket with the measurements. Returns how
+/// the job ended and the local ticket, if one was placed.
 async fn run_with_fallback_turn<F>(
     http: &reqwest::Client,
     cfg: &ClientConfig,
     req: &PlacementRequest,
     announce: bool,
     run: impl FnOnce(Option<Isolation>) -> F,
-) -> Result<(i32, Option<String>)>
+) -> Result<(LocalExit, Option<String>)>
 where
-    F: std::future::Future<Output = Result<(i32, f64, u64)>>,
+    F: std::future::Future<Output = Result<LocalExit>>,
 {
     let turn = take_fallback_turn(http, cfg, req, announce).await?;
     let expected_peak_mb = turn.as_ref().map(|t| t.placement.expected_peak_mb);
     let isolation = local_isolation(cfg, &req.kind, &req.args, expected_peak_mb);
     let Some(turn) = turn else {
-        return run(isolation).await.map(|(code, _, _)| (code, None));
+        return run(isolation).await.map(|exit| (exit, None));
     };
     run_with_turn(http, cfg, turn, run(isolation)).await
 }
@@ -640,9 +687,9 @@ async fn rerun_with_held_turn<F>(
     req: &PlacementRequest,
     announce: bool,
     run: impl FnOnce(Option<Isolation>) -> F,
-) -> Result<std::result::Result<(i32, Option<String>), String>>
+) -> Result<std::result::Result<(LocalExit, Option<String>), String>>
 where
-    F: std::future::Future<Output = Result<(i32, f64, u64)>>,
+    F: std::future::Future<Output = Result<LocalExit>>,
 {
     let Some(turn) = take_fallback_turn(http, cfg, req, announce).await? else {
         return Ok(Err(
@@ -676,28 +723,15 @@ async fn run_with_turn(
     http: &reqwest::Client,
     cfg: &ClientConfig,
     turn: LocalTurn,
-    run: impl std::future::Future<Output = Result<(i32, f64, u64)>>,
-) -> Result<(i32, Option<String>)> {
+    run: impl std::future::Future<Output = Result<LocalExit>>,
+) -> Result<(LocalExit, Option<String>)> {
     let measured = run.await;
     turn.renewer.abort();
     let ticket = turn.placement.ticket;
     match measured {
-        Ok((code, seconds, peak_mb)) => {
-            let _ = finish_ticket(
-                http,
-                cfg,
-                &ticket,
-                TicketFinishRequest {
-                    exit: code,
-                    seconds,
-                    peak_mb,
-                    upload_seconds: Some(0.0),
-                    oom_killed: false,
-                    cap_killed: false,
-                },
-            )
-            .await;
-            Ok((code, Some(ticket)))
+        Ok(exit) => {
+            let _ = finish_ticket(http, cfg, &ticket, exit.finish_request()).await;
+            Ok((exit, Some(ticket)))
         }
         Err(err) => {
             cancel_ticket_best_effort(http, cfg, &ticket).await;
@@ -717,7 +751,7 @@ async fn run_local_fallback(
     log_path: Option<&Path>,
     suppress_raw_stdio: bool,
     announce: bool,
-) -> Result<(i32, Option<String>)> {
+) -> Result<(LocalExit, Option<String>)> {
     let run = |isolation| {
         run_local_measured_capture(dir, command, log_path, suppress_raw_stdio, isolation)
     };
@@ -858,6 +892,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                        reason: Option<String>,
                        state: &str,
                        exit: Option<i32>,
+                       oom_killed: bool,
                        dur: Option<f64>| {
         if !capture_log {
             return;
@@ -880,6 +915,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 .and_then(|m| m.runner_pid)
                 .or_else(|| Some(std::process::id())),
             exit_code: exit,
+            oom_killed,
             started_at: existing
                 .as_ref()
                 .map(|m| m.started_at)
@@ -902,10 +938,12 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                          local: bool,
                          ticket: Option<String>,
                          reason: String,
-                         code: i32|
+                         code: i32,
+                         oom_killed: bool|
      -> RunResultOutput {
         let secs = wall_start.elapsed().as_secs_f64();
-        let final_state = if code == 130 || code == 143 {
+        // systemd stops what an OOM kill leaves of a unit with SIGTERM: nobody cancelled it.
+        let final_state = if (code == 130 || code == 143) && !oom_killed {
             "cancelled"
         } else {
             "finished"
@@ -919,6 +957,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             Some(reason.clone()),
             final_state,
             Some(code),
+            oom_killed,
             Some(secs),
         );
         let lp_str = log_path
@@ -938,6 +977,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             ticket,
             reason,
             exit_code: code,
+            oom_killed,
             duration_secs: secs,
             log_path: lp_str,
             errors: err_sum.errors,
@@ -956,7 +996,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             eprintln!("[relevo] {reason}");
         }
         let isolation = local_isolation(cfg, &opts.kind, &opts.command, None);
-        let code = run_local_capture(
+        let exit = run_local_capture(
             &abs_dir,
             &opts.command,
             log_path.as_deref(),
@@ -969,7 +1009,8 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             true,
             None,
             reason,
-            code,
+            exit.code,
+            exit.oom_killed,
         ));
     }
 
@@ -1007,7 +1048,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 if !suppress_raw_stdio {
                     eprintln!("[relevo] {reason}");
                 }
-                let (code, ticket) = run_local_fallback(
+                let (exit, ticket) = run_local_fallback(
                     &http,
                     cfg,
                     &job_req,
@@ -1023,7 +1064,8 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                     true,
                     ticket,
                     reason,
-                    code,
+                    exit.code,
+                    exit.oom_killed,
                 ));
             }
         }
@@ -1047,7 +1089,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 if !suppress_raw_stdio {
                     eprintln!("[relevo] {reason}");
                 }
-                let (code, ticket) = run_local_fallback(
+                let (exit, ticket) = run_local_fallback(
                     &http,
                     cfg,
                     &job_req,
@@ -1063,7 +1105,8 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                     true,
                     ticket,
                     reason,
-                    code,
+                    exit.code,
+                    exit.oom_killed,
                 ));
             }
             Err(_) => {
@@ -1071,7 +1114,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 if !suppress_raw_stdio {
                     eprintln!("[relevo] {reason}");
                 }
-                let (code, ticket) = run_local_fallback(
+                let (exit, ticket) = run_local_fallback(
                     &http,
                     cfg,
                     &job_req,
@@ -1087,7 +1130,8 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                     true,
                     ticket,
                     reason,
-                    code,
+                    exit.code,
+                    exit.oom_killed,
                 ));
             }
         };
@@ -1101,7 +1145,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                     eprintln!("[relevo] {reason}");
                 }
                 let isolation = local_isolation(cfg, &opts.kind, &opts.command, None);
-                let code = run_local_capture(
+                let exit = run_local_capture(
                     &abs_dir,
                     &opts.command,
                     log_path.as_deref(),
@@ -1114,7 +1158,8 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                     true,
                     None,
                     reason,
-                    code,
+                    exit.code,
+                    exit.oom_killed,
                 ));
             }
         }
@@ -1130,6 +1175,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         Some(placement.reason.clone()),
         "running",
         None,
+        false,
         None,
     );
 
@@ -1176,7 +1222,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             &opts.command,
             Some(placement.expected_peak_mb),
         );
-        let (code, seconds, peak_mb) = run_local_measured_capture(
+        let exit = run_local_measured_capture(
             &abs_dir,
             &opts.command,
             log_path.as_deref(),
@@ -1185,26 +1231,14 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         )
         .await?;
         renewer.abort();
-        let _ = finish_ticket(
-            &http,
-            cfg,
-            &placement.ticket,
-            TicketFinishRequest {
-                exit: code,
-                seconds,
-                peak_mb,
-                upload_seconds: Some(0.0),
-                oom_killed: false,
-                cap_killed: false,
-            },
-        )
-        .await;
+        let _ = finish_ticket(&http, cfg, &placement.ticket, exit.finish_request()).await;
         return Ok(finish_output(
             placement.worker,
             true,
             Some(placement.ticket),
             placement.reason,
-            code,
+            exit.code,
+            exit.oom_killed,
         ));
     }
 
@@ -1215,7 +1249,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         if !suppress_raw_stdio {
             eprintln!("[relevo] {reason}");
         }
-        let (code, ticket) = run_local_fallback(
+        let (exit, ticket) = run_local_fallback(
             &http,
             cfg,
             &job_req,
@@ -1231,7 +1265,8 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             true,
             ticket,
             reason,
-            code,
+            exit.code,
+            exit.oom_killed,
         ));
     };
     let Some(job_token) = placement.job_token.clone() else {
@@ -1241,7 +1276,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         if !suppress_raw_stdio {
             eprintln!("[relevo] {reason}");
         }
-        let (code, ticket) = run_local_fallback(
+        let (exit, ticket) = run_local_fallback(
             &http,
             cfg,
             &job_req,
@@ -1257,7 +1292,8 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             true,
             ticket,
             reason,
-            code,
+            exit.code,
+            exit.oom_killed,
         ));
     };
 
@@ -1346,7 +1382,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 if !suppress_raw_stdio {
                     eprintln!("[relevo] {reason}");
                 }
-                let (code, ticket) = run_local_fallback(
+                let (exit, ticket) = run_local_fallback(
                     &http,
                     cfg,
                     &job_req,
@@ -1362,7 +1398,8 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                     true,
                     ticket,
                     reason,
-                    code,
+                    exit.code,
+                    exit.oom_killed,
                 ));
             }
         }
@@ -1411,7 +1448,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             if !suppress_raw_stdio {
                 eprintln!("[relevo] {reason}");
             }
-            let (code, ticket) = run_local_fallback(
+            let (exit, ticket) = run_local_fallback(
                 &http,
                 cfg,
                 &job_req,
@@ -1427,7 +1464,8 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 true,
                 ticket,
                 reason,
-                code,
+                exit.code,
+                exit.oom_killed,
             ));
         }
         Err(err) => {
@@ -1440,7 +1478,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             if !suppress_raw_stdio {
                 eprintln!("[relevo] {reason}");
             }
-            let (code, ticket) = run_local_fallback(
+            let (exit, ticket) = run_local_fallback(
                 &http,
                 cfg,
                 &job_req,
@@ -1456,7 +1494,8 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 true,
                 ticket,
                 reason,
-                code,
+                exit.code,
+                exit.oom_killed,
             ));
         }
     };
@@ -1500,7 +1539,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             if !suppress_raw_stdio {
                 eprintln!("[relevo] {reason}");
             }
-            let (code, ticket) = run_local_fallback(
+            let (exit, ticket) = run_local_fallback(
                 &http,
                 cfg,
                 &job_req,
@@ -1516,7 +1555,8 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 true,
                 ticket,
                 reason,
-                code,
+                exit.code,
+                exit.oom_killed,
             ));
         }
         if let Some(job_id) = started_job_id.clone() {
@@ -1562,6 +1602,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             Some(placement.reason.clone()),
             "running",
             None,
+            false,
             None,
         );
     }
@@ -1634,7 +1675,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             }
         };
         match rerun {
-            Ok((code, ticket)) => {
+            Ok((exit, ticket)) => {
                 let reason = format!(
                     "killed at its memory cap on {}; ran again locally",
                     placement.worker
@@ -1644,7 +1685,8 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                     true,
                     ticket,
                     reason,
-                    code,
+                    exit.code,
+                    exit.oom_killed,
                 ));
             }
             Err(why) => {
@@ -1660,6 +1702,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         Some(placement.ticket),
         reason,
         code,
+        exit.oom_killed,
     ))
 }
 
@@ -2278,11 +2321,15 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
         Ok(Ok(res)) => res,
         Ok(Err(err)) => {
             eprintln!("[relevo] workspace scan failed ({err}); running locally");
-            return run_local_plain(&abs_dir, &opts.command, whole_isolation()).await;
+            return run_local_plain(&abs_dir, &opts.command, whole_isolation())
+                .await
+                .map(|exit| exit.code);
         }
         Err(_) => {
             eprintln!("[relevo] workspace scan failed; running locally");
-            return run_local_plain(&abs_dir, &opts.command, whole_isolation()).await;
+            return run_local_plain(&abs_dir, &opts.command, whole_isolation())
+                .await
+                .map(|exit| exit.code);
         }
     };
 
@@ -2328,11 +2375,15 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
                 "[relevo] batch placement failed (HTTP {}); running locally",
                 r.status()
             );
-            return run_local_plain(&abs_dir, &opts.command, whole_isolation()).await;
+            return run_local_plain(&abs_dir, &opts.command, whole_isolation())
+                .await
+                .map(|exit| exit.code);
         }
         Err(err) => {
             eprintln!("[relevo] coordinator unavailable ({err}); running locally");
-            return run_local_plain(&abs_dir, &opts.command, whole_isolation()).await;
+            return run_local_plain(&abs_dir, &opts.command, whole_isolation())
+                .await
+                .map(|exit| exit.code);
         }
     };
 
@@ -2506,25 +2557,11 @@ async fn execute_one_shard(
             .inspect_err(|_| renewer.abort())?;
         let isolation =
             local_isolation(&cfg, &kind, &plan.command, Some(placement.expected_peak_mb));
-        let (code, seconds, peak_mb) =
-            run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
-                .await?;
+        let exit = run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
+            .await?;
         renewer.abort();
-        let _ = finish_ticket(
-            &http,
-            &cfg,
-            &placement.ticket,
-            TicketFinishRequest {
-                exit: code,
-                seconds,
-                peak_mb,
-                upload_seconds: Some(0.0),
-                oom_killed: false,
-                cap_killed: false,
-            },
-        )
-        .await;
-        return Ok((plan.shard_id, placement.worker, code));
+        let _ = finish_ticket(&http, &cfg, &placement.ticket, exit.finish_request()).await;
+        return Ok((plan.shard_id, placement.worker, exit.code));
     }
 
     let upload_secs = match upload_result {
@@ -2539,8 +2576,8 @@ async fn execute_one_shard(
             let run = |isolation| {
                 run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
             };
-            let (code, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
-            return Ok((plan.shard_id, cfg.client_worker, code));
+            let (exit, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
+            return Ok((plan.shard_id, cfg.client_worker, exit.code));
         }
         None => None,
     };
@@ -2553,8 +2590,8 @@ async fn execute_one_shard(
         let run = |isolation| {
             run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
         };
-        let (code, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
-        return Ok((plan.shard_id, cfg.client_worker, code));
+        let (exit, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
+        return Ok((plan.shard_id, cfg.client_worker, exit.code));
     };
 
     let mut env = HashMap::new();
@@ -2600,8 +2637,8 @@ async fn execute_one_shard(
             let run = |isolation| {
                 run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
             };
-            let (code, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
-            return Ok((plan.shard_id, cfg.client_worker, code));
+            let (exit, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
+            return Ok((plan.shard_id, cfg.client_worker, exit.code));
         }
         Err(err) => {
             renewer.abort();
@@ -2613,8 +2650,8 @@ async fn execute_one_shard(
             let run = |isolation| {
                 run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
             };
-            let (code, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
-            return Ok((plan.shard_id, cfg.client_worker, code));
+            let (exit, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
+            return Ok((plan.shard_id, cfg.client_worker, exit.code));
         }
     };
 
@@ -2725,7 +2762,7 @@ async fn execute_one_shard(
                     run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
                 };
                 match rerun_with_held_turn(&http, &cfg, &req, true, run).await? {
-                    Ok((code, _)) => return Ok((plan.shard_id, cfg.client_worker, code)),
+                    Ok((exit, _)) => return Ok((plan.shard_id, cfg.client_worker, exit.code)),
                     Err(why) => why,
                 }
             }
@@ -2741,9 +2778,9 @@ async fn run_local_measured_with_env(
     command: &[String],
     extra_env: &[(String, String)],
     isolation: Option<Isolation>,
-) -> Result<(i32, f64, u64)> {
+) -> Result<LocalExit> {
     if let Some(code) = crate::interrupt::received() {
-        return Ok((code, 0.0, 0));
+        return Ok(LocalExit::interrupted(code));
     }
     let start = Instant::now();
     let mut cmd = local_command(command, isolation.as_ref());
@@ -2760,12 +2797,22 @@ async fn run_local_measured_with_env(
         .spawn()
         .with_context(|| format!("failed to spawn local command '{}'", command[0]))?;
 
+    let oom = OomWatch::start(child.id());
     let mut peak = 0;
     let code = crate::interrupt::wait_child(&mut child, own_group, |pid| {
         peak = peak.max(sample_process_tree_anon_mb(pid));
     })
     .await?;
-    Ok((code, start.elapsed().as_secs_f64(), peak))
+    let oom_killed = oom.finish(code);
+    if oom_killed {
+        note_local_oom(None, false);
+    }
+    Ok(LocalExit {
+        code,
+        seconds: start.elapsed().as_secs_f64(),
+        peak_mb: peak,
+        oom_killed,
+    })
 }
 
 async fn request_placement(
@@ -3186,13 +3233,11 @@ async fn run_local_capture(
     log_path: Option<&Path>,
     suppress_raw_stdio: bool,
     isolation: Option<Isolation>,
-) -> Result<i32> {
+) -> Result<LocalExit> {
     if log_path.is_none() && !suppress_raw_stdio {
         return run_local_plain(dir, command, isolation).await;
     }
-    let (code, _, _) =
-        run_local_measured_capture(dir, command, log_path, suppress_raw_stdio, isolation).await?;
-    Ok(code)
+    run_local_measured_capture(dir, command, log_path, suppress_raw_stdio, isolation).await
 }
 
 /// Run a command locally while sampling peak memory and optionally capturing output to `log_path`.
@@ -3202,9 +3247,9 @@ async fn run_local_measured_capture(
     log_path: Option<&Path>,
     suppress_raw_stdio: bool,
     isolation: Option<Isolation>,
-) -> Result<(i32, f64, u64)> {
+) -> Result<LocalExit> {
     if let Some(code) = crate::interrupt::received() {
-        return Ok((code, 0.0, 0));
+        return Ok(LocalExit::interrupted(code));
     }
     let start = Instant::now();
     let mut cmd = local_command(command, isolation.as_ref());
@@ -3274,11 +3319,13 @@ async fn run_local_measured_capture(
         None
     };
 
+    let oom = OomWatch::start(child.id());
     let mut peak = 0;
     let code = crate::interrupt::wait_child(&mut child, own_group, |pid| {
         peak = peak.max(sample_process_tree_anon_mb(pid));
     })
     .await?;
+    let oom_killed = oom.finish(code);
 
     if let Some(t) = out_task {
         let _ = t.await;
@@ -3286,8 +3333,16 @@ async fn run_local_measured_capture(
     if let Some(t) = err_task {
         let _ = t.await;
     }
+    if oom_killed {
+        note_local_oom(log_path, suppress_raw_stdio);
+    }
 
-    Ok((code, start.elapsed().as_secs_f64(), peak))
+    Ok(LocalExit {
+        code,
+        seconds: start.elapsed().as_secs_f64(),
+        peak_mb: peak,
+        oom_killed,
+    })
 }
 
 /// Run a command directly in `dir` with inherited stdio (fallback path).
@@ -3295,10 +3350,11 @@ async fn run_local_plain(
     dir: &Path,
     command: &[String],
     isolation: Option<Isolation>,
-) -> Result<i32> {
+) -> Result<LocalExit> {
     if let Some(code) = crate::interrupt::received() {
-        return Ok(code);
+        return Ok(LocalExit::interrupted(code));
     }
+    let start = Instant::now();
     let mut cmd = local_command(command, isolation.as_ref());
     cmd.current_dir(dir)
         .env("RELEVO_ACTIVE", "1")
@@ -3309,7 +3365,18 @@ async fn run_local_plain(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to run local command '{}'", command[0]))?;
-    Ok(crate::interrupt::wait_child(&mut child, own_group, |_| {}).await?)
+    let oom = OomWatch::start(child.id());
+    let code = crate::interrupt::wait_child(&mut child, own_group, |_| {}).await?;
+    let oom_killed = oom.finish(code);
+    if oom_killed {
+        note_local_oom(None, false);
+    }
+    Ok(LocalExit {
+        code,
+        seconds: start.elapsed().as_secs_f64(),
+        peak_mb: 0,
+        oom_killed,
+    })
 }
 
 /// Format a human-readable table for `relevo status`.
