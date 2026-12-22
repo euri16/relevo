@@ -7,6 +7,7 @@ pub mod coordinator;
 pub mod gradle;
 pub mod interrupt;
 pub mod isolate;
+pub mod local_oom;
 pub mod mcp;
 pub mod memory;
 pub mod placement;

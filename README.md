@@ -193,6 +193,8 @@ isolate_command = "stack build isolate --mb {mb}"
 - A hook that fails, cannot start or takes more than 30 s never stops the job. relevo prints `[relevo] isolate_command failed (...); running without isolation` and runs the command anyway; on success it prints `[relevo] isolated: <the hook's last line>`.
 - Without the key, or with `RELEVO_ISOLATE_COMMAND=""`, relevo runs local commands exactly as before.
 
+When the kernel OOM-kills a job that runs on your machine, relevo says so instead of leaving a bare `137` or `143`: it prints `[relevo] the job was OOM-killed on this machine ...`, `--summary` adds a line `oom_killed=true`, `--json` has `"oom_killed": true` (as it does for a job killed on a worker), and `relevo explain` shows it for the run's ticket. The exit code stays the command's. Without a unit of its own the job shares relevo's cgroup, where a kill may be of something else, so there it counts only when the job itself ended by `SIGKILL` (`137`). A Gradle daemon killed in a cgroup of its own is not noticed.
+
 ## Gradle setup
 
 Install the init script once:

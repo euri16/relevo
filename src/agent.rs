@@ -95,6 +95,7 @@ pub fn spawn_detached_run(
         state: "running".to_string(),
         runner_pid: None,
         exit_code: None,
+        oom_killed: false,
         started_at: now_epoch(),
         finished_at: None,
         duration_secs: None,
@@ -198,6 +199,7 @@ pub async fn wait_for_run(
                 ticket: m.ticket,
                 reason: m.reason.unwrap_or_else(|| "wait timed out".to_string()),
                 exit_code: exit_code::TIMEOUT,
+                oom_killed: m.oom_killed,
                 duration_secs: start.elapsed().as_secs_f64(),
                 log_path: m.log_path,
                 errors: err_sum.errors,
@@ -242,6 +244,7 @@ pub async fn wait_for_run(
         ticket: meta.ticket,
         reason: meta.reason.unwrap_or_default(),
         exit_code: code,
+        oom_killed: meta.oom_killed,
         duration_secs,
         log_path: meta.log_path,
         errors: err_sum.errors,
@@ -416,6 +419,8 @@ pub fn format_explain_text(p: &PlacementRecord) -> String {
             .unwrap_or_else(|| "-".to_string()),
         if p.cap_killed {
             " (killed at its memory cap)"
+        } else if p.oom_killed && p.local {
+            " (OOM-killed by its unit's memory limit, a limit above it or the machine running out)"
         } else if p.oom_killed {
             " (OOM-killed by a memory limit above its cap or the machine running out)"
         } else {

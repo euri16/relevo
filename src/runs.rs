@@ -53,6 +53,9 @@ pub struct RunMeta {
     pub runner_pid: Option<u32>,
     #[serde(default)]
     pub exit_code: Option<i32>,
+    /// The kernel OOM-killed the command, on this machine or on its worker.
+    #[serde(default)]
+    pub oom_killed: bool,
     pub started_at: i64,
     #[serde(default)]
     pub finished_at: Option<i64>,
@@ -78,6 +81,9 @@ pub struct RunResultOutput {
     pub ticket: Option<String>,
     pub reason: String,
     pub exit_code: i32,
+    /// The kernel OOM-killed the command, on this machine or on its worker.
+    #[serde(default)]
+    pub oom_killed: bool,
     pub duration_secs: f64,
     pub log_path: String,
     pub errors: Vec<String>,
@@ -266,6 +272,9 @@ pub fn format_summary_text(out: &RunResultOutput) -> String {
     ));
     if let Some(ticket) = &out.ticket {
         s.push_str(&format!("ticket={ticket}\n"));
+    }
+    if out.oom_killed {
+        s.push_str("oom_killed=true\n");
     }
     if !out.errors.is_empty() {
         s.push_str("errors:\n");

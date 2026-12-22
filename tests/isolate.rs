@@ -225,31 +225,40 @@ fn the_environment_variable_sets_and_clears_the_hook() {
     );
 }
 
-/// A local placement gives the hook the memory turn the coordinator expects the job to
-/// need, the same figure it holds the turn for, rather than the client's own default.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_local_placement_gives_the_hook_the_coordinators_expected_peak() {
-    let s = setup();
-    let token = "isolate-client-tok";
-    let coord_cfg = CoordinatorConfig {
+const TOKEN: &str = "isolate-client-tok";
+
+/// A coordinator for one tenant whose client key is [`TOKEN`], and its URL.
+async fn start_coordinator(s: &Setup) -> (String, tokio::task::JoinHandle<anyhow::Result<()>>) {
+    let cfg = CoordinatorConfig {
         bind: "127.0.0.1:0".to_string(),
         db_path: s.root.join("coord.db"),
         policy: PlacementPolicy::Fastest,
         tenants: vec![TenantConfig {
             name: "eng".to_string(),
             token_hash: String::new(),
-            client_token_hashes: vec![hash_token(token)],
+            client_token_hashes: vec![hash_token(TOKEN)],
             clients: Vec::new(),
             client_uid: None,
         }],
         ..Default::default()
     };
-    let expected_mb = coord_cfg.kind_config("default").default_peak_mb;
+    let (addr, handle) = coordinator::start_server(cfg).await.unwrap();
+    (format!("http://{addr}"), handle)
+}
+
+/// A local placement gives the hook the memory turn the coordinator expects the job to
+/// need, the same figure it holds the turn for, rather than the client's own default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_placement_gives_the_hook_the_coordinators_expected_peak() {
+    let s = setup();
+    let expected_mb = CoordinatorConfig::default()
+        .kind_config("default")
+        .default_peak_mb;
     assert_ne!(expected_mb, 777);
-    let (addr, handle) = coordinator::start_server(coord_cfg).await.unwrap();
+    let (url, handle) = start_coordinator(&s).await;
 
     let hook = format!("{} --mb {{mb}}", s.hook.display());
-    let cfg = client_config(&s, &format!("http://{addr}"), token, Some(&hook));
+    let cfg = client_config(&s, &url, TOKEN, Some(&hook));
     let mut cmd = relevo(&s, &cfg);
     cmd.env("RELEVO_WHERE", "local")
         .args(["run", "--", "sh", "-c", "echo $$ > cmd.pid"]);
@@ -262,5 +271,64 @@ async fn a_local_placement_gives_the_hook_the_coordinators_expected_peak() {
 
     let command_pid = read(&s.project.join("cmd.pid"));
     assert_eq!(read(&s.record), format!("{command_pid} --mb {expected_mb}"));
+    handle.abort();
+}
+
+/// A job somebody killed died of SIGKILL too, but the kernel did not run out of memory.
+#[test]
+fn a_job_killed_by_hand_is_not_reported_as_oom_killed() {
+    let s = setup();
+    let out = run_offline(&s, None, &["run", "--json", "--", "sh", "-c", "kill -9 $$"]);
+    assert_eq!(out.status.code(), Some(137));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["exit_code"], 137);
+    assert_eq!(json["oom_killed"], false);
+    let log = std::fs::read_to_string(json["log_path"].as_str().unwrap()).unwrap();
+    assert!(!log.contains("OOM-killed"), "log: {log}");
+}
+
+/// A job that outgrows the unit its hook gave it is reported as OOM-killed, both to
+/// whoever ran it and to the coordinator, although the unit's cgroup is gone by then.
+/// Needs a hook that caps its caller's parent for real below 4 GB, so it is run by hand:
+///
+/// `RELEVO_TEST_ISOLATE_COMMAND='stack build isolate --mb {mb}' cargo test --test isolate -- --ignored`
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a real isolate_command in RELEVO_TEST_ISOLATE_COMMAND"]
+async fn a_job_the_kernel_kills_in_its_unit_is_reported_as_oom_killed() {
+    let s = setup();
+    let hook = std::env::var("RELEVO_TEST_ISOLATE_COMMAND").unwrap();
+    let (url, handle) = start_coordinator(&s).await;
+    let cfg = client_config(&s, &url, TOKEN, Some(&hook));
+
+    // `awk` doubles a string until it is stopped; should the hook fail, 4 GB is all it gets.
+    // The first job is the process killed, the second a shell whose child is.
+    let hog = r#"awk 'BEGIN { s = "x"; while (1) { s = s s; a[n++] = s } }'"#;
+    for script in [
+        format!("ulimit -v 4000000; exec {hog}"),
+        format!("ulimit -v 4000000; {hog}; exit 9"),
+    ] {
+        let mut cmd = relevo(&s, &cfg);
+        cmd.env("RELEVO_WHERE", "local")
+            .args(["run", "--json", "--", "sh", "-c", &script]);
+        let out = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let log = std::fs::read_to_string(json["log_path"].as_str().unwrap()).unwrap();
+        assert!(log.contains("[relevo] isolated:"), "log: {log}");
+        assert_eq!(json["oom_killed"], true, "{json}\nlog: {log}");
+        assert_eq!(json["state"], "finished");
+        assert!(log.contains("[relevo] the job was OOM-killed on this machine"));
+
+        let ticket = json["ticket"].as_str().unwrap().to_string();
+        let mut cmd = relevo(&s, &cfg);
+        cmd.args(["explain", &ticket, "--json"]);
+        let out = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+            .await
+            .unwrap();
+        let placement: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(placement["oom_killed"], true, "{placement}");
+        assert_eq!(placement["cap_killed"], false, "{placement}");
+    }
     handle.abort();
 }

@@ -23,6 +23,7 @@ Guidelines for coding agents and contributors working in the `relevo` repository
 | `src/memory.rs` | Multi-source free memory (lowest wins: `machine`, `cgroup`, `container`, `command`), process-tree `RssAnon` sampler, cgroup v2 helper, daemon detection, `statvfs` |
 | `src/admission.rs` | External memory broker hook (`acquire`, `renew`, `release`) |
 | `src/isolate.rs` | Client `isolate_command` hook for local jobs that are not Gradle builds, and the hidden `relevo isolate-exec` shim that runs it and then `exec`s the job |
+| `src/local_oom.rs` | Whether the kernel OOM-killed a job the client ran here: a thread follows `memory.events` of the job's cgroup, which is gone by the time the job is reaped |
 | `src/coordinator.rs` | Axum coordinator service, tenant/worker/admin auth, batch placement, build cache, Prometheus `/metrics`, ticket expiry reaper |
 | `src/worker.rs` | Axum worker service, heartbeats, streaming uploads, process-group jobs, NDJSON streaming, `follow`, cancel, workspace cleanup |
 | `src/client.rs` | `place`, `run` (`--summary`, lifelines), `test` (sharded), `status`, `ticket`, ticket renewal, fallback-to-local logic |
@@ -36,7 +37,7 @@ Guidelines for coding agents and contributors working in the `relevo` repository
 | `tests/gradle_integration.rs` | Real Gradle 8.14.2 and 9.0.0 tests with wrapper, JDK 17, and `--configuration-cache` |
 | `tests/review_regressions.rs` | Regression tests covering the v1 independent review findings |
 | `tests/review_coverage.rs` | Extended coverage: live Gradle 8.13/9.1.0 daemon, included builds, cancel, worker death, timeouts, concurrency, malicious HTTP tar |
-| `tests/isolate.rs` | Client `isolate_command`: the hook's parent becomes the job, `{mb}` from the placement or the kind, Gradle skipped, failing hooks never stop the job |
+| `tests/isolate.rs` | Client `isolate_command`: the hook's parent becomes the job, `{mb}` from the placement or the kind, Gradle skipped, failing hooks never stop the job, OOM kills reported (the real one is `--ignored` and needs `RELEVO_TEST_ISOLATE_COMMAND`) |
 | `tests/agent_ready.rs` | Agent CLI (`--summary`, `--detach`/`wait`/`logs`/`cancel`, `explain`, lifelines, exit codes), client vs admin key isolation, and `relevo mcp` stdio JSON-RPC |
 
 ## Non-negotiable rules
