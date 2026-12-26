@@ -300,6 +300,7 @@ async fn finding_2_concurrent_placements_and_cross_tenant_machine_capacity() {
             args: vec!["build".to_string()],
             dir_size_bytes: Some(100),
             where_override: None,
+            local_reason: None,
         })
         .send()
         .await
@@ -325,6 +326,7 @@ async fn finding_2_concurrent_placements_and_cross_tenant_machine_capacity() {
             args: vec!["build".to_string()],
             dir_size_bytes: Some(100),
             where_override: None,
+            local_reason: None,
         })
         .send()
         .await
@@ -500,6 +502,7 @@ async fn findings_7_8_10_11_security_fetch_fallback_and_token_expiry() {
             args: vec!["echo".to_string()],
             dir_size_bytes: Some(10),
             where_override: None,
+            local_reason: None,
         })
         .send()
         .await
@@ -534,6 +537,7 @@ async fn findings_7_8_10_11_security_fetch_fallback_and_token_expiry() {
             upload_seconds: None,
             oom_killed: false,
             cap_killed: false,
+            outgrew_unit: false,
         })
         .send()
         .await

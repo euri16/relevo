@@ -33,6 +33,8 @@ use crate::runs::{
 };
 use crate::security::{current_uid, verify_dir_ownership};
 use crate::shard::{ShardBy, TestShardPlan, plan_test_shards, summarize_junit_xml};
+use crate::solo::{self, Solo};
+use crate::stays::stays_here;
 use crate::sync::{
     ChannelReader, ChannelWriter, FetchFilter, LinkPolicy, UnpackReport, build_fetch_manifest_with,
     build_manifest_with, pack_zstd_tar_writer_with, unpack_zstd_tar_reader_filtered,
@@ -87,10 +89,14 @@ struct JobExit {
     oom_killed: bool,
     cap_killed: bool,
     memory_cap_mb: Option<u64>,
+    /// The worker ended it because its machine was running out of memory.
+    evicted: bool,
+    /// The worker stopped answering after the job started, so how it ended is not known.
+    lost: bool,
 }
 
 impl JobExit {
-    /// A job that ended without an exit event (cancelled, interrupted or lost).
+    /// A job cancelled or interrupted.
     fn interrupted(code: i32) -> Self {
         Self {
             code,
@@ -99,6 +105,15 @@ impl JobExit {
             oom_killed: false,
             cap_killed: false,
             memory_cap_mb: None,
+            evicted: false,
+            lost: false,
+        }
+    }
+
+    fn lost() -> Self {
+        Self {
+            lost: true,
+            ..Self::interrupted(1)
         }
     }
 
@@ -108,20 +123,26 @@ impl JobExit {
             seconds: self.seconds,
             peak_mb: self.peak_mb,
             upload_seconds,
-            oom_killed: self.oom_killed,
+            oom_killed: self.oom_killed || self.evicted,
             cap_killed: self.cap_killed,
+            outgrew_unit: false,
         }
     }
 
-    /// The line printed when the kernel OOM-killed the job on its worker. Whether a job
-    /// killed at its own cap runs again here is said after its outputs are fetched (see
-    /// `rerun_after_cap_kill`).
+    /// The line printed when the kernel OOM-killed the job on its worker, or the worker
+    /// ended it for memory. Whether a job cut short runs again here is said after its
+    /// outputs are fetched (see [`JobExit::cut_short`]).
     fn oom_note(&self) -> Option<String> {
         let cap = self
             .memory_cap_mb
             .map(|mb| format!(" of {mb} MB"))
             .unwrap_or_default();
-        if self.cap_killed {
+        if self.evicted {
+            Some(
+                "[relevo] the worker ended the job: its machine was running out of memory"
+                    .to_string(),
+            )
+        } else if self.cap_killed {
             Some(format!(
                 "[relevo] the worker killed the job at its memory cap{cap}; relevo will reserve more memory for it next time"
             ))
@@ -135,11 +156,22 @@ impl JobExit {
         }
     }
 
-    /// Whether the job may run again on this machine: it was killed at its own cap, so the
-    /// worker could not give it the memory it needs this time. [`no_rerun_reason`] and
-    /// [`rerun_with_held_turn`] decide whether it does.
-    fn rerun_after_cap_kill(&self) -> bool {
-        self.cap_killed && self.code != 0
+    /// What kept the worker from running the job to its end, when that is no fault of the
+    /// command: the worker could not give it the memory it needs, or went away with it. Such
+    /// a job may run again on this machine; [`no_rerun_reason`] and [`rerun_with_held_turn`]
+    /// decide whether it does.
+    fn cut_short(&self) -> Option<&'static str> {
+        if self.code == 0 {
+            None
+        } else if self.cap_killed {
+            Some("killed at its memory cap")
+        } else if self.evicted {
+            Some("ended to free memory")
+        } else if self.lost {
+            Some("lost")
+        } else {
+            None
+        }
     }
 }
 
@@ -151,21 +183,27 @@ struct LocalExit {
     peak_mb: u64,
     /// The kernel OOM-killed it, whatever limit ran out (see [`crate::local_oom`]).
     oom_killed: bool,
+    /// The limit that ran out was that of the unit the job ran in.
+    outgrew_unit: bool,
+    /// Whether it ran at all.
+    started: bool,
 }
 
 impl LocalExit {
-    /// A job that a signal kept from starting.
-    fn interrupted(code: i32) -> Self {
+    /// A job that never started: a signal came first, or it got no memory turn.
+    fn not_started(code: i32) -> Self {
         Self {
+            started: false,
             code,
             seconds: 0.0,
             peak_mb: 0,
             oom_killed: false,
+            outgrew_unit: false,
         }
     }
 
     /// The unit that capped the job is the hook's, not relevo's, so a kill in it is never
-    /// reported as one at relevo's own cap.
+    /// reported as one at relevo's own cap, but as a job that outgrew its unit.
     fn finish_request(&self) -> TicketFinishRequest {
         TicketFinishRequest {
             exit: self.code,
@@ -174,7 +212,106 @@ impl LocalExit {
             upload_seconds: Some(0.0),
             oom_killed: self.oom_killed,
             cap_killed: false,
+            outgrew_unit: self.outgrew_unit,
         }
+    }
+}
+
+/// Whether a local job may start.
+enum Leave {
+    /// It holds its memory turn, or none is needed.
+    Granted,
+    /// Nobody can say whether there is room, and no other job runs without a turn. Kept
+    /// while the job runs.
+    Alone(#[allow(dead_code)] Solo),
+    /// It runs inside a job of relevo on this machine, within that job's memory.
+    Inside,
+    /// It may not, and relevo ends with this code.
+    Refused(i32),
+}
+
+/// Whether a local job whose memory turn went as `admission` says may run (`None` when no
+/// turn could be asked for). Without `require_local_turn`, always. `say` prints to the
+/// user and the log.
+async fn leave_to_run(cfg: &ClientConfig, admission: Option<&str>, say: impl Fn(&str)) -> Leave {
+    let is = |o: AdmissionOutcome| admission == Some(o.as_str());
+    if !cfg.require_local_turn || is(AdmissionOutcome::Admitted) || is(AdmissionOutcome::NoHook) {
+        return Leave::Granted;
+    }
+    // Waiting for the job around it, which waits for this one, would never end.
+    if std::env::var_os("RELEVO_ACTIVE").is_some() {
+        return Leave::Inside;
+    }
+    if is(AdmissionOutcome::Rejected) || is(AdmissionOutcome::TimedOut) {
+        say("no room for this job on this machine now, so it did not run; try it again later");
+        return Leave::Refused(exit_code::NO_TURN);
+    }
+    let started = Instant::now();
+    let limit = Duration::from_secs(cfg.admission_wait_secs);
+    let mut next_line = Duration::ZERO;
+    loop {
+        match solo::try_take() {
+            Ok(Some(lock)) => {
+                say("nobody can say how much memory is free here, so this job runs alone");
+                return Leave::Alone(lock);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                say(&format!(
+                    "this job has no memory turn and cannot make sure it runs alone ({err:#}), so it did not run"
+                ));
+                return Leave::Refused(exit_code::NO_TURN);
+            }
+        }
+        let waited = started.elapsed();
+        if waited >= limit {
+            say(&format!(
+                "other jobs without a memory turn were running for {:.0}s, so this one did not run; try it again later",
+                waited.as_secs_f64()
+            ));
+            return Leave::Refused(exit_code::NO_TURN);
+        }
+        if waited >= next_line {
+            say(&format!(
+                "waiting for another job without a memory turn to end ({:.0}s so far)",
+                waited.as_secs_f64()
+            ));
+            next_line = waited + Duration::from_secs(lifeline_secs());
+        }
+        let pause = Duration::from_secs(1).min(limit - waited);
+        if let Err(Interrupted(code)) = or_signal(tokio::time::sleep(pause)).await {
+            return Leave::Refused(code);
+        }
+    }
+}
+
+/// Run a local job if [`leave_to_run`] lets it. `isolation` is the one it gets with a
+/// turn of its own; inside another job it stays in that job's unit instead.
+async fn run_if_allowed<F>(
+    cfg: &ClientConfig,
+    admission: Option<&str>,
+    isolation: Option<Isolation>,
+    say: impl Fn(&str),
+    run: impl FnOnce(Option<Isolation>) -> F,
+) -> Result<LocalExit>
+where
+    F: std::future::Future<Output = Result<LocalExit>>,
+{
+    match leave_to_run(cfg, admission, say).await {
+        Leave::Refused(code) => Ok(LocalExit::not_started(code)),
+        Leave::Inside => run(None).await,
+        Leave::Granted => run(isolation).await,
+        Leave::Alone(_lock) => run(isolation).await,
+    }
+}
+
+/// Print a `[relevo]` line, unless `quiet`, and add it to the run's log.
+fn say_line(line: &str, log_path: Option<&Path>, quiet: bool) {
+    if let Some(lp) = log_path {
+        append_log_bytes(lp, format!("[relevo] {line}\n").as_bytes());
+    }
+    if !quiet {
+        eprintln!("[relevo] {line}");
     }
 }
 
@@ -189,10 +326,10 @@ fn note_local_oom(log_path: Option<&Path>, quiet: bool) {
     }
 }
 
-/// Why a job killed at its memory cap on a worker does not run again here, or `None` when
-/// it may. The command already ran, at least partly, so only a kind that sets
-/// `rerun_after_cap_kill` (one whose commands are safe to run twice, like a Gradle build)
-/// runs again, and never when the user forced the job onto that worker.
+/// Why a job cut short on a worker does not run again here, or `None` when it may. The
+/// command already ran, at least partly, so only a kind that sets `rerun_after_cap_kill`
+/// (one whose commands are safe to run twice, like a Gradle build) runs again, and never
+/// when the user forced the job onto that worker.
 fn no_rerun_reason(cfg: &ClientConfig, req: &PlacementRequest) -> Option<String> {
     if !cfg.kind_config(&req.kind).rerun_after_cap_kill {
         return Some(format!(
@@ -208,10 +345,10 @@ fn no_rerun_reason(cfg: &ClientConfig, req: &PlacementRequest) -> Option<String>
     forced.map(|worker| format!("the run was forced onto {worker}"))
 }
 
-/// Say that a run killed at its memory cap, which may run again here, is not fetched.
+/// Say that a run cut short, which may run again here, is not fetched.
 fn note_outputs_left(worker: &str, prefix: &str, log_path: Option<&Path>, quiet: bool) {
     let note = format!(
-        "{prefix}[relevo] not fetching the outputs of the run killed on {worker}: they are cut short, and it may run again here\n"
+        "{prefix}[relevo] not fetching the outputs of the run on {worker}: they are cut short, and it may run again here\n"
     );
     if let Some(lp) = log_path {
         append_log_bytes(lp, note.as_bytes());
@@ -221,7 +358,7 @@ fn note_outputs_left(worker: &str, prefix: &str, log_path: Option<&Path>, quiet:
     }
 }
 
-/// Say why a job killed at its memory cap does not run again here.
+/// Say why a job cut short on a worker does not run again here.
 fn report_no_rerun(why: &str, prefix: &str, log_path: Option<&Path>, quiet: bool) -> String {
     let note = format!("not running it again locally: {why}");
     if let Some(lp) = log_path {
@@ -346,6 +483,11 @@ pub async fn place(
     args: &[String],
     prepare: bool,
 ) -> Result<PlaceOutput> {
+    // The caller runs the build, not relevo, and decides what it does without a turn.
+    let cfg = &ClientConfig {
+        require_local_turn: false,
+        ..cfg.clone()
+    };
     let abs_dir = resolve_abs_dir(dir)?;
     #[cfg(unix)]
     verify_dir_ownership(&abs_dir, current_uid())
@@ -441,6 +583,7 @@ pub async fn place(
         args: args.to_vec(),
         dir_size_bytes: Some(dir_size_bytes),
         where_override,
+        local_reason: None,
     };
 
     let placement = match request_placement(&http, cfg, &req).await {
@@ -510,24 +653,14 @@ pub async fn place(
     // Remote placement with `--prepare`: verify worker responds and complete upload BEFORE
     // Gradle touches startParameter.
     let Some(worker_url) = placement.worker_url.as_deref() else {
-        cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
-        return place_local_fallback(
-            &http,
-            cfg,
-            &req,
-            "remote worker missing URL; falling back to local".to_string(),
-        )
-        .await;
+        let reason = "remote worker missing URL; falling back to local".to_string();
+        fail_ticket_best_effort(&http, cfg, &placement.ticket, &reason).await;
+        return place_local_fallback(&http, cfg, &req, reason).await;
     };
     let Some(job_token) = placement.job_token.as_deref() else {
-        cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
-        return place_local_fallback(
-            &http,
-            cfg,
-            &req,
-            "remote placement missing job token; falling back to local".to_string(),
-        )
-        .await;
+        let reason = "remote placement missing job token; falling back to local".to_string();
+        fail_ticket_best_effort(&http, cfg, &placement.ticket, &reason).await;
+        return place_local_fallback(&http, cfg, &req, reason).await;
     };
 
     // 1. Confirm worker is reachable via /health.
@@ -539,11 +672,11 @@ pub async fn place(
         .map(|r| r.status().is_success())
         .unwrap_or(false);
     if !health_ok {
-        cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
         let reason = format!(
             "worker '{}' unreachable; falling back to local",
             placement.worker
         );
+        fail_ticket_best_effort(&http, cfg, &placement.ticket, &reason).await;
         return place_local_fallback(&http, cfg, &req, reason).await;
     }
 
@@ -588,11 +721,11 @@ pub async fn place(
             admission: None,
         }),
         Err(err) => {
-            cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
             let reason = format!(
                 "upload to '{}' failed ({err}); falling back to local",
                 placement.worker
             );
+            fail_ticket_best_effort(&http, cfg, &placement.ticket, &reason).await;
             place_local_fallback(&http, cfg, &req, reason).await
         }
     }
@@ -607,12 +740,14 @@ struct LocalTurn {
 }
 
 /// Get a local placement for a job whose remote path failed and take its memory turn on
-/// the client's own worker, so the fallback waits for room like any local job. `None`
-/// when the coordinator cannot give one; the job then runs without a turn.
+/// the client's own worker, so the fallback waits for room like any local job. The
+/// placement records `reason`. `None` when the coordinator cannot give one; the job then
+/// runs without a turn.
 async fn take_fallback_turn(
     http: &reqwest::Client,
     cfg: &ClientConfig,
     req: &PlacementRequest,
+    reason: &str,
     announce: bool,
 ) -> Result<Option<LocalTurn>, Interrupted> {
     if let Some(code) = crate::interrupt::received() {
@@ -620,6 +755,7 @@ async fn take_fallback_turn(
     }
     let mut local_req = req.clone();
     local_req.where_override = Some("local".to_string());
+    local_req.local_reason = Some(reason.to_string());
     let placement = match request_placement(http, cfg, &local_req).await {
         Ok(p) if p.local => p,
         Ok(p) => {
@@ -630,7 +766,12 @@ async fn take_fallback_turn(
             warn!(error = %err, "no local placement for the fallback");
             if announce {
                 eprintln!(
-                    "[relevo] coordinator unavailable for a local turn ({err}); running locally without one"
+                    "[relevo] coordinator unavailable for a local turn ({err}){}",
+                    if cfg.require_local_turn {
+                        ""
+                    } else {
+                        "; running locally without one"
+                    }
                 );
             }
             return Ok(None);
@@ -663,35 +804,44 @@ async fn run_with_fallback_turn<F>(
     http: &reqwest::Client,
     cfg: &ClientConfig,
     req: &PlacementRequest,
+    reason: &str,
     announce: bool,
+    say: impl Fn(&str),
     run: impl FnOnce(Option<Isolation>) -> F,
 ) -> Result<(LocalExit, Option<String>)>
 where
     F: std::future::Future<Output = Result<LocalExit>>,
 {
-    let turn = take_fallback_turn(http, cfg, req, announce).await?;
+    let turn = take_fallback_turn(http, cfg, req, reason, announce).await?;
     let expected_peak_mb = turn.as_ref().map(|t| t.placement.expected_peak_mb);
     let isolation = local_isolation(cfg, &req.kind, &req.args, expected_peak_mb);
     let Some(turn) = turn else {
-        return run(isolation).await.map(|exit| (exit, None));
+        return run_if_allowed(cfg, None, isolation, say, run)
+            .await
+            .map(|exit| (exit, None));
     };
-    run_with_turn(http, cfg, turn, run(isolation)).await
+    let admission = turn.admission.clone();
+    let job = run_if_allowed(cfg, admission.as_deref(), isolation, say, run);
+    run_with_turn(http, cfg, turn, job).await
 }
 
-/// Run a job killed at its memory cap again on this machine, once, with a memory turn
+/// Run a job `cut_short` on a worker again on this machine, once, with a memory turn
 /// held on the client's own worker (outcome `admitted`). Without one it does not run, and
 /// the answer says why.
 async fn rerun_with_held_turn<F>(
     http: &reqwest::Client,
     cfg: &ClientConfig,
     req: &PlacementRequest,
+    cut_short: &str,
+    worker: &str,
     announce: bool,
     run: impl FnOnce(Option<Isolation>) -> F,
 ) -> Result<std::result::Result<(LocalExit, Option<String>), String>>
 where
     F: std::future::Future<Output = Result<LocalExit>>,
 {
-    let Some(turn) = take_fallback_turn(http, cfg, req, announce).await? else {
+    let reason = format!("{cut_short} on {worker}; running again locally");
+    let Some(turn) = take_fallback_turn(http, cfg, req, &reason, announce).await? else {
         return Ok(Err(
             "the coordinator gave no local placement to hold a memory turn with".to_string(),
         ));
@@ -730,7 +880,7 @@ async fn run_with_turn(
     let ticket = turn.placement.ticket;
     match measured {
         Ok(exit) => {
-            let _ = finish_ticket(http, cfg, &ticket, exit.finish_request()).await;
+            settle_local_ticket(http, cfg, &ticket, &exit).await;
             Ok((exit, Some(ticket)))
         }
         Err(err) => {
@@ -740,12 +890,27 @@ async fn run_with_turn(
     }
 }
 
+/// Finish a local job's ticket with its measurements, or cancel it if the job never ran.
+async fn settle_local_ticket(
+    http: &reqwest::Client,
+    cfg: &ClientConfig,
+    ticket: &str,
+    exit: &LocalExit,
+) {
+    if exit.started {
+        let _ = finish_ticket(http, cfg, ticket, exit.finish_request()).await;
+    } else {
+        cancel_ticket_best_effort(http, cfg, ticket).await;
+    }
+}
+
 /// [`run_with_fallback_turn`] for `relevo run`, whose output may be captured to a log.
 #[allow(clippy::too_many_arguments)]
 async fn run_local_fallback(
     http: &reqwest::Client,
     cfg: &ClientConfig,
     req: &PlacementRequest,
+    reason: &str,
     dir: &Path,
     command: &[String],
     log_path: Option<&Path>,
@@ -755,7 +920,8 @@ async fn run_local_fallback(
     let run = |isolation| {
         run_local_measured_capture(dir, command, log_path, suppress_raw_stdio, isolation)
     };
-    run_with_fallback_turn(http, cfg, req, announce, run).await
+    let say = |line: &str| say_line(line, log_path, suppress_raw_stdio);
+    run_with_fallback_turn(http, cfg, req, reason, announce, say, run).await
 }
 
 /// What `relevo place` answers when a job falls back to running locally with `reason`:
@@ -766,7 +932,7 @@ async fn place_local_fallback(
     req: &PlacementRequest,
     reason: String,
 ) -> Result<PlaceOutput> {
-    let turn = take_fallback_turn(http, cfg, req, true).await?;
+    let turn = take_fallback_turn(http, cfg, req, &reason, true).await?;
     let (worker, ticket, admission) = match turn {
         Some(t) => {
             t.renewer.abort();
@@ -989,6 +1155,8 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         out
     };
 
+    let say = |line: &str| say_line(line, log_path.as_deref(), suppress_raw_stdio);
+
     #[cfg(unix)]
     if let Err(err) = verify_dir_ownership(&abs_dir, current_uid()) {
         let reason = format!("directory ownership check failed ({err}); running locally");
@@ -996,14 +1164,16 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             eprintln!("[relevo] {reason}");
         }
         let isolation = local_isolation(cfg, &opts.kind, &opts.command, None);
-        let exit = run_local_capture(
-            &abs_dir,
-            &opts.command,
-            log_path.as_deref(),
-            suppress_raw_stdio,
-            isolation,
-        )
-        .await?;
+        let run = |isolation| {
+            run_local_capture(
+                &abs_dir,
+                &opts.command,
+                log_path.as_deref(),
+                suppress_raw_stdio,
+                isolation,
+            )
+        };
+        let exit = run_if_allowed(cfg, None, isolation, say, run).await?;
         return Ok(finish_output(
             cfg.client_worker.clone(),
             true,
@@ -1037,6 +1207,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 .ok()
                 .filter(|s| !s.trim().is_empty())
         }),
+        local_reason: None,
     };
     let announce = !(opts.json_output || opts.detached_id.is_some());
 
@@ -1052,6 +1223,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                     &http,
                     cfg,
                     &job_req,
+                    &reason,
                     &abs_dir,
                     &opts.command,
                     log_path.as_deref(),
@@ -1093,6 +1265,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                     &http,
                     cfg,
                     &job_req,
+                    &reason,
                     &abs_dir,
                     &opts.command,
                     log_path.as_deref(),
@@ -1118,6 +1291,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                     &http,
                     cfg,
                     &job_req,
+                    &reason,
                     &abs_dir,
                     &opts.command,
                     log_path.as_deref(),
@@ -1137,6 +1311,12 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         };
 
         job_req.dir_size_bytes = Some(dir_size_bytes);
+        if job_req.where_override.is_none()
+            && let Some(why) = stays_here(&opts.kind, &opts.command, &abs_dir, &manifest)
+        {
+            job_req.where_override = Some("local".to_string());
+            job_req.local_reason = Some(why);
+        }
         match request_placement(&http, cfg, &job_req).await {
             Ok(p) => (Some(p), Some(manifest)),
             Err(err) => {
@@ -1145,14 +1325,16 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                     eprintln!("[relevo] {reason}");
                 }
                 let isolation = local_isolation(cfg, &opts.kind, &opts.command, None);
-                let exit = run_local_capture(
-                    &abs_dir,
-                    &opts.command,
-                    log_path.as_deref(),
-                    suppress_raw_stdio,
-                    isolation,
-                )
-                .await?;
+                let run = |isolation| {
+                    run_local_capture(
+                        &abs_dir,
+                        &opts.command,
+                        log_path.as_deref(),
+                        suppress_raw_stdio,
+                        isolation,
+                    )
+                };
+                let exit = run_if_allowed(cfg, None, isolation, say, run).await?;
                 return Ok(finish_output(
                     cfg.client_worker.clone(),
                     true,
@@ -1207,31 +1389,27 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
     );
 
     if placement.local {
-        take_local_turn(
-            &http,
-            cfg,
-            &placement.ticket,
-            &placement.worker,
-            !(opts.json_output || opts.detached_id.is_some()),
-        )
-        .await
-        .inspect_err(|_| renewer.abort())?;
+        let admission = take_local_turn(&http, cfg, &placement.ticket, &placement.worker, announce)
+            .await
+            .inspect_err(|_| renewer.abort())?;
         let isolation = local_isolation(
             cfg,
             &opts.kind,
             &opts.command,
             Some(placement.expected_peak_mb),
         );
-        let exit = run_local_measured_capture(
-            &abs_dir,
-            &opts.command,
-            log_path.as_deref(),
-            suppress_raw_stdio,
-            isolation,
-        )
-        .await?;
+        let run = |isolation| {
+            run_local_measured_capture(
+                &abs_dir,
+                &opts.command,
+                log_path.as_deref(),
+                suppress_raw_stdio,
+                isolation,
+            )
+        };
+        let exit = run_if_allowed(cfg, admission.as_deref(), isolation, say, run).await?;
         renewer.abort();
-        let _ = finish_ticket(&http, cfg, &placement.ticket, exit.finish_request()).await;
+        settle_local_ticket(&http, cfg, &placement.ticket, &exit).await;
         return Ok(finish_output(
             placement.worker,
             true,
@@ -1244,8 +1422,8 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
 
     let Some(worker_url) = placement.worker_url.clone() else {
         renewer.abort();
-        cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
         let reason = "remote worker missing URL; falling back to local".to_string();
+        fail_ticket_best_effort(&http, cfg, &placement.ticket, &reason).await;
         if !suppress_raw_stdio {
             eprintln!("[relevo] {reason}");
         }
@@ -1253,6 +1431,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             &http,
             cfg,
             &job_req,
+            &reason,
             &abs_dir,
             &opts.command,
             log_path.as_deref(),
@@ -1271,8 +1450,8 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
     };
     let Some(job_token) = placement.job_token.clone() else {
         renewer.abort();
-        cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
         let reason = "remote placement missing job token; falling back to local".to_string();
+        fail_ticket_best_effort(&http, cfg, &placement.ticket, &reason).await;
         if !suppress_raw_stdio {
             eprintln!("[relevo] {reason}");
         }
@@ -1280,6 +1459,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             &http,
             cfg,
             &job_req,
+            &reason,
             &abs_dir,
             &opts.command,
             log_path.as_deref(),
@@ -1374,11 +1554,11 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             Err(err) => {
                 lifeline_task.abort();
                 renewer.abort();
-                cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
                 let reason = format!(
                     "sync to {} failed before start ({err}); falling back to local",
                     placement.worker
                 );
+                fail_ticket_best_effort(&http, cfg, &placement.ticket, &reason).await;
                 if !suppress_raw_stdio {
                     eprintln!("[relevo] {reason}");
                 }
@@ -1386,6 +1566,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                     &http,
                     cfg,
                     &job_req,
+                    &reason,
                     &abs_dir,
                     &opts.command,
                     log_path.as_deref(),
@@ -1440,11 +1621,11 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         Ok(r) => {
             let status = r.status();
             renewer.abort();
-            cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
             let reason = format!(
                 "worker {} rejected job start (HTTP {}); falling back to local",
                 placement.worker, status
             );
+            fail_ticket_best_effort(&http, cfg, &placement.ticket, &reason).await;
             if !suppress_raw_stdio {
                 eprintln!("[relevo] {reason}");
             }
@@ -1452,6 +1633,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 &http,
                 cfg,
                 &job_req,
+                &reason,
                 &abs_dir,
                 &opts.command,
                 log_path.as_deref(),
@@ -1470,11 +1652,11 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         }
         Err(err) => {
             renewer.abort();
-            cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
             let reason = format!(
                 "worker {} failed before start ({err}); falling back to local",
                 placement.worker
             );
+            fail_ticket_best_effort(&http, cfg, &placement.ticket, &reason).await;
             if !suppress_raw_stdio {
                 eprintln!("[relevo] {reason}");
             }
@@ -1482,6 +1664,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 &http,
                 cfg,
                 &job_req,
+                &reason,
                 &abs_dir,
                 &opts.command,
                 log_path.as_deref(),
@@ -1531,11 +1714,11 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 .send()
                 .await;
             renewer.abort();
-            cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
             let reason = format!(
                 "worker {} disconnected before start ({err}); falling back to local",
                 placement.worker
             );
+            fail_ticket_best_effort(&http, cfg, &placement.ticket, &reason).await;
             if !suppress_raw_stdio {
                 eprintln!("[relevo] {reason}");
             }
@@ -1543,6 +1726,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 &http,
                 cfg,
                 &job_req,
+                &reason,
                 &abs_dir,
                 &opts.command,
                 log_path.as_deref(),
@@ -1568,7 +1752,9 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                     job_id,
                     last_seq
                 );
-                if let Ok(resp) = http.get(&follow_url).bearer_auth(&job_token).send().await
+                // Through a tunnel, a machine that hangs still accepts the connection.
+                let asked = http.get(&follow_url).bearer_auth(&job_token).send();
+                if let Ok(Ok(resp)) = tokio::time::timeout(request_timeout(cfg), asked).await
                     && resp.status().is_success()
                     && consume_job_stream(
                         resp,
@@ -1607,14 +1793,17 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         );
     }
 
-    let exit = exit_info.unwrap_or(JobExit::interrupted(1));
+    let exit = exit_info.unwrap_or(JobExit::lost());
     let mut code = exit.code;
     let mut reason = placement.reason.clone();
     let mut interrupted = false;
-    // A run that will run again here leaves its outputs on the worker: a kill at the cap
-    // cut them short, and fetched they would come first, newer than the workspace.
-    let may_rerun = exit.rerun_after_cap_kill() && no_rerun_reason(cfg, &job_req).is_none();
-    if may_rerun {
+    if exit.lost {
+        say(&lost_note(&placement.worker));
+    }
+    // A run that will run again here leaves its outputs on the worker: they were cut
+    // short, and fetched they would come first, newer than the workspace.
+    let may_rerun = exit.cut_short().is_some() && no_rerun_reason(cfg, &job_req).is_none();
+    if may_rerun && !exit.lost {
         note_outputs_left(
             &placement.worker,
             "",
@@ -1624,6 +1813,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
     }
     if !fetch_globs.is_empty()
         && !may_rerun
+        && !exit.lost
         && let Err(err) = sync_down(
             &http,
             cfg,
@@ -1650,15 +1840,9 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
 
     renewer.abort();
 
-    let _ = finish_ticket(
-        &http,
-        cfg,
-        &placement.ticket,
-        exit.finish_request(upload_seconds),
-    )
-    .await;
+    finish_remote_ticket(&http, cfg, &placement, &exit, upload_seconds).await;
 
-    if exit.rerun_after_cap_kill() && !interrupted {
+    if let Some(cut_short) = exit.cut_short().filter(|_| !interrupted) {
         let rerun = match no_rerun_reason(cfg, &job_req) {
             Some(why) => Err(why),
             None => {
@@ -1671,15 +1855,13 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                         isolation,
                     )
                 };
-                rerun_with_held_turn(&http, cfg, &job_req, announce, run).await?
+                let worker = &placement.worker;
+                rerun_with_held_turn(&http, cfg, &job_req, cut_short, worker, announce, run).await?
             }
         };
         match rerun {
             Ok((exit, ticket)) => {
-                let reason = format!(
-                    "killed at its memory cap on {}; ran again locally",
-                    placement.worker
-                );
+                let reason = format!("{cut_short} on {}; ran again locally", placement.worker);
                 return Ok(finish_output(
                     cfg.client_worker.clone(),
                     true,
@@ -1691,7 +1873,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             }
             Err(why) => {
                 let note = report_no_rerun(&why, "", log_path.as_deref(), suppress_raw_stdio);
-                reason = format!("{reason}; killed at its memory cap; {note}");
+                reason = format!("{reason}; {cut_short}; {note}");
             }
         }
     }
@@ -1704,6 +1886,29 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         code,
         exit.oom_killed,
     ))
+}
+
+/// What to say when a worker went away with a job it had started.
+fn lost_note(worker: &str) -> String {
+    format!("{worker} stopped answering after the job started, so how it ended is not known")
+}
+
+/// Finish a remote job's ticket with its measurements. A job lost with its worker has
+/// none: it counts as a failure of the worker, not of the command.
+async fn finish_remote_ticket(
+    http: &reqwest::Client,
+    cfg: &ClientConfig,
+    placement: &PlacementResponse,
+    exit: &JobExit,
+    upload_seconds: Option<f64>,
+) {
+    if exit.lost {
+        let note = lost_note(&placement.worker);
+        fail_ticket_best_effort(http, cfg, &placement.ticket, &note).await;
+    } else {
+        let request = exit.finish_request(upload_seconds);
+        let _ = finish_ticket(http, cfg, &placement.ticket, request).await;
+    }
 }
 
 /// What to say when fetching a remote command's outputs failed.
@@ -1871,6 +2076,7 @@ fn handle_stream_event(
             oom_killed,
             cap_killed,
             memory_cap_mb,
+            evicted,
         } => {
             *last_seq = seq;
             let exit = JobExit {
@@ -1880,6 +2086,8 @@ fn handle_stream_event(
                 oom_killed,
                 cap_killed,
                 memory_cap_mb,
+                evicted,
+                lost: false,
             };
             if let Some(note) = exit.oom_note() {
                 if let Some(lp) = log_path {
@@ -2271,7 +2479,14 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
 
     let plans = plan_test_shards(&opts.kind, &abs_dir, &opts.command, opts.shards, opts.by);
     // The whole command, run here when sharding cannot place it.
-    let whole_isolation = || local_isolation(cfg, &opts.kind, &opts.command, None);
+    let run_whole = async || {
+        let isolation = local_isolation(cfg, &opts.kind, &opts.command, None);
+        let say = |line: &str| eprintln!("[relevo] {line}");
+        let run = |isolation| run_local_plain(&abs_dir, &opts.command, isolation);
+        run_if_allowed(cfg, None, isolation, say, run)
+            .await
+            .map(|exit| exit.code)
+    };
     if plans.len() <= 1 {
         let out = run_detailed(
             cfg,
@@ -2321,22 +2536,25 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
         Ok(Ok(res)) => res,
         Ok(Err(err)) => {
             eprintln!("[relevo] workspace scan failed ({err}); running locally");
-            return run_local_plain(&abs_dir, &opts.command, whole_isolation())
-                .await
-                .map(|exit| exit.code);
+            return run_whole().await;
         }
         Err(_) => {
             eprintln!("[relevo] workspace scan failed; running locally");
-            return run_local_plain(&abs_dir, &opts.command, whole_isolation())
-                .await
-                .map(|exit| exit.code);
+            return run_whole().await;
         }
     };
 
     let repo = detect_repo_name(&abs_dir);
-    let batch_where = std::env::var("RELEVO_WHERE")
+    let mut batch_where = std::env::var("RELEVO_WHERE")
         .ok()
         .filter(|s| !s.trim().is_empty());
+    let mut batch_reason = None;
+    if batch_where.is_none()
+        && let Some(why) = stays_here(&opts.kind, &opts.command, &abs_dir, &manifest)
+    {
+        batch_where = Some("local".to_string());
+        batch_reason = Some(why);
+    }
 
     let batch_req = BatchPlacementRequest {
         kind: opts.kind.clone(),
@@ -2344,6 +2562,7 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
         client_worker: cfg.client_worker.clone(),
         dir_size_bytes: Some(dir_size_bytes),
         where_override: batch_where.clone(),
+        local_reason: batch_reason.clone(),
         shards: plans
             .iter()
             .map(|p| BatchShardSpec {
@@ -2375,15 +2594,11 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
                 "[relevo] batch placement failed (HTTP {}); running locally",
                 r.status()
             );
-            return run_local_plain(&abs_dir, &opts.command, whole_isolation())
-                .await
-                .map(|exit| exit.code);
+            return run_whole().await;
         }
         Err(err) => {
             eprintln!("[relevo] coordinator unavailable ({err}); running locally");
-            return run_local_plain(&abs_dir, &opts.command, whole_isolation())
-                .await
-                .map(|exit| exit.code);
+            return run_whole().await;
         }
     };
 
@@ -2440,6 +2655,7 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
             args: plan.command.clone(),
             dir_size_bytes: Some(dir_size_bytes),
             where_override: batch_where.clone(),
+            local_reason: batch_reason.clone(),
         };
         let reruns = Arc::clone(&reruns);
 
@@ -2538,6 +2754,7 @@ async fn execute_one_shard(
     reruns: Arc<tokio::sync::Mutex<()>>,
 ) -> Result<(String, String, i32)> {
     let prefix = format!("[{} @ {}] ", plan.shard_id, placement.worker);
+    let say = |line: &str| eprintln!("[relevo] {}: {line}", plan.shard_id);
     eprintln!(
         "[relevo] {} -> {} ({})",
         plan.shard_id, placement.worker, placement.reason
@@ -2552,15 +2769,17 @@ async fn execute_one_shard(
     );
 
     if placement.local {
-        take_local_turn(&http, &cfg, &placement.ticket, &placement.worker, true)
+        let admission = take_local_turn(&http, &cfg, &placement.ticket, &placement.worker, true)
             .await
             .inspect_err(|_| renewer.abort())?;
         let isolation =
             local_isolation(&cfg, &kind, &plan.command, Some(placement.expected_peak_mb));
-        let exit = run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
-            .await?;
+        let run = |isolation| {
+            run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
+        };
+        let exit = run_if_allowed(&cfg, admission.as_deref(), isolation, say, run).await?;
         renewer.abort();
-        let _ = finish_ticket(&http, &cfg, &placement.ticket, exit.finish_request()).await;
+        settle_local_ticket(&http, &cfg, &placement.ticket, &exit).await;
         return Ok((plan.shard_id, placement.worker, exit.code));
     }
 
@@ -2568,15 +2787,17 @@ async fn execute_one_shard(
         Some(Ok(secs)) => Some(secs),
         Some(Err(err)) => {
             renewer.abort();
-            cancel_ticket_best_effort(&http, &cfg, &placement.ticket).await;
-            eprintln!(
-                "[relevo] {} upload to {} failed ({err}); falling back to local",
-                plan.shard_id, placement.worker
+            let reason = format!(
+                "upload to {} failed ({err}); falling back to local",
+                placement.worker
             );
+            fail_ticket_best_effort(&http, &cfg, &placement.ticket, &reason).await;
+            eprintln!("[relevo] {} {reason}", plan.shard_id);
             let run = |isolation| {
                 run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
             };
-            let (exit, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
+            let (exit, _) =
+                run_with_fallback_turn(&http, &cfg, &req, &reason, true, say, run).await?;
             return Ok((plan.shard_id, cfg.client_worker, exit.code));
         }
         None => None,
@@ -2586,11 +2807,12 @@ async fn execute_one_shard(
         (placement.worker_url.clone(), placement.job_token.clone())
     else {
         renewer.abort();
-        cancel_ticket_best_effort(&http, &cfg, &placement.ticket).await;
+        let reason = "remote placement missing URL or job token; falling back to local";
+        fail_ticket_best_effort(&http, &cfg, &placement.ticket, reason).await;
         let run = |isolation| {
             run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
         };
-        let (exit, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
+        let (exit, _) = run_with_fallback_turn(&http, &cfg, &req, reason, true, say, run).await?;
         return Ok((plan.shard_id, cfg.client_worker, exit.code));
     };
 
@@ -2627,30 +2849,33 @@ async fn execute_one_shard(
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             renewer.abort();
-            cancel_ticket_best_effort(&http, &cfg, &placement.ticket).await;
-            eprintln!(
-                "[relevo] {} rejected by {} (HTTP {}); falling back to local",
-                plan.shard_id,
+            let reason = format!(
+                "rejected by {} (HTTP {}); falling back to local",
                 placement.worker,
                 r.status()
             );
+            fail_ticket_best_effort(&http, &cfg, &placement.ticket, &reason).await;
+            eprintln!("[relevo] {} {reason}", plan.shard_id);
             let run = |isolation| {
                 run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
             };
-            let (exit, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
+            let (exit, _) =
+                run_with_fallback_turn(&http, &cfg, &req, &reason, true, say, run).await?;
             return Ok((plan.shard_id, cfg.client_worker, exit.code));
         }
         Err(err) => {
             renewer.abort();
-            cancel_ticket_best_effort(&http, &cfg, &placement.ticket).await;
-            eprintln!(
-                "[relevo] {} worker {} failed before start ({err}); falling back to local",
-                plan.shard_id, placement.worker
+            let reason = format!(
+                "worker {} failed before start ({err}); falling back to local",
+                placement.worker
             );
+            fail_ticket_best_effort(&http, &cfg, &placement.ticket, &reason).await;
+            eprintln!("[relevo] {} {reason}", plan.shard_id);
             let run = |isolation| {
                 run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
             };
-            let (exit, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
+            let (exit, _) =
+                run_with_fallback_turn(&http, &cfg, &req, &reason, true, say, run).await?;
             return Ok((plan.shard_id, cfg.client_worker, exit.code));
         }
     };
@@ -2658,7 +2883,9 @@ async fn execute_one_shard(
     let mut exit_info: Option<JobExit> = None;
     let mut stream = start_resp.bytes_stream();
     let mut pending = Vec::new();
-    while let Some(Ok(chunk)) = stream.next().await {
+    // The worker sends a line every 15 s, so a longer silence means it is gone.
+    let idle = Duration::from_secs(cfg.stream_idle_timeout_secs.max(5));
+    while let Ok(Some(Ok(chunk))) = tokio::time::timeout(idle, stream.next()).await {
         pending.extend_from_slice(&chunk);
         while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
@@ -2692,6 +2919,7 @@ async fn execute_one_shard(
                         oom_killed,
                         cap_killed,
                         memory_cap_mb,
+                        evicted,
                         ..
                     } => {
                         let exit = JobExit {
@@ -2701,6 +2929,8 @@ async fn execute_one_shard(
                             oom_killed,
                             cap_killed,
                             memory_cap_mb,
+                            evicted,
+                            lost: false,
                         };
                         if let Some(note) = exit.oom_note() {
                             eprintln!("{prefix}{note}");
@@ -2713,17 +2943,21 @@ async fn execute_one_shard(
         }
     }
 
-    let exit = exit_info.unwrap_or(JobExit::interrupted(1));
+    let exit = exit_info.unwrap_or(JobExit::lost());
     let mut code = exit.code;
     let mut interrupted = false;
+    if exit.lost {
+        say(&lost_note(&placement.worker));
+    }
     // A shard that will run again here leaves its outputs on the worker (see run_detailed).
-    let may_rerun = exit.rerun_after_cap_kill() && no_rerun_reason(&cfg, &req).is_none();
-    if may_rerun {
+    let may_rerun = exit.cut_short().is_some() && no_rerun_reason(&cfg, &req).is_none();
+    if may_rerun && !exit.lost {
         note_outputs_left(&placement.worker, &prefix, None, false);
     }
     // Fetch test results without deleting sibling shards' or local files.
     if !fetch_globs.is_empty()
         && !may_rerun
+        && !exit.lost
         && let Err(err) = sync_down(
             &http,
             &cfg,
@@ -2744,15 +2978,9 @@ async fn execute_one_shard(
     }
 
     renewer.abort();
-    let _ = finish_ticket(
-        &http,
-        &cfg,
-        &placement.ticket,
-        exit.finish_request(upload_secs),
-    )
-    .await;
+    finish_remote_ticket(&http, &cfg, &placement, &exit, upload_secs).await;
 
-    if exit.rerun_after_cap_kill() && !interrupted {
+    if let Some(cut_short) = exit.cut_short().filter(|_| !interrupted) {
         let why = match no_rerun_reason(&cfg, &req) {
             Some(why) => why,
             None => {
@@ -2761,7 +2989,8 @@ async fn execute_one_shard(
                 let run = |isolation| {
                     run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
                 };
-                match rerun_with_held_turn(&http, &cfg, &req, true, run).await? {
+                let worker = &placement.worker;
+                match rerun_with_held_turn(&http, &cfg, &req, cut_short, worker, true, run).await? {
                     Ok((exit, _)) => return Ok((plan.shard_id, cfg.client_worker, exit.code)),
                     Err(why) => why,
                 }
@@ -2780,7 +3009,7 @@ async fn run_local_measured_with_env(
     isolation: Option<Isolation>,
 ) -> Result<LocalExit> {
     if let Some(code) = crate::interrupt::received() {
-        return Ok(LocalExit::interrupted(code));
+        return Ok(LocalExit::not_started(code));
     }
     let start = Instant::now();
     let mut cmd = local_command(command, isolation.as_ref());
@@ -2803,15 +3032,17 @@ async fn run_local_measured_with_env(
         peak = peak.max(sample_process_tree_anon_mb(pid));
     })
     .await?;
-    let oom_killed = oom.finish(code);
-    if oom_killed {
+    let oom = oom.finish(code);
+    if oom.killed {
         note_local_oom(None, false);
     }
     Ok(LocalExit {
         code,
         seconds: start.elapsed().as_secs_f64(),
         peak_mb: peak,
-        oom_killed,
+        oom_killed: oom.killed,
+        outgrew_unit: oom.outgrew_unit,
+        started: true,
     })
 }
 
@@ -2895,6 +3126,12 @@ async fn take_local_turn(
             info!("{msg}");
         }
     };
+    // What happens without a turn; with `require_local_turn`, `leave_to_run` says it.
+    let anyway = if cfg.require_local_turn {
+        ""
+    } else {
+        "; running locally anyway"
+    };
     let mut failures = 0u32;
     // On Ctrl-C or SIGTERM the wait ends and the ticket is cancelled, which withdraws it.
     let interrupted = async |code: i32| {
@@ -2954,7 +3191,7 @@ async fn take_local_turn(
         failures += 1;
         if failures >= 5 || Instant::now() >= deadline {
             note(format!(
-                "could not take a memory turn on {worker} ({err}); running locally anyway"
+                "could not take a memory turn on {worker} ({err}){anyway}"
             ));
             return Ok(Some(AdmissionOutcome::Unavailable.as_str().to_string()));
         }
@@ -2964,9 +3201,7 @@ async fn take_local_turn(
         }
     };
     let Some(answer) = answer else {
-        note(format!(
-            "no memory turn on {worker} in time; running locally anyway"
-        ));
+        note(format!("no memory turn on {worker} in time{anyway}"));
         return Ok(Some(AdmissionOutcome::TimedOut.as_str().to_string()));
     };
     let waited = answer.waited_secs;
@@ -2981,16 +3216,16 @@ async fn take_local_turn(
         }
         AdmissionOutcome::Admitted | AdmissionOutcome::NoHook | AdmissionOutcome::Waiting => {}
         AdmissionOutcome::Rejected => note(format!(
-            "{worker} gave no memory turn (rejected{why}); running locally anyway"
+            "{worker} gave no memory turn (rejected{why}){anyway}"
         )),
         AdmissionOutcome::TimedOut => note(format!(
-            "no memory turn on {worker} after {waited:.0}s; running locally anyway"
+            "no memory turn on {worker} after {waited:.0}s{anyway}"
         )),
         AdmissionOutcome::NotHeld => note(format!(
-            "{worker} cannot hold a memory turn for local jobs (an older worker); running locally without one"
+            "{worker} cannot hold a memory turn for local jobs (an older worker){anyway}"
         )),
         AdmissionOutcome::Cancelled | AdmissionOutcome::Unavailable => note(format!(
-            "could not take a memory turn on {worker} ({}{why}); running locally anyway",
+            "could not take a memory turn on {worker} ({}{why}){anyway}",
             answer.outcome.as_str()
         )),
     }
@@ -3094,6 +3329,28 @@ async fn cancel_ticket_best_effort(http: &reqwest::Client, cfg: &ClientConfig, t
         .await;
 }
 
+/// End the ticket of a job its worker could not start, recording why. An older
+/// coordinator ignores the reason and records it as cancelled.
+async fn fail_ticket_best_effort(
+    http: &reqwest::Client,
+    cfg: &ClientConfig,
+    ticket_id: &str,
+    reason: &str,
+) {
+    let why = reason.trim_end_matches("; falling back to local");
+    let _ = http
+        .delete(format!(
+            "{}/v1/tickets/{}",
+            cfg.coordinator_url.trim_end_matches('/'),
+            ticket_id
+        ))
+        .query(&[("failed", why)])
+        .bearer_auth(&cfg.token)
+        .timeout(Duration::from_secs(cfg.request_timeout_secs.max(1)))
+        .send()
+        .await;
+}
+
 /// Renew an active ticket once (used by external integrations such as `relevo.gradle`).
 pub async fn ticket_renew_once(cfg: &ClientConfig, ticket_id: &str) -> Result<()> {
     let http = build_http_client(cfg)?;
@@ -3150,6 +3407,7 @@ pub async fn ticket_finish_once(
             upload_seconds: Some(0.0),
             oom_killed: false,
             cap_killed: false,
+            outgrew_unit: false,
         })
         .send()
         .await
@@ -3249,7 +3507,7 @@ async fn run_local_measured_capture(
     isolation: Option<Isolation>,
 ) -> Result<LocalExit> {
     if let Some(code) = crate::interrupt::received() {
-        return Ok(LocalExit::interrupted(code));
+        return Ok(LocalExit::not_started(code));
     }
     let start = Instant::now();
     let mut cmd = local_command(command, isolation.as_ref());
@@ -3325,7 +3583,7 @@ async fn run_local_measured_capture(
         peak = peak.max(sample_process_tree_anon_mb(pid));
     })
     .await?;
-    let oom_killed = oom.finish(code);
+    let oom = oom.finish(code);
 
     if let Some(t) = out_task {
         let _ = t.await;
@@ -3333,7 +3591,7 @@ async fn run_local_measured_capture(
     if let Some(t) = err_task {
         let _ = t.await;
     }
-    if oom_killed {
+    if oom.killed {
         note_local_oom(log_path, suppress_raw_stdio);
     }
 
@@ -3341,7 +3599,9 @@ async fn run_local_measured_capture(
         code,
         seconds: start.elapsed().as_secs_f64(),
         peak_mb: peak,
-        oom_killed,
+        oom_killed: oom.killed,
+        outgrew_unit: oom.outgrew_unit,
+        started: true,
     })
 }
 
@@ -3352,7 +3612,7 @@ async fn run_local_plain(
     isolation: Option<Isolation>,
 ) -> Result<LocalExit> {
     if let Some(code) = crate::interrupt::received() {
-        return Ok(LocalExit::interrupted(code));
+        return Ok(LocalExit::not_started(code));
     }
     let start = Instant::now();
     let mut cmd = local_command(command, isolation.as_ref());
@@ -3367,15 +3627,17 @@ async fn run_local_plain(
         .with_context(|| format!("failed to run local command '{}'", command[0]))?;
     let oom = OomWatch::start(child.id());
     let code = crate::interrupt::wait_child(&mut child, own_group, |_| {}).await?;
-    let oom_killed = oom.finish(code);
-    if oom_killed {
+    let oom = oom.finish(code);
+    if oom.killed {
         note_local_oom(None, false);
     }
     Ok(LocalExit {
         code,
         seconds: start.elapsed().as_secs_f64(),
         peak_mb: 0,
-        oom_killed,
+        oom_killed: oom.killed,
+        outgrew_unit: oom.outgrew_unit,
+        started: true,
     })
 }
 

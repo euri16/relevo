@@ -38,6 +38,11 @@ pub struct PlacementRequest {
     pub dir_size_bytes: Option<u64>,
     #[serde(default)]
     pub where_override: Option<String>,
+    /// Why the client itself keeps the job on its own worker: something the job needs is
+    /// not sent to workers, or its remote path just failed. Sent with `where_override`
+    /// `local` and recorded as the placement's reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_reason: Option<String>,
 }
 
 /// Response returned from `POST /v1/placements`.
@@ -87,13 +92,18 @@ pub struct TicketFinishRequest {
     pub peak_mb: u64,
     #[serde(default)]
     pub upload_seconds: Option<f64>,
-    /// The kernel OOM-killed the job on its worker, whatever limit ran out.
+    /// The kernel OOM-killed the job on its worker, whatever limit ran out, or the worker
+    /// ended it because its machine was running out of memory.
     #[serde(default)]
     pub oom_killed: bool,
     /// The kill came from the job's own memory cap; `peak_mb` is then at least that cap,
     /// and the coordinator raises the learned peak to it.
     #[serde(default)]
     pub cap_killed: bool,
+    /// A local job was killed at the limit of the unit `isolate_command` gave it, so its
+    /// turn was too small. The coordinator raises the learned peak well past it.
+    #[serde(default)]
+    pub outgrew_unit: bool,
 }
 
 /// Response for `POST /v1/tickets/<id>/renew`.
@@ -168,6 +178,9 @@ pub struct AdmitRequest {
     pub ticket_id: String,
     pub memory_mb: u64,
     pub label: String,
+    /// The job's kind, from which the worker knows the memory cap it will give the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     /// How long the hook may wait for a turn. `None` is the short check of a remote
     /// placement (`admission_timeout_secs`); `Some` is a local job waiting its turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -352,6 +365,10 @@ pub enum JobStreamEvent {
         /// The job's `memory.max` in MB, when the worker capped it.
         #[serde(default)]
         memory_cap_mb: Option<u64>,
+        /// The worker ended the job because its admission hook asked for the memory back:
+        /// the machine was running out of it.
+        #[serde(default)]
+        evicted: bool,
     },
     Error {
         message: String,
@@ -412,6 +429,9 @@ pub struct PlacementRecord {
     /// How the job's admission turn went (`admitted after 12s`, `rejected`, `no_hook`...).
     #[serde(default)]
     pub admission: Option<String>,
+    /// Why the worker could not start the job (`status` is then `failed`).
+    #[serde(default)]
+    pub failure: Option<String>,
 }
 
 /// Response returned by `GET /v1/status`.
@@ -451,6 +471,9 @@ pub struct BatchPlacementRequest {
     pub dir_size_bytes: Option<u64>,
     #[serde(default)]
     pub where_override: Option<String>,
+    /// See [`PlacementRequest::local_reason`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_reason: Option<String>,
     pub shards: Vec<BatchShardSpec>,
 }
 
@@ -496,6 +519,17 @@ pub struct AdminWorkerSummary {
     /// Pinned client-side worker URL, when the coordinator config sets one.
     #[serde(default)]
     pub client_url: Option<String>,
+    /// Why it is paused, when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<String>,
+}
+
+/// Request of `POST /v1/admin/pauses`: a worker, or a machine with all its workers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminPauseRequest {
+    pub name: String,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 /// Response returned by `GET /v1/admin/config` (requires admin key).

@@ -10,8 +10,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path as AxumPath, Query, Request, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -68,6 +70,22 @@ struct VerifiedJobToken {
     expected_peak_mb: u64,
     expires_at: i64,
 }
+
+/// Extracted before the body, so nothing is read from a caller without a valid token.
+impl FromRequestParts<Arc<WorkerState>> for VerifiedJobToken {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<WorkerState>,
+    ) -> Result<Self, StatusCode> {
+        state.verify_job_token(&parts.headers).await
+    }
+}
+
+/// Largest file list a client may send. An entry takes about 200 bytes, so axum's default
+/// of 2 MB stops at about 10,000 files; this takes some 600,000.
+const FILE_LIST_LIMIT_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct StoredEvent {
@@ -135,6 +153,8 @@ struct RunningJobHandle {
     peak_mb: AtomicU64,
     finished: AtomicBool,
     cancelled: AtomicBool,
+    /// Ended because the admission hook asked for its memory back.
+    evicted: AtomicBool,
     seq: AtomicU64,
     ring: Mutex<EventRing>,
     notify: Notify,
@@ -159,6 +179,7 @@ impl RunningJobHandle {
             peak_mb: AtomicU64::new(0),
             finished: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            evicted: AtomicBool::new(false),
             seq: AtomicU64::new(0),
             ring: Mutex::new(EventRing::new()),
             notify: Notify::new(),
@@ -235,7 +256,7 @@ impl WorkerState {
                     Some(root)
                 }
                 Err(reason) => {
-                    info!(%reason, "per-job memory cgroups off; measuring jobs only");
+                    warn!(%reason, "jobs cannot be capped here, so this worker takes none");
                     None
                 }
             }
@@ -256,6 +277,53 @@ impl WorkerState {
             job_slots: Arc::new(Semaphore::new(max_slots)),
             job_cgroup_root,
         }))
+    }
+
+    /// The memory cap a job of `kind` that reserves `reserved_mb` runs under here.
+    fn job_cap_mb(&self, reserved_mb: u64, kind: &str) -> Option<u64> {
+        job_memory_cap_mb(
+            reserved_mb,
+            self.config.job_memory_margin,
+            self.config.job_memory_floor_mb(kind),
+        )
+    }
+
+    /// The lease to ask the hook for. A job that runs here may grow up to its cap, so the
+    /// lease is the whole cap, not the peak expected of it: the caps of the jobs admitted
+    /// never add up to more than the hook gave. A local job (`hold`) runs under the
+    /// client's own limit, which its hook knows.
+    fn lease_mb(&self, req: &AdmitRequest) -> u64 {
+        match &req.kind {
+            Some(kind) if !req.hold && self.job_cgroup_root.is_some() => self
+                .job_cap_mb(req.memory_mb, kind)
+                .unwrap_or(req.memory_mb),
+            _ => req.memory_mb,
+        }
+    }
+
+    /// End the job of a ticket whose memory the admission hook wants back, or keep it from
+    /// starting, and release the lease.
+    async fn evict(&self, ticket_id: &str) {
+        let job_id = self.jobs_by_ticket.read().await.get(ticket_id).cloned();
+        let handle = match job_id {
+            Some(id) => self.jobs.read().await.get(&id).cloned(),
+            None => None,
+        };
+        match handle {
+            Some(handle) => {
+                warn!(ticket = %ticket_id, job_id = %handle.job_id, "ending the job: its memory is needed back");
+                handle.evicted.store(true, Ordering::SeqCst);
+                // Its lease goes when the job has ended and its memory is free.
+                handle.kill_process_tree().await;
+            }
+            None => {
+                self.completed_tickets
+                    .write()
+                    .await
+                    .insert(ticket_id.to_string());
+                self.admission.release(ticket_id).await;
+            }
+        }
     }
 
     fn tenant_dir(&self) -> PathBuf {
@@ -566,14 +634,16 @@ pub fn build_router(state: Arc<WorkerState>) -> Router {
     let upload_route = Router::new()
         .route("/v1/workspaces/{hash}/upload", post(workspace_upload))
         .layer(DefaultBodyLimit::disable());
+    let file_list_routes = Router::new()
+        .route("/v1/workspaces/{hash}/manifest", post(workspace_manifest))
+        .route("/v1/workspaces/{hash}/fetch-manifest", post(fetch_manifest))
+        .route("/v1/workspaces/{hash}/fetch-download", post(fetch_download))
+        .layer(DefaultBodyLimit::max(FILE_LIST_LIMIT_BYTES));
 
     Router::new()
         .route("/health", get(health))
         .route("/v1/admit", post(admit_job))
         .route("/v1/admit/{ticket_id}", delete(release_admit))
-        .route("/v1/workspaces/{hash}/manifest", post(workspace_manifest))
-        .route("/v1/workspaces/{hash}/fetch-manifest", post(fetch_manifest))
-        .route("/v1/workspaces/{hash}/fetch-download", post(fetch_download))
         .route("/v1/jobs", post(start_job))
         .route("/v1/jobs/{id}", delete(cancel_job))
         .route("/v1/jobs/{id}/follow", get(follow_job))
@@ -582,7 +652,22 @@ pub fn build_router(state: Arc<WorkerState>) -> Router {
             delete(cancel_job_by_ticket),
         )
         .merge(upload_route)
+        .merge(file_list_routes)
+        .layer(middleware::from_fn(log_refusal))
         .with_state(state)
+}
+
+/// Log every request the worker answers with an error: the client then runs the job
+/// itself, and without this line nothing here would say why.
+async fn log_refusal(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let resp = next.run(req).await;
+    let status = resp.status();
+    if status.is_client_error() || status.is_server_error() {
+        warn!(%method, %path, status = status.as_u16(), "request refused");
+    }
+    resp
 }
 
 /// Start the worker HTTP(S) server, heartbeat loop, and workspace cleanup loop.
@@ -612,6 +697,15 @@ pub async fn start_server(
             }
         }
     });
+
+    if let Some(mut evictions) = state.admission.take_evictions() {
+        let evict_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            while let Some(ticket) = evictions.recv().await {
+                evict_state.evict(&ticket).await;
+            }
+        });
+    }
 
     let clean_state = Arc::clone(&state);
     tokio::spawn(async move {
@@ -670,13 +764,24 @@ async fn admit_job(
         wait_secs: req.wait_secs.map(|w| w.min(MAX_ADMISSION_WAIT_SECS)),
         hold: req.hold,
     };
+    if state.config.job_cgroups && state.job_cgroup_root.is_none() && !opts.hold {
+        return Ok(Json(AdmitResponse {
+            admitted: false,
+            reason: Some("the worker cannot cap the memory of its jobs".to_string()),
+            outcome: Some(AdmissionOutcome::Rejected),
+            held: false,
+        }));
+    }
     let outcome = state
         .admission
-        .acquire_with(&req.ticket_id, req.memory_mb, &req.label, opts)
+        .acquire_with(&req.ticket_id, state.lease_mb(&req), &req.label, opts)
         .await;
     let reason = match outcome {
         AdmissionOutcome::Rejected => Some("admission hook rejected".to_string()),
         AdmissionOutcome::TimedOut => Some("admission hook timed out".to_string()),
+        AdmissionOutcome::Unavailable => {
+            Some("the admission hook cannot say whether there is room".to_string())
+        }
         AdmissionOutcome::Cancelled => {
             Some("admission request withdrawn or ticket already released".to_string())
         }
@@ -704,11 +809,10 @@ async fn release_admit(
 
 async fn workspace_manifest(
     State(state): State<Arc<WorkerState>>,
-    headers: HeaderMap,
+    tok: VerifiedJobToken,
     AxumPath(hash): AxumPath<String>,
     Json(req): Json<ManifestRequest>,
 ) -> Result<Json<ManifestResponse>, StatusCode> {
-    let tok = state.verify_job_token(&headers).await?;
     if tok.workspace_hash != hash {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -770,11 +874,10 @@ async fn workspace_upload(
 
 async fn fetch_manifest(
     State(state): State<Arc<WorkerState>>,
-    headers: HeaderMap,
+    tok: VerifiedJobToken,
     AxumPath(hash): AxumPath<String>,
     Json(req): Json<FetchManifestRequest>,
 ) -> Result<Json<FetchManifestResponse>, StatusCode> {
-    let tok = state.verify_job_token(&headers).await?;
     if tok.workspace_hash != hash {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -793,11 +896,10 @@ async fn fetch_manifest(
 
 async fn fetch_download(
     State(state): State<Arc<WorkerState>>,
-    headers: HeaderMap,
+    tok: VerifiedJobToken,
     AxumPath(hash): AxumPath<String>,
     Json(req): Json<FetchDownloadRequest>,
 ) -> Result<Response, StatusCode> {
-    let tok = state.verify_job_token(&headers).await?;
     if tok.workspace_hash != hash {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -976,16 +1078,25 @@ async fn start_job(
     // With a delegated cgroup, the job gets its own capped leaf, which the child enters
     // before `exec`. The cap guards against accidents only: the job runs as this user and
     // could raise it or leave the leaf.
-    let job_cgroup: Option<DelegatedJobCgroup> = state.job_cgroup_root.as_ref().and_then(|root| {
-        let cap = job_memory_cap_mb(
-            tok.expected_peak_mb,
-            state.config.job_memory_margin,
-            state.config.job_memory_floor_mb(&req.kind),
-        );
-        root.create_job(&job_id, cap, state.config.keep_daemons)
-            .map_err(|err| warn!(error = %err, job_id = %job_id, "cannot create job cgroup"))
-            .ok()
-    });
+    let cap = state.job_cap_mb(tok.expected_peak_mb, &req.kind);
+    let capped = state
+        .job_cgroup_root
+        .as_ref()
+        .map(|root| root.create_job(&job_id, cap, state.config.keep_daemons))
+        .transpose();
+    let job_cgroup: Option<DelegatedJobCgroup> = match capped {
+        Ok(cg) if cg.is_some() || !state.config.job_cgroups => cg,
+        // A worker told to cap its jobs runs none without its cap.
+        failed => {
+            let error = failed.err().map(|e| e.to_string()).unwrap_or_default();
+            warn!(%error, job_id = %job_id, "cannot cap the job, so it does not run");
+            state.jobs.write().await.remove(&job_id);
+            state.jobs_by_ticket.write().await.remove(&req.ticket_id);
+            state.release_workspace(&req.workspace_hash).await;
+            state.admission.release(&req.ticket_id).await;
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+    };
     #[cfg(target_os = "linux")]
     if let Some(cg) = &job_cgroup {
         enter_cgroup_before_exec(&mut cmd, &cg.procs_file());
@@ -1012,6 +1123,10 @@ async fn start_job(
     {
         // Normally a no-op: the child already moved itself in before `exec`.
         let _ = cg.add_pid(pid);
+    }
+    // Cancelled or evicted between its registration and its start.
+    if handle.cancelled.load(Ordering::SeqCst) {
+        handle.kill_process_tree().await;
     }
 
     let stdout = child.stdout.take();
@@ -1132,6 +1247,7 @@ async fn start_job(
             // job's own need, so it leaves the peak as measured.
             peak_mb = peak_mb.max(cap);
         }
+        let evicted = run_handle.evicted.load(Ordering::SeqCst);
         let oom_killed = oom.oom_killed;
         // Moves a daemon the job started out of the capped leaf, or kills it when the
         // worker keeps no daemons, and removes the leaf. Without a job cgroup, a worker that
@@ -1180,6 +1296,7 @@ async fn start_job(
                 oom_killed,
                 cap_killed,
                 memory_cap_mb,
+                evicted,
             })
             .await;
 
@@ -1199,6 +1316,7 @@ async fn start_job(
             peak_mb,
             oom_killed,
             cap_killed,
+            evicted,
             "job finished"
         );
 
@@ -1654,6 +1772,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_worker_that_caps_its_jobs_leases_the_whole_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = WorkerState::new(WorkerConfig {
+            name: "w1".to_string(),
+            tenant: "t1".to_string(),
+            data_dir: tmp.path().join("w"),
+            job_memory_margin: 0.5,
+            job_memory_floor_mb: HashMap::from([("default".to_string(), 1024)]),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut state = Arc::into_inner(state).unwrap();
+        let ask = |memory_mb, kind: Option<&str>, hold| AdmitRequest {
+            ticket_id: "t".to_string(),
+            memory_mb,
+            label: "job".to_string(),
+            kind: kind.map(str::to_string),
+            wait_secs: None,
+            hold,
+        };
+        // It caps nothing: the expected peak is all it knows.
+        assert_eq!(state.lease_mb(&ask(2000, Some("default"), false)), 2000);
+
+        state.job_cgroup_root = Some(JobCgroupRoot::fake(tmp.path().to_path_buf()));
+        assert_eq!(state.lease_mb(&ask(2000, Some("default"), false)), 3000);
+        assert_eq!(state.lease_mb(&ask(100, Some("default"), false)), 1024);
+        assert_eq!(state.lease_mb(&ask(3000, Some("gradle"), false)), 8000);
+        // The client caps its own local jobs, and an older coordinator names no kind.
+        assert_eq!(state.lease_mb(&ask(2000, Some("default"), true)), 2000);
+        assert_eq!(state.lease_mb(&ask(2000, None, false)), 2000);
+    }
+
     #[tokio::test]
     async fn job_cancellation_kills_process_tree_and_disconnect_cancels() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1718,6 +1869,7 @@ mod tests {
                 args: vec!["sleep".to_string()],
                 dir_size_bytes: Some(10),
                 where_override: None,
+                local_reason: None,
             })
             .send()
             .await
@@ -1794,6 +1946,7 @@ mod tests {
                 args: vec![tasks.to_string()],
                 dir_size_bytes: Some(10),
                 where_override: Some("w1".to_string()),
+                local_reason: None,
             })
             .send()
             .await
@@ -2246,6 +2399,7 @@ mod tests {
                 upload_seconds: None,
                 oom_killed: true,
                 cap_killed: true,
+                outgrew_unit: false,
             })
             .send()
             .await

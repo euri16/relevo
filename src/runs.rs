@@ -20,6 +20,9 @@ pub mod exit_code {
     /// The command succeeded on a worker but fetching its outputs failed (a failed
     /// command keeps its own code).
     pub const FETCH_FAILED: i32 = 74;
+    /// The job did not run: it got no memory turn on this machine (`require_local_turn`).
+    /// Nothing was changed, so it can be tried again later.
+    pub const NO_TURN: i32 = 75;
     /// Wait operation timed out (`relevo wait --timeout`).
     pub const TIMEOUT: i32 = 124;
     /// Cancelled by SIGINT.
