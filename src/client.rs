@@ -33,6 +33,7 @@ use crate::runs::{
 };
 use crate::security::{current_uid, verify_dir_ownership};
 use crate::shard::{ShardBy, TestShardPlan, plan_test_shards, summarize_junit_xml};
+use crate::stays::stays_here;
 use crate::sync::{
     ChannelReader, ChannelWriter, FetchFilter, LinkPolicy, UnpackReport, build_fetch_manifest_with,
     build_manifest_with, pack_zstd_tar_writer_with, unpack_zstd_tar_reader_filtered,
@@ -441,6 +442,7 @@ pub async fn place(
         args: args.to_vec(),
         dir_size_bytes: Some(dir_size_bytes),
         where_override,
+        local_reason: None,
     };
 
     let placement = match request_placement(&http, cfg, &req).await {
@@ -510,24 +512,14 @@ pub async fn place(
     // Remote placement with `--prepare`: verify worker responds and complete upload BEFORE
     // Gradle touches startParameter.
     let Some(worker_url) = placement.worker_url.as_deref() else {
-        cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
-        return place_local_fallback(
-            &http,
-            cfg,
-            &req,
-            "remote worker missing URL; falling back to local".to_string(),
-        )
-        .await;
+        let reason = "remote worker missing URL; falling back to local".to_string();
+        fail_ticket_best_effort(&http, cfg, &placement.ticket, &reason).await;
+        return place_local_fallback(&http, cfg, &req, reason).await;
     };
     let Some(job_token) = placement.job_token.as_deref() else {
-        cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
-        return place_local_fallback(
-            &http,
-            cfg,
-            &req,
-            "remote placement missing job token; falling back to local".to_string(),
-        )
-        .await;
+        let reason = "remote placement missing job token; falling back to local".to_string();
+        fail_ticket_best_effort(&http, cfg, &placement.ticket, &reason).await;
+        return place_local_fallback(&http, cfg, &req, reason).await;
     };
 
     // 1. Confirm worker is reachable via /health.
@@ -539,11 +531,11 @@ pub async fn place(
         .map(|r| r.status().is_success())
         .unwrap_or(false);
     if !health_ok {
-        cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
         let reason = format!(
             "worker '{}' unreachable; falling back to local",
             placement.worker
         );
+        fail_ticket_best_effort(&http, cfg, &placement.ticket, &reason).await;
         return place_local_fallback(&http, cfg, &req, reason).await;
     }
 
@@ -588,11 +580,11 @@ pub async fn place(
             admission: None,
         }),
         Err(err) => {
-            cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
             let reason = format!(
                 "upload to '{}' failed ({err}); falling back to local",
                 placement.worker
             );
+            fail_ticket_best_effort(&http, cfg, &placement.ticket, &reason).await;
             place_local_fallback(&http, cfg, &req, reason).await
         }
     }
@@ -607,12 +599,14 @@ struct LocalTurn {
 }
 
 /// Get a local placement for a job whose remote path failed and take its memory turn on
-/// the client's own worker, so the fallback waits for room like any local job. `None`
-/// when the coordinator cannot give one; the job then runs without a turn.
+/// the client's own worker, so the fallback waits for room like any local job. The
+/// placement records `reason`. `None` when the coordinator cannot give one; the job then
+/// runs without a turn.
 async fn take_fallback_turn(
     http: &reqwest::Client,
     cfg: &ClientConfig,
     req: &PlacementRequest,
+    reason: &str,
     announce: bool,
 ) -> Result<Option<LocalTurn>, Interrupted> {
     if let Some(code) = crate::interrupt::received() {
@@ -620,6 +614,7 @@ async fn take_fallback_turn(
     }
     let mut local_req = req.clone();
     local_req.where_override = Some("local".to_string());
+    local_req.local_reason = Some(reason.to_string());
     let placement = match request_placement(http, cfg, &local_req).await {
         Ok(p) if p.local => p,
         Ok(p) => {
@@ -663,13 +658,14 @@ async fn run_with_fallback_turn<F>(
     http: &reqwest::Client,
     cfg: &ClientConfig,
     req: &PlacementRequest,
+    reason: &str,
     announce: bool,
     run: impl FnOnce(Option<Isolation>) -> F,
 ) -> Result<(LocalExit, Option<String>)>
 where
     F: std::future::Future<Output = Result<LocalExit>>,
 {
-    let turn = take_fallback_turn(http, cfg, req, announce).await?;
+    let turn = take_fallback_turn(http, cfg, req, reason, announce).await?;
     let expected_peak_mb = turn.as_ref().map(|t| t.placement.expected_peak_mb);
     let isolation = local_isolation(cfg, &req.kind, &req.args, expected_peak_mb);
     let Some(turn) = turn else {
@@ -685,13 +681,15 @@ async fn rerun_with_held_turn<F>(
     http: &reqwest::Client,
     cfg: &ClientConfig,
     req: &PlacementRequest,
+    killed_on: &str,
     announce: bool,
     run: impl FnOnce(Option<Isolation>) -> F,
 ) -> Result<std::result::Result<(LocalExit, Option<String>), String>>
 where
     F: std::future::Future<Output = Result<LocalExit>>,
 {
-    let Some(turn) = take_fallback_turn(http, cfg, req, announce).await? else {
+    let reason = format!("killed at its memory cap on {killed_on}; running again locally");
+    let Some(turn) = take_fallback_turn(http, cfg, req, &reason, announce).await? else {
         return Ok(Err(
             "the coordinator gave no local placement to hold a memory turn with".to_string(),
         ));
@@ -746,6 +744,7 @@ async fn run_local_fallback(
     http: &reqwest::Client,
     cfg: &ClientConfig,
     req: &PlacementRequest,
+    reason: &str,
     dir: &Path,
     command: &[String],
     log_path: Option<&Path>,
@@ -755,7 +754,7 @@ async fn run_local_fallback(
     let run = |isolation| {
         run_local_measured_capture(dir, command, log_path, suppress_raw_stdio, isolation)
     };
-    run_with_fallback_turn(http, cfg, req, announce, run).await
+    run_with_fallback_turn(http, cfg, req, reason, announce, run).await
 }
 
 /// What `relevo place` answers when a job falls back to running locally with `reason`:
@@ -766,7 +765,7 @@ async fn place_local_fallback(
     req: &PlacementRequest,
     reason: String,
 ) -> Result<PlaceOutput> {
-    let turn = take_fallback_turn(http, cfg, req, true).await?;
+    let turn = take_fallback_turn(http, cfg, req, &reason, true).await?;
     let (worker, ticket, admission) = match turn {
         Some(t) => {
             t.renewer.abort();
@@ -1037,6 +1036,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 .ok()
                 .filter(|s| !s.trim().is_empty())
         }),
+        local_reason: None,
     };
     let announce = !(opts.json_output || opts.detached_id.is_some());
 
@@ -1052,6 +1052,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                     &http,
                     cfg,
                     &job_req,
+                    &reason,
                     &abs_dir,
                     &opts.command,
                     log_path.as_deref(),
@@ -1093,6 +1094,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                     &http,
                     cfg,
                     &job_req,
+                    &reason,
                     &abs_dir,
                     &opts.command,
                     log_path.as_deref(),
@@ -1118,6 +1120,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                     &http,
                     cfg,
                     &job_req,
+                    &reason,
                     &abs_dir,
                     &opts.command,
                     log_path.as_deref(),
@@ -1137,6 +1140,12 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         };
 
         job_req.dir_size_bytes = Some(dir_size_bytes);
+        if job_req.where_override.is_none()
+            && let Some(why) = stays_here(&opts.kind, &opts.command, &abs_dir, &manifest)
+        {
+            job_req.where_override = Some("local".to_string());
+            job_req.local_reason = Some(why);
+        }
         match request_placement(&http, cfg, &job_req).await {
             Ok(p) => (Some(p), Some(manifest)),
             Err(err) => {
@@ -1244,8 +1253,8 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
 
     let Some(worker_url) = placement.worker_url.clone() else {
         renewer.abort();
-        cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
         let reason = "remote worker missing URL; falling back to local".to_string();
+        fail_ticket_best_effort(&http, cfg, &placement.ticket, &reason).await;
         if !suppress_raw_stdio {
             eprintln!("[relevo] {reason}");
         }
@@ -1253,6 +1262,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             &http,
             cfg,
             &job_req,
+            &reason,
             &abs_dir,
             &opts.command,
             log_path.as_deref(),
@@ -1271,8 +1281,8 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
     };
     let Some(job_token) = placement.job_token.clone() else {
         renewer.abort();
-        cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
         let reason = "remote placement missing job token; falling back to local".to_string();
+        fail_ticket_best_effort(&http, cfg, &placement.ticket, &reason).await;
         if !suppress_raw_stdio {
             eprintln!("[relevo] {reason}");
         }
@@ -1280,6 +1290,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             &http,
             cfg,
             &job_req,
+            &reason,
             &abs_dir,
             &opts.command,
             log_path.as_deref(),
@@ -1374,11 +1385,11 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
             Err(err) => {
                 lifeline_task.abort();
                 renewer.abort();
-                cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
                 let reason = format!(
                     "sync to {} failed before start ({err}); falling back to local",
                     placement.worker
                 );
+                fail_ticket_best_effort(&http, cfg, &placement.ticket, &reason).await;
                 if !suppress_raw_stdio {
                     eprintln!("[relevo] {reason}");
                 }
@@ -1386,6 +1397,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                     &http,
                     cfg,
                     &job_req,
+                    &reason,
                     &abs_dir,
                     &opts.command,
                     log_path.as_deref(),
@@ -1440,11 +1452,11 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         Ok(r) => {
             let status = r.status();
             renewer.abort();
-            cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
             let reason = format!(
                 "worker {} rejected job start (HTTP {}); falling back to local",
                 placement.worker, status
             );
+            fail_ticket_best_effort(&http, cfg, &placement.ticket, &reason).await;
             if !suppress_raw_stdio {
                 eprintln!("[relevo] {reason}");
             }
@@ -1452,6 +1464,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 &http,
                 cfg,
                 &job_req,
+                &reason,
                 &abs_dir,
                 &opts.command,
                 log_path.as_deref(),
@@ -1470,11 +1483,11 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
         }
         Err(err) => {
             renewer.abort();
-            cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
             let reason = format!(
                 "worker {} failed before start ({err}); falling back to local",
                 placement.worker
             );
+            fail_ticket_best_effort(&http, cfg, &placement.ticket, &reason).await;
             if !suppress_raw_stdio {
                 eprintln!("[relevo] {reason}");
             }
@@ -1482,6 +1495,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 &http,
                 cfg,
                 &job_req,
+                &reason,
                 &abs_dir,
                 &opts.command,
                 log_path.as_deref(),
@@ -1531,11 +1545,11 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 .send()
                 .await;
             renewer.abort();
-            cancel_ticket_best_effort(&http, cfg, &placement.ticket).await;
             let reason = format!(
                 "worker {} disconnected before start ({err}); falling back to local",
                 placement.worker
             );
+            fail_ticket_best_effort(&http, cfg, &placement.ticket, &reason).await;
             if !suppress_raw_stdio {
                 eprintln!("[relevo] {reason}");
             }
@@ -1543,6 +1557,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                 &http,
                 cfg,
                 &job_req,
+                &reason,
                 &abs_dir,
                 &opts.command,
                 log_path.as_deref(),
@@ -1671,7 +1686,7 @@ pub async fn run_detailed(cfg: &ClientConfig, opts: RunOptions) -> Result<RunRes
                         isolation,
                     )
                 };
-                rerun_with_held_turn(&http, cfg, &job_req, announce, run).await?
+                rerun_with_held_turn(&http, cfg, &job_req, &placement.worker, announce, run).await?
             }
         };
         match rerun {
@@ -2334,9 +2349,16 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
     };
 
     let repo = detect_repo_name(&abs_dir);
-    let batch_where = std::env::var("RELEVO_WHERE")
+    let mut batch_where = std::env::var("RELEVO_WHERE")
         .ok()
         .filter(|s| !s.trim().is_empty());
+    let mut batch_reason = None;
+    if batch_where.is_none()
+        && let Some(why) = stays_here(&opts.kind, &opts.command, &abs_dir, &manifest)
+    {
+        batch_where = Some("local".to_string());
+        batch_reason = Some(why);
+    }
 
     let batch_req = BatchPlacementRequest {
         kind: opts.kind.clone(),
@@ -2344,6 +2366,7 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
         client_worker: cfg.client_worker.clone(),
         dir_size_bytes: Some(dir_size_bytes),
         where_override: batch_where.clone(),
+        local_reason: batch_reason.clone(),
         shards: plans
             .iter()
             .map(|p| BatchShardSpec {
@@ -2440,6 +2463,7 @@ pub async fn run_sharded_tests(cfg: &ClientConfig, opts: TestOptions) -> Result<
             args: plan.command.clone(),
             dir_size_bytes: Some(dir_size_bytes),
             where_override: batch_where.clone(),
+            local_reason: batch_reason.clone(),
         };
         let reruns = Arc::clone(&reruns);
 
@@ -2568,15 +2592,16 @@ async fn execute_one_shard(
         Some(Ok(secs)) => Some(secs),
         Some(Err(err)) => {
             renewer.abort();
-            cancel_ticket_best_effort(&http, &cfg, &placement.ticket).await;
-            eprintln!(
-                "[relevo] {} upload to {} failed ({err}); falling back to local",
-                plan.shard_id, placement.worker
+            let reason = format!(
+                "upload to {} failed ({err}); falling back to local",
+                placement.worker
             );
+            fail_ticket_best_effort(&http, &cfg, &placement.ticket, &reason).await;
+            eprintln!("[relevo] {} {reason}", plan.shard_id);
             let run = |isolation| {
                 run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
             };
-            let (exit, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
+            let (exit, _) = run_with_fallback_turn(&http, &cfg, &req, &reason, true, run).await?;
             return Ok((plan.shard_id, cfg.client_worker, exit.code));
         }
         None => None,
@@ -2586,11 +2611,12 @@ async fn execute_one_shard(
         (placement.worker_url.clone(), placement.job_token.clone())
     else {
         renewer.abort();
-        cancel_ticket_best_effort(&http, &cfg, &placement.ticket).await;
+        let reason = "remote placement missing URL or job token; falling back to local";
+        fail_ticket_best_effort(&http, &cfg, &placement.ticket, reason).await;
         let run = |isolation| {
             run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
         };
-        let (exit, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
+        let (exit, _) = run_with_fallback_turn(&http, &cfg, &req, reason, true, run).await?;
         return Ok((plan.shard_id, cfg.client_worker, exit.code));
     };
 
@@ -2627,30 +2653,31 @@ async fn execute_one_shard(
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             renewer.abort();
-            cancel_ticket_best_effort(&http, &cfg, &placement.ticket).await;
-            eprintln!(
-                "[relevo] {} rejected by {} (HTTP {}); falling back to local",
-                plan.shard_id,
+            let reason = format!(
+                "rejected by {} (HTTP {}); falling back to local",
                 placement.worker,
                 r.status()
             );
+            fail_ticket_best_effort(&http, &cfg, &placement.ticket, &reason).await;
+            eprintln!("[relevo] {} {reason}", plan.shard_id);
             let run = |isolation| {
                 run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
             };
-            let (exit, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
+            let (exit, _) = run_with_fallback_turn(&http, &cfg, &req, &reason, true, run).await?;
             return Ok((plan.shard_id, cfg.client_worker, exit.code));
         }
         Err(err) => {
             renewer.abort();
-            cancel_ticket_best_effort(&http, &cfg, &placement.ticket).await;
-            eprintln!(
-                "[relevo] {} worker {} failed before start ({err}); falling back to local",
-                plan.shard_id, placement.worker
+            let reason = format!(
+                "worker {} failed before start ({err}); falling back to local",
+                placement.worker
             );
+            fail_ticket_best_effort(&http, &cfg, &placement.ticket, &reason).await;
+            eprintln!("[relevo] {} {reason}", plan.shard_id);
             let run = |isolation| {
                 run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
             };
-            let (exit, _) = run_with_fallback_turn(&http, &cfg, &req, true, run).await?;
+            let (exit, _) = run_with_fallback_turn(&http, &cfg, &req, &reason, true, run).await?;
             return Ok((plan.shard_id, cfg.client_worker, exit.code));
         }
     };
@@ -2761,7 +2788,7 @@ async fn execute_one_shard(
                 let run = |isolation| {
                     run_local_measured_with_env(&abs_dir, &plan.command, &plan.extra_env, isolation)
                 };
-                match rerun_with_held_turn(&http, &cfg, &req, true, run).await? {
+                match rerun_with_held_turn(&http, &cfg, &req, &placement.worker, true, run).await? {
                     Ok((exit, _)) => return Ok((plan.shard_id, cfg.client_worker, exit.code)),
                     Err(why) => why,
                 }
@@ -3088,6 +3115,28 @@ async fn cancel_ticket_best_effort(http: &reqwest::Client, cfg: &ClientConfig, t
     );
     let _ = http
         .delete(url)
+        .bearer_auth(&cfg.token)
+        .timeout(Duration::from_secs(cfg.request_timeout_secs.max(1)))
+        .send()
+        .await;
+}
+
+/// End the ticket of a job its worker could not start, recording why. An older
+/// coordinator ignores the reason and records it as cancelled.
+async fn fail_ticket_best_effort(
+    http: &reqwest::Client,
+    cfg: &ClientConfig,
+    ticket_id: &str,
+    reason: &str,
+) {
+    let why = reason.trim_end_matches("; falling back to local");
+    let _ = http
+        .delete(format!(
+            "{}/v1/tickets/{}",
+            cfg.coordinator_url.trim_end_matches('/'),
+            ticket_id
+        ))
+        .query(&[("failed", why)])
         .bearer_auth(&cfg.token)
         .timeout(Duration::from_secs(cfg.request_timeout_secs.max(1)))
         .send()

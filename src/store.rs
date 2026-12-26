@@ -19,6 +19,9 @@ pub struct HistorySnapshot {
     pub ewma_peak_mb: Option<f64>,
     /// `worker -> ewma_upload_seconds` for this workspace.
     pub uploads: HashMap<String, f64>,
+    /// `worker -> exit code` for workers where this job lately failed and then passed on
+    /// the client's own worker (see [`Store::unfit_workers`]).
+    pub unfit: HashMap<String, i32>,
 }
 
 impl HistorySnapshot {
@@ -33,6 +36,22 @@ impl HistorySnapshot {
     pub fn upload(&self, worker: &str) -> Option<f64> {
         self.uploads.get(worker).copied()
     }
+}
+
+/// How soon after a remote failure the same job must pass on the client's own worker for
+/// the failure to be blamed on the worker and not on the code.
+const LOCAL_PASS_WITHIN_SECS: i64 = 1800;
+
+/// Remote placements in a row that must go wrong for a worker to count as failing.
+pub const FAILING_STREAK: usize = 3;
+
+/// A worker whose last [`FAILING_STREAK`] remote jobs all went wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailingWorker {
+    pub tenant: String,
+    pub worker: String,
+    /// What went wrong with the latest one.
+    pub last: String,
 }
 
 /// Parameters required to insert a newly created placement into SQLite.
@@ -64,13 +83,29 @@ const PLACEMENT_ADDED_COLUMNS: &[(&str, &str)] = &[
     ("oom_killed", "INTEGER NOT NULL DEFAULT 0"),
     ("admission", "TEXT"),
     ("cap_killed", "INTEGER NOT NULL DEFAULT 0"),
+    ("failure", "TEXT"),
 ];
+
+/// SQL condition on a remote placement `f`: its command exited with an error of its own
+/// and soon after the same job passed on the client's worker.
+fn failed_there_passed_here() -> String {
+    format!(
+        "f.status = 'finished' AND f.exit_code NOT IN (0, 130, 143) AND f.oom_killed = 0
+         AND EXISTS (
+             SELECT 1 FROM placements here
+             WHERE here.tenant = f.tenant AND here.kind = f.kind AND here.key_hash = f.key_hash
+               AND here.client_worker = f.client_worker AND here.local = 1
+               AND here.status = 'finished' AND here.exit_code = 0
+               AND here.created_at BETWEEN f.finished_at
+                                       AND f.finished_at + {LOCAL_PASS_WITHIN_SECS})"
+    )
+}
 
 /// Columns read into a [`PlacementRecord`], in the order `placement_from_row` expects.
 const PLACEMENT_COLUMNS: &str = "id, tenant, kind, repo, tasks_json, dir, client_worker, \
      chosen_worker, local, policy, reason, warm, expected_peak_mb, expected_duration_secs, \
      candidates_json, status, created_at, finished_at, exit_code, actual_seconds, \
-     actual_peak_mb, actual_upload_seconds, oom_killed, admission, cap_killed";
+     actual_peak_mb, actual_upload_seconds, oom_killed, admission, cap_killed, failure";
 
 fn placement_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlacementRecord> {
     let tasks_json: String = row.get(4)?;
@@ -106,6 +141,7 @@ fn placement_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlacementReco
         oom_killed: row.get::<_, i64>(22)? != 0,
         admission: row.get(23)?,
         cap_killed: row.get::<_, i64>(24)? != 0,
+        failure: row.get(25)?,
     })
 }
 
@@ -650,6 +686,112 @@ impl Store {
         Ok(())
     }
 
+    /// Record that the worker could not start an active placement's job, and why.
+    pub fn fail_placement(
+        &self,
+        id: &str,
+        tenant: &str,
+        failure: &str,
+        finished_at: i64,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE placements SET status = 'failed', failure = ?1, finished_at = ?2
+             WHERE id = ?3 AND tenant = ?4 AND status = 'active'",
+            params![failure, finished_at, id, tenant],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Workers where this job (same kind and key) exited with an error since
+    /// `since_epoch` and soon after passed on the client's own worker, with that exit
+    /// code. The worker lacks something the job needs, such as a tool. A later success
+    /// there clears it; kills and interruptions do not count.
+    pub fn unfit_workers(
+        &self,
+        tenant: &str,
+        kind: &str,
+        key_hash: &str,
+        since_epoch: i64,
+    ) -> Result<HashMap<String, i32>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT f.chosen_worker, f.exit_code FROM placements f
+             WHERE f.tenant = ?1 AND f.kind = ?2 AND f.key_hash = ?3 AND f.created_at >= ?4
+               AND f.local = 0 AND {}
+               AND NOT EXISTS (
+                   SELECT 1 FROM placements ok
+                   WHERE ok.tenant = f.tenant AND ok.kind = f.kind AND ok.key_hash = f.key_hash
+                     AND ok.chosen_worker = f.chosen_worker AND ok.local = 0
+                     AND ok.exit_code = 0 AND ok.created_at >= f.finished_at)
+             ORDER BY f.created_at",
+            failed_there_passed_here()
+        ))?;
+        let rows = stmt.query_map(params![tenant, kind, key_hash, since_epoch], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Workers, of every tenant, whose last [`FAILING_STREAK`] remote placements since
+    /// `since_epoch` all went wrong: the job could not start there, its ticket expired
+    /// unfinished, or it failed there and then passed on the client's own worker. A
+    /// command that just fails counts as the worker doing its part, and a cancelled job
+    /// says nothing.
+    pub fn failing_workers(&self, since_epoch: i64) -> Result<Vec<FailingWorker>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT f.tenant, f.chosen_worker, f.status, f.failure, f.exit_code,
+                    ({})
+             FROM placements f
+             WHERE f.created_at >= ?1 AND f.local = 0
+               AND f.status IN ('failed', 'expired', 'finished')
+             ORDER BY f.tenant, f.chosen_worker, f.created_at DESC, f.rowid DESC",
+            failed_there_passed_here()
+        ))?;
+        let mut rows = stmt.query(params![since_epoch])?;
+        // Per worker: how many of its latest placements went wrong, until one did not.
+        let mut streaks: Vec<(FailingWorker, usize, bool)> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let (tenant, worker): (String, String) = (row.get(0)?, row.get(1)?);
+            let status: String = row.get(2)?;
+            let wrong = match status.as_str() {
+                "failed" => Some(
+                    row.get::<_, Option<String>>(3)?
+                        .unwrap_or_else(|| "failed before start".to_string()),
+                ),
+                "expired" => Some("its ticket expired unfinished".to_string()),
+                _ if row.get::<_, Option<i64>>(5)?.unwrap_or(0) != 0 => Some(format!(
+                    "exited {} there and then passed locally",
+                    row.get::<_, Option<i64>>(4)?.unwrap_or(-1)
+                )),
+                _ => None,
+            };
+            let same = streaks
+                .last()
+                .is_some_and(|(w, _, _)| w.tenant == tenant && w.worker == worker);
+            if !same {
+                let last = wrong.clone().unwrap_or_default();
+                let entry = FailingWorker {
+                    tenant,
+                    worker,
+                    last,
+                };
+                streaks.push((entry, 0, true));
+            }
+            let (_, count, open) = streaks.last_mut().expect("just pushed");
+            *open &= wrong.is_some();
+            if *open {
+                *count += 1;
+            }
+        }
+        Ok(streaks
+            .into_iter()
+            .filter(|(_, count, _)| *count >= FAILING_STREAK)
+            .map(|(worker, _, _)| worker)
+            .collect())
+    }
+
     /// The tenant's latest placements since `since_epoch`, only `client_worker`'s when set.
     pub fn list_placements(
         &self,
@@ -1066,6 +1208,124 @@ mod tests {
         assert!((after - before).abs() < 1e-9);
     }
 
+    /// A placement of the job `key` on `worker` (`laptop` is the client's own), finished
+    /// with `exit` one second after `at`, or left active.
+    fn insert_run(store: &Store, id: &str, key: &str, worker: &str, at: i64, exit: Option<i32>) {
+        store
+            .insert_placement(&NewPlacement {
+                id,
+                tenant: "alice",
+                kind: "default",
+                key_hash: key,
+                repo: "demo",
+                tasks: &[],
+                dir: "/home/alice/demo",
+                workspace_hash: "ws1",
+                client_worker: "laptop",
+                chosen_worker: worker,
+                local: worker == "laptop",
+                policy: PlacementPolicy::Priority,
+                reason: "r",
+                warm: true,
+                expected_peak_mb: 1000,
+                expected_duration_secs: 30.0,
+                candidates: &[],
+                created_at: at,
+            })
+            .unwrap();
+        if let Some(exit) = exit {
+            store
+                .finish_placement(id, "alice", exit, 5.0, 100, None, 0.3, at + 1)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_job_that_fails_there_and_passes_here_is_unfit_there_until_it_passes_there() {
+        let store = Store::open_in_memory().unwrap();
+        let unfit = |key: &str| store.unfit_workers("alice", "default", key, 1000).unwrap();
+
+        insert_run(&store, "a1", "lint", "builder", 1000, Some(1));
+        assert!(unfit("lint").is_empty(), "nothing passed here yet");
+        insert_run(&store, "a2", "lint", "laptop", 1100, Some(0));
+        assert_eq!(unfit("lint"), HashMap::from([("builder".to_string(), 1)]));
+        assert!(unfit("test").is_empty(), "another job");
+        assert!(
+            store
+                .unfit_workers("bob", "default", "lint", 1000)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .unfit_workers("alice", "default", "lint", 1001)
+                .unwrap()
+                .is_empty(),
+            "too old"
+        );
+        insert_run(&store, "a3", "lint", "builder", 1200, Some(0));
+        assert!(unfit("lint").is_empty(), "it passed there since");
+
+        // Broken code that passes here much later, or a kill, says nothing of the worker.
+        insert_run(&store, "b1", "test", "builder", 2000, Some(101));
+        insert_run(&store, "b2", "test", "laptop", 2000 + 7200, Some(0));
+        assert!(unfit("test").is_empty());
+        insert_run(&store, "c1", "big", "builder", 3000, Some(137));
+        store
+            .record_oom_kill("c1", "alice", 100, true, 3001)
+            .unwrap();
+        insert_run(&store, "c2", "big", "laptop", 3100, Some(0));
+        assert!(unfit("big").is_empty());
+    }
+
+    #[test]
+    fn a_worker_fails_after_three_jobs_in_a_row_go_wrong_there() {
+        let store = Store::open_in_memory().unwrap();
+        let failing = || store.failing_workers(1000).unwrap();
+
+        insert_run(&store, "ok", "a", "builder", 1000, Some(0));
+        insert_run(&store, "f1", "a", "builder", 1100, None);
+        assert!(
+            store
+                .fail_placement("f1", "alice", "HTTP 413", 1101)
+                .unwrap()
+        );
+        insert_run(&store, "f2", "b", "builder", 1200, None);
+        store.mark_placement_status("f2", "expired", 1300).unwrap();
+        // Cancelled and running jobs, and other workers, change nothing.
+        insert_run(&store, "x1", "c", "builder", 1400, None);
+        store
+            .mark_placement_status("x1", "cancelled", 1401)
+            .unwrap();
+        insert_run(&store, "x2", "c", "builder", 1500, None);
+        insert_run(&store, "x3", "c", "other", 1500, Some(0));
+        assert!(failing().is_empty());
+
+        // A command that fails there counts only once it passes here.
+        insert_run(&store, "f3", "d", "builder", 1600, Some(127));
+        assert!(failing().is_empty());
+        insert_run(&store, "l3", "d", "laptop", 1700, Some(0));
+        let expected = FailingWorker {
+            tenant: "alice".to_string(),
+            worker: "builder".to_string(),
+            last: "exited 127 there and then passed locally".to_string(),
+        };
+        assert_eq!(failing(), vec![expected]);
+
+        insert_run(&store, "f4", "e", "builder", 1800, Some(1));
+        assert!(failing().is_empty(), "a red test is a finished job");
+
+        let rec = store.get_placement("alice", "f1").unwrap().unwrap();
+        assert_eq!(rec.status, "failed");
+        assert_eq!(rec.failure.as_deref(), Some("HTTP 413"));
+        assert!(!store.fail_placement("f1", "alice", "again", 1900).unwrap());
+        assert!(
+            !store
+                .fail_placement("x2", "bob", "not theirs", 1900)
+                .unwrap()
+        );
+    }
+
     #[test]
     fn opening_an_older_database_adds_new_placement_columns() {
         let dir = tempfile::tempdir().unwrap();
@@ -1095,6 +1355,7 @@ mod tests {
         let rec = store.get_placement("alice", "old1").unwrap().unwrap();
         assert!(!rec.oom_killed && !rec.cap_killed);
         assert_eq!(rec.admission, None);
+        assert_eq!(rec.failure, None);
         assert_eq!(rec.actual_peak_mb, Some(50));
         assert!(
             store

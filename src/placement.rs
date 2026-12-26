@@ -169,7 +169,10 @@ pub fn evaluate_placement(
                 ranked_workers: Vec::new(),
                 forced_local: true,
                 forced_worker: Some(req.client_worker.clone()),
-                reason: "forced local via RELEVO_WHERE".to_string(),
+                reason: req
+                    .local_reason
+                    .clone()
+                    .unwrap_or_else(|| "forced local via RELEVO_WHERE".to_string()),
             };
         }
         if let Some(cand) = candidates.iter().find(|c| c.worker == target) {
@@ -360,6 +363,13 @@ fn eval_worker(
         ));
     } else if w.max_jobs == 0 {
         reject_reason = Some("max_jobs is 0".to_string());
+    } else if let Some(exit) = history.unfit.get(&w.name)
+        && req.where_override.as_deref() != Some(w.name.as_str())
+    {
+        reject_reason = Some(format!(
+            "this job exited {exit} there and then passed on {}",
+            req.client_worker
+        ));
     }
 
     // Memory availability and wait calculation.
@@ -635,6 +645,7 @@ mod tests {
             args: tasks.iter().map(|s| s.to_string()).collect(),
             dir_size_bytes: Some(10 * 1024 * 1024),
             where_override: None,
+            local_reason: None,
         }
     }
 
@@ -922,6 +933,40 @@ mod tests {
                 .unwrap()
                 .contains("exceeds capacity")
         );
+    }
+
+    #[test]
+    fn a_job_unfit_for_a_worker_goes_there_only_when_forced() {
+        let kind_cfg = KindConfig::default();
+        let params = default_params(PlacementPolicy::Fastest, &kind_cfg);
+        let workers = vec![make_worker("local"), make_worker("fast")];
+        let mut history = HistorySnapshot::default();
+        history.unfit.insert("fast".to_string(), 127);
+
+        let mut req = make_req(&["lint"]);
+        let dec = evaluate_placement(&params, &req, &workers, &history);
+        assert_eq!(dec.ranked_workers, vec!["local".to_string()]);
+        let fast = dec.candidates.iter().find(|c| c.worker == "fast").unwrap();
+        assert_eq!(
+            fast.reject_reason.as_deref(),
+            Some("this job exited 127 there and then passed on local")
+        );
+
+        req.where_override = Some("fast".to_string());
+        let dec = evaluate_placement(&params, &req, &workers, &history);
+        assert_eq!(dec.ranked_workers, vec!["fast".to_string()]);
+    }
+
+    #[test]
+    fn the_clients_own_reason_replaces_the_forced_one() {
+        let kind_cfg = KindConfig::default();
+        let params = default_params(PlacementPolicy::Fastest, &kind_cfg);
+        let mut req = make_req(&["build"]);
+        req.where_override = Some("local".to_string());
+        req.local_reason = Some("pnpm needs node_modules".to_string());
+        let dec = evaluate_placement(&params, &req, &[], &HistorySnapshot::default());
+        assert!(dec.forced_local);
+        assert_eq!(dec.reason, "pnpm needs node_modules");
     }
 
     #[test]

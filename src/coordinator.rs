@@ -38,7 +38,7 @@ use crate::protocol::{
 use crate::security::{
     generate_random_token, validate_clean_abs_dir, verify_dir_ownership, verify_token,
 };
-use crate::store::{NewPlacement, Store};
+use crate::store::{FailingWorker, NewPlacement, Store};
 use crate::tls;
 
 #[derive(Debug, Clone)]
@@ -103,7 +103,26 @@ impl ActiveTicketRecord {
 struct CoordinatorMetrics {
     placements_local: AtomicU64,
     placements_remote: AtomicU64,
+    remote_failures: AtomicU64,
 }
+
+/// Admission refusals a worker has given in a row.
+#[derive(Debug, Clone, Copy)]
+struct RefusalStreak {
+    count: u32,
+    first_at: i64,
+    last_at: i64,
+}
+
+/// How far back [`CoordinatorState::refresh_failing_workers`] looks.
+const FAILING_WINDOW_SECS: i64 = 24 * 3600;
+/// A worker that refuses this many jobs in a row over at least this long takes no work.
+const REFUSALS_TO_FAIL: u32 = 5;
+const REFUSING_SECS_TO_FAIL: i64 = 2 * 3600;
+/// How long a job that failed on a worker and then passed locally stays off that worker.
+const UNFIT_SECS: i64 = 3 * 24 * 3600;
+/// Longest failure text stored, in characters.
+const MAX_FAILURE_CHARS: usize = 300;
 
 pub struct CoordinatorState {
     pub config: CoordinatorConfig,
@@ -122,6 +141,10 @@ pub struct CoordinatorState {
     job_tokens: RwLock<HashMap<String, String>>,
     placement_lock: tokio::sync::Mutex<()>,
     metrics: CoordinatorMetrics,
+    /// `(tenant, worker)` -> its admission refusals since it last accepted a job.
+    refusals: std::sync::Mutex<HashMap<(String, String), RefusalStreak>>,
+    /// Workers that take no jobs or do not get them done, as last computed.
+    failing: std::sync::Mutex<Vec<FailingWorker>>,
 }
 
 impl CoordinatorState {
@@ -160,7 +183,81 @@ impl CoordinatorState {
             job_tokens: RwLock::new(HashMap::new()),
             placement_lock: tokio::sync::Mutex::new(()),
             metrics: CoordinatorMetrics::default(),
+            refusals: std::sync::Mutex::new(HashMap::new()),
+            failing: std::sync::Mutex::new(Vec::new()),
         }))
+    }
+
+    /// Note whether a worker's admission hook took a job.
+    fn note_admission(&self, tenant: &str, worker: &str, admitted: bool, now: i64) {
+        let key = (tenant.to_string(), worker.to_string());
+        let mut refusals = self.refusals.lock().unwrap();
+        if admitted {
+            refusals.remove(&key);
+            return;
+        }
+        let streak = refusals.entry(key).or_insert(RefusalStreak {
+            count: 0,
+            first_at: now,
+            last_at: now,
+        });
+        streak.count += 1;
+        streak.last_at = now;
+    }
+
+    /// Work out which workers take no jobs or do not get them done, for `/health` and
+    /// `/metrics`: those whose latest remote jobs all went wrong (see
+    /// [`Store::failing_workers`]) and those that have refused every job for hours. Logs
+    /// each worker that starts or stops failing.
+    pub async fn refresh_failing_workers(&self, now: i64) {
+        let mut failing = match self.store.failing_workers(now - FAILING_WINDOW_SECS) {
+            Ok(failing) => failing,
+            Err(e) => {
+                warn!(error = %e, "could not work out the failing workers");
+                return;
+            }
+        };
+        {
+            let mut refusals = self.refusals.lock().unwrap();
+            refusals.retain(|_, r| now - r.last_at < FAILING_WINDOW_SECS);
+            for ((tenant, worker), r) in refusals.iter() {
+                if r.count >= REFUSALS_TO_FAIL
+                    && now - r.first_at >= REFUSING_SECS_TO_FAIL
+                    && !failing
+                        .iter()
+                        .any(|f| &f.tenant == tenant && &f.worker == worker)
+                {
+                    failing.push(FailingWorker {
+                        tenant: tenant.clone(),
+                        worker: worker.clone(),
+                        last: format!("its admission hook refused {} jobs in a row", r.count),
+                    });
+                }
+            }
+        }
+        // A worker taken out of the configuration no longer counts.
+        let workers = self.workers_snapshot().await;
+        failing.retain(|f| {
+            workers
+                .iter()
+                .any(|w| w.tenant == f.tenant && w.name == f.worker)
+        });
+
+        let before = std::mem::replace(&mut *self.failing.lock().unwrap(), failing.clone());
+        let known = |list: &[FailingWorker], f: &FailingWorker| {
+            list.iter()
+                .any(|o| o.tenant == f.tenant && o.worker == f.worker)
+        };
+        for f in failing.iter().filter(|f| !known(&before, f)) {
+            warn!(tenant = %f.tenant, worker = %f.worker, last = %f.last, "worker is failing");
+        }
+        for f in before.iter().filter(|f| !known(&failing, f)) {
+            info!(tenant = %f.tenant, worker = %f.worker, "worker is no longer failing");
+        }
+    }
+
+    fn failing_count(&self) -> usize {
+        self.failing.lock().unwrap().len()
     }
 
     pub async fn reap_expired_tickets(&self, now: i64) -> Vec<String> {
@@ -503,10 +600,19 @@ impl CoordinatorState {
         let key_hash = req.key.hash_hex(&req.kind);
         let kind_cfg = self.config.kind_config(&req.kind);
 
-        let history = self
+        let mut history = self
             .store
             .load_history(&tenant_cfg.name, &req.kind, &key_hash, &ws_hash)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        // Only a hint: without it the job is placed as if it had never failed anywhere.
+        let since = now_epoch() - UNFIT_SECS;
+        match self
+            .store
+            .unfit_workers(&tenant_cfg.name, &req.kind, &key_hash, since)
+        {
+            Ok(unfit) => history.unfit = unfit,
+            Err(e) => warn!(error = %e, "could not look for workers unfit for a job"),
+        }
 
         let ticket_id = uuid::Uuid::new_v4().to_string();
         let job_token = generate_random_token();
@@ -552,6 +658,15 @@ impl CoordinatorState {
                 }
             };
             let local = chosen_worker == req.client_worker;
+            if local && req.where_override.is_none() {
+                for c in &decision.candidates {
+                    if history.unfit.contains_key(&c.worker)
+                        && let Some(why) = &c.reject_reason
+                    {
+                        reason.push_str(&format!("; not on {}: {why}", c.worker));
+                    }
+                }
+            }
             let admission_target = if local {
                 None
             } else {
@@ -624,6 +739,7 @@ impl CoordinatorState {
                     &label,
                 )
                 .await;
+            self.note_admission(&tenant_cfg.name, &chosen_worker, admitted, now_epoch());
             if admitted {
                 let _guard = self.placement_lock.lock().await;
                 return self
@@ -846,9 +962,15 @@ pub async fn start_server_with_state(
     let reaper_state = Arc::clone(&state);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
+        let mut ticks = 0u64;
         loop {
             interval.tick().await;
             reaper_state.reap_expired_tickets(now_epoch()).await;
+            // Once a minute.
+            if ticks.is_multiple_of(12) {
+                reaper_state.refresh_failing_workers(now_epoch()).await;
+            }
+            ticks += 1;
         }
     });
 
@@ -878,13 +1000,15 @@ fn now_epoch() -> i64 {
 
 /// Unauthenticated liveness probe. Reports only aggregate worker counts across every
 /// tenant, never worker or tenant names, so a monitor can alert when workers stop
-/// heartbeating without holding any key.
+/// heartbeating, or stop taking jobs or getting them done, without holding any key. The
+/// coordinator's log names the failing ones.
 async fn health(State(state): State<Arc<CoordinatorState>>) -> Json<serde_json::Value> {
     let (total, healthy) = state.worker_counts(now_epoch()).await;
     Json(serde_json::json!({
         "status": "ok",
         "workers_total": total,
         "workers_healthy": healthy,
+        "workers_failing": state.failing_count(),
     }))
 }
 
@@ -901,6 +1025,8 @@ async fn prometheus_metrics(
     let policy = state.config.policy.as_str();
     let local_count = state.metrics.placements_local.load(Ordering::Relaxed);
     let remote_count = state.metrics.placements_remote.load(Ordering::Relaxed);
+    let remote_failures = state.metrics.remote_failures.load(Ordering::Relaxed);
+    let failing_workers = state.failing_count();
 
     let (hits, misses, puts, served, stored) = match &state.cache {
         Some(c) => (
@@ -917,6 +1043,10 @@ async fn prometheus_metrics(
         "# TYPE relevo_placements_total counter\n\
          relevo_placements_total{{policy=\"{policy}\",outcome=\"local\"}} {local_count}\n\
          relevo_placements_total{{policy=\"{policy}\",outcome=\"remote\"}} {remote_count}\n\
+         # TYPE relevo_remote_failures_total counter\n\
+         relevo_remote_failures_total {remote_failures}\n\
+         # TYPE relevo_workers_failing gauge\n\
+         relevo_workers_failing {failing_workers}\n\
          # TYPE relevo_active_tickets gauge\n\
          relevo_active_tickets {active_tickets}\n\
          # TYPE relevo_workers_healthy gauge\n\
@@ -1285,6 +1415,7 @@ async fn create_batch_placement(
             args: shard.args.clone(),
             dir_size_bytes: req.dir_size_bytes,
             where_override: req.where_override.clone(),
+            local_reason: req.local_reason.clone(),
         };
         let placement = state.place_one(&tenant_cfg, &single_req).await?;
         placements_by_idx[idx] = Some(BatchShardPlacement {
@@ -1623,10 +1754,30 @@ fn self_or_state(state: &Arc<CoordinatorState>) -> &CoordinatorState {
     state.as_ref()
 }
 
+#[derive(Debug, Deserialize)]
+struct FinishTicketQuery {
+    /// Without a body: why the worker could not start the job.
+    failed: Option<String>,
+}
+
+/// A client's failure text, on one line and bounded.
+fn clean_failure(text: &str) -> String {
+    let line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_FAILURE_CHARS)
+        .collect();
+    line.trim().to_string()
+}
+
+/// `DELETE /v1/tickets/{id}`: with a body, the job ended with those measurements; without
+/// one it never ran, because the worker could not start it (`?failed=<why>`) or because it
+/// was cancelled.
 async fn finish_ticket(
     State(state): State<Arc<CoordinatorState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    Query(query): Query<FinishTicketQuery>,
     body: Option<Json<TicketFinishRequest>>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let Some((tenant_cfg, key)) = state.authenticate_client(&headers).await else {
@@ -1705,10 +1856,30 @@ async fn finish_ticket(
             );
         }
         None => {
-            if removed.is_none() {
+            let Some(rec) = &removed else {
                 return Err(StatusCode::NOT_FOUND);
+            };
+            match query.failed.as_deref().map(clean_failure) {
+                Some(failure) if !rec.local => {
+                    let _ = state
+                        .store
+                        .fail_placement(&id, &tenant_cfg.name, &failure, now);
+                    state
+                        .metrics
+                        .remote_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    warn!(
+                        ticket = %id,
+                        tenant = %tenant_cfg.name,
+                        worker = %rec.worker,
+                        failure = %failure,
+                        "worker could not start the job"
+                    );
+                }
+                _ => {
+                    let _ = state.store.mark_placement_status(&id, "cancelled", now);
+                }
             }
-            let _ = state.store.mark_placement_status(&id, "cancelled", now);
         }
     }
 
@@ -2137,7 +2308,39 @@ mod tests {
             args: vec!["build".to_string()],
             dir_size_bytes: Some(1024),
             where_override: None,
+            local_reason: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_only_refuses_jobs_counts_as_failing_until_it_takes_one() {
+        let state = CoordinatorState::new(test_config(), Store::open_in_memory().unwrap()).unwrap();
+        let start = 1_000_000;
+        for i in 0..5 {
+            state.note_admission("alice", "alice-box", false, start + i * 60);
+        }
+        // Busy for minutes is normal.
+        state.refresh_failing_workers(start + 300).await;
+        assert_eq!(state.failing_count(), 0);
+        state.refresh_failing_workers(start + 2 * 3600).await;
+        assert_eq!(state.failing_count(), 1);
+
+        state.note_admission("alice", "alice-box", true, start + 2 * 3600 + 5);
+        state.refresh_failing_workers(start + 2 * 3600 + 10).await;
+        assert_eq!(state.failing_count(), 0);
+
+        // A worker that is not in the configuration does not count.
+        for i in 0..5 {
+            state.note_admission("alice", "gone-box", false, start + i * 3600);
+        }
+        state.refresh_failing_workers(start + 5 * 3600).await;
+        assert_eq!(state.failing_count(), 0);
+    }
+
+    #[test]
+    fn failure_texts_are_one_bounded_line() {
+        assert_eq!(clean_failure(" a\nb\u{7} "), "a b");
+        assert_eq!(clean_failure(&"x".repeat(5000)).len(), MAX_FAILURE_CHARS);
     }
 
     /// A stand-in worker admission endpoint that records the calls it receives.
@@ -2953,6 +3156,7 @@ mod tests {
                 client_worker: "alice-box".to_string(),
                 dir_size_bytes: Some(10),
                 where_override: None,
+                local_reason: None,
                 shards: vec![BatchShardSpec {
                     shard_id: "s1".to_string(),
                     key: JobKey {
@@ -3093,6 +3297,7 @@ mod tests {
                 args: vec!["build".to_string()],
                 dir_size_bytes: Some(1024),
                 where_override: None,
+                local_reason: None,
             })
             .send()
             .await
@@ -3253,6 +3458,7 @@ mod tests {
                 client_worker: "laptop".to_string(),
                 dir_size_bytes: Some(1000),
                 where_override: None,
+                local_reason: None,
                 shards: vec![
                     BatchShardSpec {
                         shard_id: "shard-1".to_string(),
@@ -3361,7 +3567,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             health,
-            serde_json::json!({"status": "ok", "workers_total": 3, "workers_healthy": 2})
+            serde_json::json!({
+                "status": "ok",
+                "workers_total": 3,
+                "workers_healthy": 2,
+                "workers_failing": 0,
+            })
         );
         let raw = http
             .get(format!("{base}/health"))

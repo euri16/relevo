@@ -10,8 +10,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path as AxumPath, Query, Request, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -68,6 +70,22 @@ struct VerifiedJobToken {
     expected_peak_mb: u64,
     expires_at: i64,
 }
+
+/// Extracted before the body, so nothing is read from a caller without a valid token.
+impl FromRequestParts<Arc<WorkerState>> for VerifiedJobToken {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<WorkerState>,
+    ) -> Result<Self, StatusCode> {
+        state.verify_job_token(&parts.headers).await
+    }
+}
+
+/// Largest file list a client may send. An entry takes about 200 bytes, so axum's default
+/// of 2 MB stops at about 10,000 files; this takes some 600,000.
+const FILE_LIST_LIMIT_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct StoredEvent {
@@ -566,14 +584,16 @@ pub fn build_router(state: Arc<WorkerState>) -> Router {
     let upload_route = Router::new()
         .route("/v1/workspaces/{hash}/upload", post(workspace_upload))
         .layer(DefaultBodyLimit::disable());
+    let file_list_routes = Router::new()
+        .route("/v1/workspaces/{hash}/manifest", post(workspace_manifest))
+        .route("/v1/workspaces/{hash}/fetch-manifest", post(fetch_manifest))
+        .route("/v1/workspaces/{hash}/fetch-download", post(fetch_download))
+        .layer(DefaultBodyLimit::max(FILE_LIST_LIMIT_BYTES));
 
     Router::new()
         .route("/health", get(health))
         .route("/v1/admit", post(admit_job))
         .route("/v1/admit/{ticket_id}", delete(release_admit))
-        .route("/v1/workspaces/{hash}/manifest", post(workspace_manifest))
-        .route("/v1/workspaces/{hash}/fetch-manifest", post(fetch_manifest))
-        .route("/v1/workspaces/{hash}/fetch-download", post(fetch_download))
         .route("/v1/jobs", post(start_job))
         .route("/v1/jobs/{id}", delete(cancel_job))
         .route("/v1/jobs/{id}/follow", get(follow_job))
@@ -582,7 +602,22 @@ pub fn build_router(state: Arc<WorkerState>) -> Router {
             delete(cancel_job_by_ticket),
         )
         .merge(upload_route)
+        .merge(file_list_routes)
+        .layer(middleware::from_fn(log_refusal))
         .with_state(state)
+}
+
+/// Log every request the worker answers with an error: the client then runs the job
+/// itself, and without this line nothing here would say why.
+async fn log_refusal(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let resp = next.run(req).await;
+    let status = resp.status();
+    if status.is_client_error() || status.is_server_error() {
+        warn!(%method, %path, status = status.as_u16(), "request refused");
+    }
+    resp
 }
 
 /// Start the worker HTTP(S) server, heartbeat loop, and workspace cleanup loop.
@@ -704,11 +739,10 @@ async fn release_admit(
 
 async fn workspace_manifest(
     State(state): State<Arc<WorkerState>>,
-    headers: HeaderMap,
+    tok: VerifiedJobToken,
     AxumPath(hash): AxumPath<String>,
     Json(req): Json<ManifestRequest>,
 ) -> Result<Json<ManifestResponse>, StatusCode> {
-    let tok = state.verify_job_token(&headers).await?;
     if tok.workspace_hash != hash {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -770,11 +804,10 @@ async fn workspace_upload(
 
 async fn fetch_manifest(
     State(state): State<Arc<WorkerState>>,
-    headers: HeaderMap,
+    tok: VerifiedJobToken,
     AxumPath(hash): AxumPath<String>,
     Json(req): Json<FetchManifestRequest>,
 ) -> Result<Json<FetchManifestResponse>, StatusCode> {
-    let tok = state.verify_job_token(&headers).await?;
     if tok.workspace_hash != hash {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -793,11 +826,10 @@ async fn fetch_manifest(
 
 async fn fetch_download(
     State(state): State<Arc<WorkerState>>,
-    headers: HeaderMap,
+    tok: VerifiedJobToken,
     AxumPath(hash): AxumPath<String>,
     Json(req): Json<FetchDownloadRequest>,
 ) -> Result<Response, StatusCode> {
-    let tok = state.verify_job_token(&headers).await?;
     if tok.workspace_hash != hash {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -1718,6 +1750,7 @@ mod tests {
                 args: vec!["sleep".to_string()],
                 dir_size_bytes: Some(10),
                 where_override: None,
+                local_reason: None,
             })
             .send()
             .await
@@ -1794,6 +1827,7 @@ mod tests {
                 args: vec![tasks.to_string()],
                 dir_size_bytes: Some(10),
                 where_override: Some("w1".to_string()),
+                local_reason: None,
             })
             .send()
             .await

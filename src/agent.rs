@@ -405,6 +405,12 @@ pub fn format_explain_text(p: &PlacementRecord) -> String {
     if let Some(admission) = &p.admission {
         s.push_str(&format!("Admission: {admission}\n"));
     }
+    if let Some(failure) = &p.failure {
+        s.push_str(&format!(
+            "Failure: {} could not start the job: {failure}\n",
+            p.chosen_worker
+        ));
+    }
     s.push_str(&format!(
         "Outcome: status={} exit={} actual_secs={} actual_peak_mb={}{}\n",
         p.status,
