@@ -15,6 +15,7 @@ pub mod protocol;
 pub mod runs;
 pub mod security;
 pub mod shard;
+pub mod solo;
 pub mod stays;
 pub mod store;
 pub mod sync;

@@ -38,6 +38,11 @@ pub struct WorkerSnapshot {
     pub warm_workspaces: HashSet<String>,
     pub live_daemons: Vec<LiveDaemonInfo>,
     pub active_tickets: Vec<ActiveTicketInfo>,
+    /// Why an administrator paused it: it takes no job from another machine.
+    pub paused: Option<String>,
+    /// What went wrong with the last of the jobs that failed on it one after another: it
+    /// takes none from another machine, unless one is forced onto it by name.
+    pub failing: Option<String>,
 }
 
 /// Parameters controlling the placement calculation.
@@ -351,8 +356,14 @@ fn eval_worker(
     let contention = 1.0 + params.alpha * (active_jobs as f64 / w.cores.max(1) as f64);
 
     let mut reject_reason = None;
+    let own = w.name == req.client_worker;
+    let forced = req.where_override.as_deref() == Some(w.name.as_str());
     if !w.healthy {
         reject_reason = Some("worker unhealthy or offline".to_string());
+    } else if let Some(why) = w.paused.as_ref().filter(|_| !own) {
+        reject_reason = Some(format!("paused: {why}"));
+    } else if let Some(last) = w.failing.as_ref().filter(|_| !own && !forced) {
+        reject_reason = Some(format!("its last jobs all went wrong ({last})"));
     } else if !w.kinds.is_empty() && !w.kinds.iter().any(|k| k == &req.kind) {
         reject_reason = Some(format!("kind '{}' not allowed on worker", req.kind));
     } else if let Some(limit) = w.max_job_mb
@@ -363,9 +374,7 @@ fn eval_worker(
         ));
     } else if w.max_jobs == 0 {
         reject_reason = Some("max_jobs is 0".to_string());
-    } else if let Some(exit) = history.unfit.get(&w.name)
-        && req.where_override.as_deref() != Some(w.name.as_str())
-    {
+    } else if let Some(exit) = history.unfit.get(&w.name).filter(|_| !forced) {
         reject_reason = Some(format!(
             "this job exited {exit} there and then passed on {}",
             req.client_worker
@@ -630,6 +639,8 @@ mod tests {
             warm_workspaces: HashSet::new(),
             live_daemons: Vec::new(),
             active_tickets: Vec::new(),
+            paused: None,
+            failing: None,
         }
     }
 

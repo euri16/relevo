@@ -842,6 +842,7 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
                         oom_killed: true,
                         cap_killed: true,
                         memory_cap_mb: Some(8000),
+                        evicted: false,
                     },
                 ]
                 .iter()
@@ -1120,7 +1121,7 @@ async fn local_jobs_take_a_memory_turn_on_the_clients_own_worker() {
     assert_eq!(stdout.trim(), "4", "the rerun must run after its turn");
     // The killed run's outputs stay on the worker: the rerun starts from the workspace.
     assert!(
-        stderr.contains("not fetching the outputs of the run killed on tight"),
+        stderr.contains("not fetching the outputs of the run on tight"),
         "{stderr}"
     );
     assert!(

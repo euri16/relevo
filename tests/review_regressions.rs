@@ -537,6 +537,7 @@ async fn findings_7_8_10_11_security_fetch_fallback_and_token_expiry() {
             upload_seconds: None,
             oom_killed: false,
             cap_killed: false,
+            outgrew_unit: false,
         })
         .send()
         .await

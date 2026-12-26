@@ -52,7 +52,24 @@ pub struct FailingWorker {
     pub worker: String,
     /// What went wrong with the latest one.
     pub last: String,
+    /// Its admission hook refuses every job, so it runs none. Asking it does no harm.
+    pub refusing: bool,
 }
+
+/// Which memory limit an OOM-killed job ran into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OomLimit {
+    /// The cap relevo gave the job on a worker.
+    Cap,
+    /// The limit of the unit a local job ran in.
+    Unit,
+    /// One above those, or the whole machine.
+    Other,
+}
+
+/// The largest peak learned by doubling, for a job that outgrew its unit. A job known to
+/// need more is not limited by it.
+const OUTGREW_LEARN_MAX_MB: u64 = 8192;
 
 /// Parameters required to insert a newly created placement into SQLite.
 #[derive(Debug, Clone)]
@@ -278,6 +295,12 @@ impl Store {
                 samples INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (tenant, workspace_hash, worker)
+            );
+
+            CREATE TABLE IF NOT EXISTS pauses (
+                name TEXT PRIMARY KEY,
+                reason TEXT NOT NULL,
+                since INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS cache_entries (
@@ -626,33 +649,46 @@ impl Store {
     /// Record that a finished placement was OOM-killed. When the kill came from its own
     /// memory cap (`at_cap`), also make sure the learned peak for its key is at least
     /// `peak_mb` (the cap), so the next placement reserves more instead of hitting the
-    /// same cap. A kill from any other limit leaves the learned peak alone.
+    /// same cap. A local job that outgrew its unit says nothing of how much more it
+    /// needed, and its unit's limit is out of relevo's hands, so its learned peak doubles,
+    /// up to [`OUTGREW_LEARN_MAX_MB`]: a job needs a few tries, not dozens, to get a turn
+    /// it fits in. A kill from any other limit leaves the learned peak alone.
     pub fn record_oom_kill(
         &self,
         id: &str,
         tenant: &str,
         peak_mb: u64,
-        at_cap: bool,
+        limit: OomLimit,
         finished_at: i64,
     ) -> Result<bool> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let key: Option<(String, String)> = tx
+        let key: Option<(String, String, i64)> = tx
             .query_row(
-                "SELECT kind, key_hash FROM placements WHERE id = ?1 AND tenant = ?2",
+                "SELECT kind, key_hash, expected_peak_mb FROM placements
+                 WHERE id = ?1 AND tenant = ?2",
                 params![id, tenant],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        let Some((kind, key_hash)) = key else {
+        let Some((kind, key_hash, expected_peak_mb)) = key else {
             return Ok(false);
+        };
+        let at_cap = limit == OomLimit::Cap;
+        let learned_mb = match limit {
+            OomLimit::Cap => peak_mb,
+            OomLimit::Unit => {
+                let used = peak_mb.max(expected_peak_mb.max(0) as u64);
+                used.max(used.saturating_mul(2).min(OUTGREW_LEARN_MAX_MB))
+            }
+            OomLimit::Other => 0,
         };
         tx.execute(
             "UPDATE placements SET oom_killed = 1, cap_killed = MAX(cap_killed, ?3)
              WHERE id = ?1 AND tenant = ?2",
             params![id, tenant, at_cap as i64],
         )?;
-        if at_cap && peak_mb > 0 {
+        if learned_mb > 0 {
             tx.execute(
                 "INSERT INTO peak_stats
                     (tenant, kind, key_hash, ewma_peak_mb, samples, updated_at)
@@ -660,7 +696,7 @@ impl Store {
                  ON CONFLICT(tenant, kind, key_hash)
                  DO UPDATE SET ewma_peak_mb = MAX(ewma_peak_mb, excluded.ewma_peak_mb),
                                updated_at = excluded.updated_at",
-                params![tenant, kind, key_hash, peak_mb as f64, finished_at],
+                params![tenant, kind, key_hash, learned_mb as f64, finished_at],
             )?;
         }
         tx.commit()?;
@@ -776,6 +812,7 @@ impl Store {
                     tenant,
                     worker,
                     last,
+                    refusing: false,
                 };
                 streaks.push((entry, 0, true));
             }
@@ -790,6 +827,31 @@ impl Store {
             .filter(|(_, count, _)| *count >= FAILING_STREAK)
             .map(|(worker, _, _)| worker)
             .collect())
+    }
+
+    /// Pause a worker or a machine by name, until [`Store::resume`].
+    pub fn pause(&self, name: &str, reason: &str, now: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO pauses (name, reason, since) VALUES (?1, ?2, ?3)
+             ON CONFLICT(name) DO UPDATE SET reason = excluded.reason",
+            params![name, reason, now],
+        )?;
+        Ok(())
+    }
+
+    /// End a pause. `false` when there was none by that name.
+    pub fn resume(&self, name: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute("DELETE FROM pauses WHERE name = ?1", params![name])? > 0)
+    }
+
+    /// The paused workers and machines, with the reason of each.
+    pub fn pauses(&self) -> Result<HashMap<String, String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT name, reason FROM pauses")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// The tenant's latest placements since `since_epoch`, only `client_worker`'s when set.
@@ -1153,7 +1215,7 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .record_oom_kill("t2", "alice", 1250, true, 1020)
+                .record_oom_kill("t2", "alice", 1250, OomLimit::Cap, 1020)
                 .unwrap()
         );
         let hist = store
@@ -1173,7 +1235,7 @@ mod tests {
         // A lower OOM report never lowers the learned peak, and other tenants cannot mark it.
         assert!(
             store
-                .record_oom_kill("t2", "alice", 100, true, 1030)
+                .record_oom_kill("t2", "alice", 100, OomLimit::Cap, 1030)
                 .unwrap()
         );
         let hist = store
@@ -1182,7 +1244,7 @@ mod tests {
         assert!(hist.ewma_peak_mb.unwrap() >= 1250.0);
         assert!(
             !store
-                .record_oom_kill("t2", "bob", 5000, true, 1030)
+                .record_oom_kill("t2", "bob", 5000, OomLimit::Cap, 1030)
                 .unwrap()
         );
 
@@ -1195,7 +1257,7 @@ mod tests {
         insert_test_placement(&store, "t3", &key_hash, &key.tasks);
         assert!(
             store
-                .record_oom_kill("t3", "alice", 99_000, false, 1040)
+                .record_oom_kill("t3", "alice", 99_000, OomLimit::Other, 1040)
                 .unwrap()
         );
         let rec = store.get_placement("alice", "t3").unwrap().unwrap();
@@ -1206,6 +1268,54 @@ mod tests {
             .ewma_peak_mb
             .unwrap();
         assert!((after - before).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_job_that_outgrows_its_unit_gets_twice_the_memory_next_time_up_to_a_limit() {
+        let store = Store::open_in_memory().unwrap();
+        let learned = || {
+            store
+                .load_history("alice", "gradle", "k", "ws1")
+                .unwrap()
+                .ewma_peak_mb
+                .unwrap() as u64
+        };
+        // Killed every time at the limit of its unit: its turn plus 1024 MB.
+        let mut turn_mb = 512;
+        let mut tries = Vec::new();
+        for i in 0..5 {
+            let id = format!("t{i}");
+            insert_test_placement(&store, &id, "k", &[]);
+            let peak = turn_mb + 1024;
+            store
+                .finish_placement(&id, "alice", 137, 5.0, peak, None, 0.3, 1000 + i)
+                .unwrap();
+            store
+                .record_oom_kill(&id, "alice", peak, OomLimit::Unit, 1000 + i)
+                .unwrap();
+            turn_mb = learned();
+            tries.push(turn_mb);
+        }
+        assert_eq!(tries[..2], [3072, 8192]);
+        // Past the limit it only learns what it was seen to use.
+        assert!(tries[4] < 8192 + 5 * 1024, "{tries:?}");
+        let rec = store.get_placement("alice", "t0").unwrap().unwrap();
+        assert!(rec.oom_killed && !rec.cap_killed);
+    }
+
+    #[test]
+    fn a_pause_lasts_until_it_is_ended() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("relevo.db");
+        let store = Store::open(&db).unwrap();
+        store.pause("builder", "away", 1000).unwrap();
+        store.pause("builder", "still away", 1001).unwrap();
+        drop(store);
+        let store = Store::open(&db).unwrap();
+        assert_eq!(store.pauses().unwrap()["builder"], "still away");
+        assert!(store.resume("builder").unwrap());
+        assert!(!store.resume("builder").unwrap());
+        assert!(store.pauses().unwrap().is_empty());
     }
 
     /// A placement of the job `key` on `worker` (`laptop` is the client's own), finished
@@ -1272,7 +1382,7 @@ mod tests {
         assert!(unfit("test").is_empty());
         insert_run(&store, "c1", "big", "builder", 3000, Some(137));
         store
-            .record_oom_kill("c1", "alice", 100, true, 3001)
+            .record_oom_kill("c1", "alice", 100, OomLimit::Cap, 3001)
             .unwrap();
         insert_run(&store, "c2", "big", "laptop", 3100, Some(0));
         assert!(unfit("big").is_empty());
@@ -1309,6 +1419,7 @@ mod tests {
             tenant: "alice".to_string(),
             worker: "builder".to_string(),
             last: "exited 127 there and then passed locally".to_string(),
+            refusing: false,
         };
         assert_eq!(failing(), vec![expected]);
 
