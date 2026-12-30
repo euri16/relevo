@@ -17,6 +17,10 @@ sync_timeout_secs = 300
 # it runs anyway.
 admission_wait_secs = 1800
 
+# Set true on a machine that must not run out of memory: a local job without a turn does
+# not run (exit 75), and jobs run one at a time when nobody can say whether there is room.
+# require_local_turn = false
+
 # Optional Remote Build Cache and custom TLS CA
 enable_build_cache = false
 build_cache_push = true
@@ -37,7 +41,7 @@ follow_links = ["~/src/shared-libs"]
 
 # Per-kind settings merge over the built-in kinds. rerun_after_cap_kill runs a job of the
 # kind again here, once and with a held memory turn, when a worker kills it at its memory
-# cap; only for commands that are safe to run twice (built-in gradle: true).
+# cap, ends it to free memory or goes away with it; only for commands that are safe to run twice (built-in gradle: true).
 [kinds.cargo]
 fetch = ["target/release/**"]
 rerun_after_cap_kill = true

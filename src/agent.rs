@@ -9,7 +9,8 @@ use thiserror::Error;
 
 use crate::config::{ClientConfig, CoordinatorWorkerConfig};
 use crate::protocol::{
-    AdminConfigResponse, AdminTenantKeyRequest, PlacementRecord, PlacementResponse,
+    AdminConfigResponse, AdminPauseRequest, AdminTenantKeyRequest, PlacementRecord,
+    PlacementResponse,
 };
 use crate::runs::{
     RunMeta, RunResultOutput, ensure_run_dir, exit_code, extract_errors_and_failures,
@@ -405,6 +406,12 @@ pub fn format_explain_text(p: &PlacementRecord) -> String {
     if let Some(admission) = &p.admission {
         s.push_str(&format!("Admission: {admission}\n"));
     }
+    if let Some(failure) = &p.failure {
+        s.push_str(&format!(
+            "Failure: {} could not start the job: {failure}\n",
+            p.chosen_worker
+        ));
+    }
     s.push_str(&format!(
         "Outcome: status={} exit={} actual_secs={} actual_peak_mb={}{}\n",
         p.status,
@@ -542,6 +549,50 @@ pub async fn admin_delete_worker(cfg: &ClientConfig, tenant: &str, name: &str) -
         return Err(map_status_error(resp.status(), "admin delete worker"));
     }
     Ok(())
+}
+
+/// Pause a worker or a machine, or with `resume` end its pause. Returns the names of the
+/// workers paused.
+pub async fn admin_pause(
+    cfg: &ClientConfig,
+    name: &str,
+    reason: Option<&str>,
+    resume: bool,
+) -> Result<Vec<String>> {
+    let tok = require_admin_token(cfg)?;
+    let http = build_client(cfg)?;
+    let base = format!(
+        "{}/v1/admin/pauses",
+        cfg.coordinator_url.trim_end_matches('/')
+    );
+    let request = if resume {
+        http.delete(format!("{base}/{name}"))
+    } else {
+        http.post(&base).json(&AdminPauseRequest {
+            name: name.to_string(),
+            reason: reason.map(str::to_string),
+        })
+    };
+    let resp = request
+        .bearer_auth(tok)
+        .timeout(Duration::from_secs(cfg.request_timeout_secs.max(1)))
+        .send()
+        .await
+        .map_err(|e| RelevoCliError::Unavailable(format!("coordinator unreachable: {e}")))?;
+    if !resp.status().is_success() {
+        let what = if resume {
+            "no pause by that name"
+        } else {
+            "no worker or machine by that name"
+        };
+        return Err(map_status_error(resp.status(), what));
+    }
+    let answer: serde_json::Value = resp.json().await.context("invalid pause response")?;
+    let names = answer["workers"].as_array().cloned().unwrap_or_default();
+    Ok(names
+        .iter()
+        .filter_map(|n| n.as_str().map(str::to_string))
+        .collect())
 }
 
 pub async fn admin_mutate_tenant_key(

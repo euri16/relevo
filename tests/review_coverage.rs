@@ -159,6 +159,7 @@ async fn malicious_http_sync_and_cross_tenant_token_against_all_worker_endpoints
             args: vec!["sleep".to_string()],
             dir_size_bytes: Some(10),
             where_override: None,
+            local_reason: None,
         })
         .send()
         .await
@@ -181,6 +182,7 @@ async fn malicious_http_sync_and_cross_tenant_token_against_all_worker_endpoints
             args: vec!["echo".to_string()],
             dir_size_bytes: Some(10),
             where_override: None,
+            local_reason: None,
         })
         .send()
         .await
@@ -443,6 +445,7 @@ async fn concurrency_cancel_env_scrubbing_timeouts_and_worker_death_mid_run() {
         args: vec!["build".to_string()],
         dir_size_bytes: Some(10),
         where_override: None,
+        local_reason: None,
     };
 
     let (r1, r2) = tokio::join!(

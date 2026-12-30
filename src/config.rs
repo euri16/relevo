@@ -1038,6 +1038,13 @@ pub struct ClientConfig {
     /// runs anyway (the coordinator may cut it to its `admission_max_wait_secs`).
     #[serde(default = "default_admission_wait_secs")]
     pub admission_wait_secs: u64,
+    /// Never run a local job just because its memory turn did not come. A job refused a
+    /// turn, or that waited `admission_wait_secs` for one, does not run and ends with
+    /// [`crate::runs::exit_code::NO_TURN`]. When nobody can say whether there is room (the
+    /// coordinator or the hook does not answer), jobs without a turn run one at a time
+    /// (see [`crate::solo`]). Off, a local job without a turn runs anyway.
+    #[serde(default)]
+    pub require_local_turn: bool,
     #[serde(default)]
     pub enable_build_cache: bool,
     #[serde(default = "default_true")]
@@ -1105,6 +1112,7 @@ impl Default for ClientConfig {
             sync_timeout_secs: default_sync_timeout_secs(),
             stream_idle_timeout_secs: default_stream_idle_timeout_secs(),
             admission_wait_secs: default_admission_wait_secs(),
+            require_local_turn: false,
             enable_build_cache: false,
             build_cache_push: true,
             tls_ca_cert: None,

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::memory::{cgroup_v2_dir_of, parse_oom_kills};
+use crate::memory::{cgroup_v2_dir_of, parse_limit_ooms, parse_oom_kills};
 
 /// How often the thread looks whether the job moved to a cgroup of its own.
 const MOVE_CHECK: Duration = Duration::from_millis(50);
@@ -35,11 +35,33 @@ struct Seen {
     /// The count when the job was first seen in it.
     before: u64,
     now: u64,
+    /// The same two counts, of the times the cgroup's own limit ran out.
+    limit_before: u64,
+    limit_now: u64,
+}
+
+/// Whether the kernel OOM-killed a job.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LocalOom {
+    /// It did, whatever limit ran out.
+    pub killed: bool,
+    /// The limit that ran out was that of the job's own unit, so the job needs more than
+    /// the unit gave it.
+    pub outgrew_unit: bool,
 }
 
 impl Seen {
     fn count(&mut self, raw: &str) {
         self.now = self.now.max(parse_oom_kills(raw));
+        self.limit_now = self.limit_now.max(parse_limit_ooms(raw));
+    }
+
+    fn oom(&self, code: i32) -> LocalOom {
+        let killed = self.oom_killed(code);
+        LocalOom {
+            killed,
+            outgrew_unit: killed && !self.shared && self.limit_now > self.limit_before,
+        }
     }
 
     /// Whether a job that ended with `code` was OOM-killed. In a cgroup of its own, every
@@ -104,9 +126,9 @@ impl OomWatch {
     }
 
     /// Whether the job, which has just ended with `code`, was OOM-killed.
-    pub fn finish(self, code: i32) -> bool {
+    pub fn finish(self, code: i32) -> LocalOom {
         let Ok(mut seen) = self.seen.lock() else {
-            return false;
+            return LocalOom::default();
         };
         // A cgroup that outlives the job has the final count.
         if let Some(raw) = seen
@@ -116,7 +138,7 @@ impl OomWatch {
         {
             seen.count(&raw);
         }
-        seen.oom_killed(code)
+        seen.oom(code)
     }
 }
 
@@ -157,11 +179,14 @@ impl Follower {
             return;
         };
         let kills = parse_oom_kills(&raw);
+        let limit_ooms = parse_limit_ooms(&raw);
         *seen = Seen {
             shared: dir == self.own,
             dir,
             before: kills,
             now: kills,
+            limit_before: limit_ooms,
+            limit_now: limit_ooms,
         };
         self.events = Some(file);
     }
@@ -273,7 +298,35 @@ mod tests {
         // What /proc says of a job whose cgroup was removed.
         *at.lock().unwrap() = tmp.path().join("build.scope (deleted)");
         std::thread::sleep(MOVE_CHECK * 2);
-        assert!(watch.finish(143));
+        assert_eq!(
+            watch.finish(143),
+            LocalOom {
+                killed: true,
+                outgrew_unit: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_kill_from_a_limit_above_the_unit_does_not_say_the_job_outgrew_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let own = cgroup(tmp.path(), "agents", 0);
+        let unit = cgroup(tmp.path(), "build.scope", 0);
+        let (watch, at) = job_in(&own);
+        move_to(&watch, &at, &unit);
+        // The kill counts in the unit; the limit that ran out counts above it.
+        fs::write(
+            unit.join("memory.events"),
+            "low 0\nhigh 0\nmax 0\noom 0\noom_kill 1\noom_group_kill 0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            watch.finish(SIGKILLED),
+            LocalOom {
+                killed: true,
+                outgrew_unit: false
+            }
+        );
     }
 
     #[test]
@@ -284,7 +337,7 @@ mod tests {
         let unit = cgroup(tmp.path(), "build.scope", 2);
         let (watch, at) = job_in(&own);
         move_to(&watch, &at, &unit);
-        assert!(!watch.finish(SIGKILLED));
+        assert_eq!(watch.finish(SIGKILLED), LocalOom::default());
     }
 
     #[test]
@@ -295,7 +348,7 @@ mod tests {
         let (watch, at) = job_in(&own);
         move_to(&watch, &at, &unit);
         count(&unit, 1);
-        assert!(!watch.finish(0));
+        assert_eq!(watch.finish(0), LocalOom::default());
     }
 
     #[test]
@@ -311,13 +364,18 @@ mod tests {
         ] {
             let (watch, _at) = job_in(&own);
             count(&own, kills);
-            assert_eq!(watch.finish(code), oom_killed, "kills={kills} code={code}");
+            // The limit of a cgroup it shares is not the job's own.
+            let expected = LocalOom {
+                killed: oom_killed,
+                outgrew_unit: false,
+            };
+            assert_eq!(watch.finish(code), expected, "kills={kills} code={code}");
         }
     }
 
     #[test]
     fn without_a_cgroup_nothing_is_counted() {
         let watch = OomWatch::follow(None, || None);
-        assert!(!watch.finish(SIGKILLED));
+        assert_eq!(watch.finish(SIGKILLED), LocalOom::default());
     }
 }

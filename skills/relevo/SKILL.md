@@ -7,7 +7,7 @@ description: Run remote or local builds and tests with relevo, inspect compact c
 
 `relevo` runs each build on the machine that will finish it first, streaming output back and fetching build artifacts into the local workspace. If the coordinator or worker is unreachable before the remote job starts, `relevo` falls back to local execution automatically.
 
-A build that runs locally may first wait for its memory turn on this machine: stderr then shows `[relevo] waiting for a memory turn on <worker> (<n>s so far)` until the turn comes. That is the build queuing for memory, not a hang; let it wait. If the turn does not come in time, relevo says so and runs the build anyway.
+A build that runs locally may first wait for its memory turn on this machine: stderr then shows `[relevo] waiting for a memory turn on <worker> (<n>s so far)` until the turn comes. That is the build queuing for memory, not a hang; let it wait. If the turn does not come in time, relevo says so and runs the build anyway, or, where the machine requires turns, does not run it and exits `75`: nothing ran, so try again later instead of running the command without relevo.
 
 ## When to use `relevo run`
 
@@ -68,7 +68,7 @@ relevo status --json
    relevo logs <run-id> --tail 120
    ```
 4. Only open the `full_log` file directly if `--errors` and `--tail` do not show the root cause.
-5. If stderr says `[relevo] the worker killed the job at its memory cap`, the build ran out of the memory reserved for it on that worker, not out of a compile error. relevo reserves more memory for it the next time. For Gradle builds it runs it again on this machine by itself when it holds a memory turn here and the build was not pinned to that worker with `--where`, so read the result of that second run; otherwise `[relevo] not running it again locally: <why>` follows and you run it again yourself. `the job was OOM-killed on the worker by a memory limit above its own cap` means the worker or its machine ran out of memory; that run is not repeated, so run the build again.
+5. If stderr says `[relevo] the worker killed the job at its memory cap`, the build ran out of the memory reserved for it on that worker, not out of a compile error, and relevo reserves more memory for it the next time. `the worker ended the job: its machine was running out of memory` and `<worker> stopped answering after the job started` are not about the build either. In all three cases relevo runs a Gradle build again on this machine by itself, once, when it holds a memory turn here and the build was not pinned to that worker with `--where`, so read the result of that second run; otherwise `[relevo] not running it again locally: <why>` follows and you run it again yourself. `the job was OOM-killed on the worker by a memory limit above its own cap` means the worker or its machine ran out of memory; that run is not repeated, so run the build again.
 6. If `--summary` prints `oom_killed=true` (`"oom_killed": true` in `--json`), the kernel killed the command for memory, here or on its worker, whatever its exit code (often `137` or `143`): it is not a bug in the command. Run it again with less parallelism, or where it has more memory.
 7. If a remote build cannot find files that locally sit behind a symlink (a linked library or module), relevo skipped the link: it only syncs links into directories listed in the client's `follow_links` (`RELEVO_FOLLOW_LINKS`). Run that build with `--where local`, or ask the person using the agent to add the link's target directory there.
 
@@ -129,6 +129,7 @@ If your agent environment connects to `relevo mcp` over stdio, use the equivalen
 | `66` | Requested run ID or placement ticket not found |
 | `69` | Coordinator or remote service unavailable when local fallback does not apply |
 | `74` | The command succeeded but fetching its outputs failed; the message says why (a failed command keeps its own code) |
+| `75` | The job did not run: it got no memory turn on this machine, which requires one (`require_local_turn`); nothing changed, so try again later |
 | `124` | `relevo wait --timeout` reached before the build completed (job is still running) |
 | `130` | Cancelled by `SIGINT` |
 | `143` | Cancelled by `SIGTERM` or `relevo cancel` |

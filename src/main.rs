@@ -320,6 +320,20 @@ enum AdminAction {
         json: bool,
     },
 
+    /// Stop sending jobs to a worker, or to every worker of a machine, until resumed
+    Pause {
+        /// Worker or machine name
+        name: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
+    /// Send jobs again to a paused worker or machine
+    Resume {
+        /// The name it was paused by
+        name: String,
+    },
+
     /// Remove a worker from the coordinator
     DeleteWorker {
         #[arg(long)]
@@ -722,8 +736,13 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                         }
                         println!("Workers:");
                         for w in &resp.workers {
+                            let paused = w
+                                .paused
+                                .as_ref()
+                                .map(|why| format!(" paused ({why})"))
+                                .unwrap_or_default();
                             println!(
-                                "  {}/{} speed={:.2} max_jobs={} prio={} last_resort={}",
+                                "  {}/{} speed={:.2} max_jobs={} prio={} last_resort={}{paused}",
                                 w.tenant, w.name, w.speed, w.max_jobs, w.priority, w.last_resort
                             );
                         }
@@ -775,6 +794,17 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                     } else {
                         println!("upserted worker {tenant}/{name}");
                     }
+                }
+                AdminAction::Pause { name, reason } => {
+                    let workers = agent::admin_pause(&cfg, &name, reason.as_deref(), false).await?;
+                    println!(
+                        "paused {name}: {} take no more jobs from other machines (those they run go on)",
+                        workers.join(", ")
+                    );
+                }
+                AdminAction::Resume { name } => {
+                    agent::admin_pause(&cfg, &name, None, true).await?;
+                    println!("resumed {name}");
                 }
                 AdminAction::DeleteWorker { tenant, name, json } => {
                     agent::admin_delete_worker(&cfg, &tenant, &name).await?;

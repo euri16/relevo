@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::process::Command;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -32,6 +32,10 @@ pub struct AcquireOptions {
 /// its release (both sent by the coordinator, possibly in that order on the wire) is
 /// refused instead of taking a lease nobody will release.
 const RELEASED_MEMORY: Duration = Duration::from_secs(600);
+
+/// How often a lease is renewed. A hook that asks for one back is heard at the next
+/// renewal, so this is also how long a machine short of memory waits for it.
+const RENEW_EVERY: Duration = Duration::from_secs(10);
 
 /// An `acquire` call still waiting for the hook.
 struct PendingEntry {
@@ -94,6 +98,9 @@ pub struct AdmissionManager {
     leases: Arc<Mutex<HashMap<String, ActiveLease>>>,
     pending: PendingMap,
     released: std::sync::Mutex<HashMap<String, Instant>>,
+    /// Tickets whose lease the hook asked back ([`HOOK_GIVE_BACK`]).
+    evict: mpsc::UnboundedSender<String>,
+    evicted: std::sync::Mutex<Option<mpsc::UnboundedReceiver<String>>>,
 }
 
 impl AdmissionManager {
@@ -102,6 +109,7 @@ impl AdmissionManager {
     }
 
     pub fn with_idle_ttl(hook: Option<String>, timeout_secs: u64, idle_ttl_secs: u64) -> Self {
+        let (evict, evicted) = mpsc::unbounded_channel();
         Self {
             hook,
             timeout: Duration::from_secs(timeout_secs.max(1)),
@@ -109,7 +117,16 @@ impl AdmissionManager {
             leases: Arc::new(Mutex::new(HashMap::new())),
             pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             released: std::sync::Mutex::new(HashMap::new()),
+            evict,
+            evicted: std::sync::Mutex::new(Some(evicted)),
         }
+    }
+
+    /// The tickets whose lease the hook asks back, as it does, except leases held for a
+    /// job that does not run on this worker. Whoever takes this ends their jobs and
+    /// releases them. Only the first call gets it.
+    pub fn take_evictions(&self) -> Option<mpsc::UnboundedReceiver<String>> {
+        self.evicted.lock().unwrap().take()
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -123,8 +140,8 @@ impl AdmissionManager {
             .grants()
     }
 
-    /// Run `hook acquire <mb> <label>` and keep the lease it prints, renewing it every 20 s.
-    /// A ticket that already holds a lease gets it back at once.
+    /// Run `hook acquire <mb> <label>` and keep the lease it prints, renewing it every
+    /// [`RENEW_EVERY`]. A ticket that already holds a lease gets it back at once.
     pub async fn acquire_with(
         &self,
         ticket_id: &str,
@@ -176,7 +193,11 @@ impl AdmissionManager {
         };
         let handle = match run {
             HookRun::Output(handle) => handle,
-            HookRun::Failed => {
+            HookRun::Failed(Some(HOOK_UNAVAILABLE)) => {
+                warn!(ticket_id, "admission hook cannot say whether there is room");
+                return AdmissionOutcome::Unavailable;
+            }
+            HookRun::Failed(_) => {
                 warn!(
                     ticket_id,
                     memory_mb, label, "admission hook rejected the job"
@@ -207,14 +228,19 @@ impl AdmissionManager {
         let handle_clone = handle.clone();
         let hook_timeout = self.timeout;
         let ticket_owned = ticket_id.to_string();
+        let evict = self.evict.clone();
         let renew_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(20));
+            let mut interval = tokio::time::interval(RENEW_EVERY);
             interval.tick().await; // skip immediate tick
             loop {
                 interval.tick().await;
                 match run_hook(&hook_clone, &["renew", &handle_clone], &[], hook_timeout).await {
                     HookRun::Output(_) => {
                         debug!(ticket = %ticket_owned, handle = %handle_clone, "admission hook renewed")
+                    }
+                    HookRun::Failed(Some(HOOK_GIVE_BACK)) if !opts.hold => {
+                        warn!(ticket = %ticket_owned, handle = %handle_clone, "admission hook asks for the memory back");
+                        let _ = evict.send(ticket_owned.clone());
                     }
                     _ => {
                         warn!(ticket = %ticket_owned, handle = %handle_clone, "admission hook renew failed")
@@ -357,9 +383,18 @@ impl AdmissionManager {
     }
 }
 
+/// The exit status of a hook that cannot say whether there is room, because what it asks
+/// does not answer (`EX_UNAVAILABLE`). Any other failure of `acquire` is a refusal.
+pub const HOOK_UNAVAILABLE: i32 = 69;
+
+/// The exit status of a `renew` that asks for the lease back: its machine is running out
+/// of memory, so the job that holds it must end (`EX_TEMPFAIL`).
+pub const HOOK_GIVE_BACK: i32 = 75;
+
 enum HookRun {
     Output(String),
-    Failed,
+    /// Its exit status, when it has one.
+    Failed(Option<i32>),
     TimedOut,
 }
 
@@ -374,8 +409,8 @@ async fn run_hook(hook: &str, args: &[&str], env: &[(&str, &str)], timeout: Dura
 
     match tokio::time::timeout(timeout, cmd.output()).await {
         Err(_) => HookRun::TimedOut,
-        Ok(Err(_)) => HookRun::Failed,
-        Ok(Ok(output)) if !output.status.success() => HookRun::Failed,
+        Ok(Err(_)) => HookRun::Failed(None),
+        Ok(Ok(output)) if !output.status.success() => HookRun::Failed(output.status.code()),
         Ok(Ok(output)) => {
             HookRun::Output(String::from_utf8_lossy(&output.stdout).trim().to_string())
         }

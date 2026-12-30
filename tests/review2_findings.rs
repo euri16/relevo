@@ -111,6 +111,7 @@ async fn sigterm_during_a_fetch_removes_its_temporary_file() {
                         oom_killed: false,
                         cap_killed: false,
                         memory_cap_mb: None,
+                        evicted: false,
                     },
                 ]
                 .iter()

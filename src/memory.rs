@@ -768,9 +768,20 @@ pub fn parse_job_oom_events(raw: &str) -> JobOomEvents {
 
 /// The processes the kernel OOM-killed in a cgroup, from its `memory.events`.
 pub fn parse_oom_kills(raw: &str) -> u64 {
+    memory_event(raw, "oom_kill")
+}
+
+/// The times a cgroup, or one below it, was at its own memory limit with nothing left to
+/// reclaim, from its `memory.events`. A limit above it is not counted here.
+pub fn parse_limit_ooms(raw: &str) -> u64 {
+    memory_event(raw, "oom")
+}
+
+fn memory_event(raw: &str, name: &str) -> u64 {
     raw.lines()
-        .filter_map(|line| line.strip_prefix("oom_kill "))
-        .filter_map(|n| n.trim().parse::<u64>().ok())
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(key, _)| *key == name)
+        .filter_map(|(_, n)| n.trim().parse::<u64>().ok())
         .sum()
 }
 
@@ -872,6 +883,12 @@ impl JobCgroupRoot {
         Ok(root)
     }
 
+    /// A root that is a plain directory, where nothing is capped.
+    #[cfg(test)]
+    pub fn fake(root: PathBuf) -> Self {
+        Self { root }
+    }
+
     pub fn path(&self) -> &Path {
         &self.root
     }
@@ -921,6 +938,11 @@ impl JobCgroupRoot {
             let high_bytes = max_bytes - max_bytes / 20;
             fs::write(cg.path.join("memory.max"), max_bytes.to_string())?;
             fs::write(cg.path.join("memory.high"), high_bytes.to_string())?;
+        }
+        // Swap would let a job past its cap, at the cost of everything else here.
+        let swap_max = cg.path.join("memory.swap.max");
+        if swap_max.exists() {
+            fs::write(swap_max, "0")?;
         }
         // An OOM kill takes the whole job down instead of leaving a half-dead build.
         fs::write(cg.path.join("memory.oom.group"), "1")?;
